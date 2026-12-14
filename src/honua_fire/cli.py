@@ -980,5 +980,157 @@ def discovery_study_cmd(
         _exit_with(code)
 
 
+@main.command("regime")
+@click.argument("cohort_csv", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--target", "target_incident", default=None, help="Target incident for OOD shift.")
+@click.option("--incident-col", default="incident_id", show_default=True)
+@click.option("--landscape-col", default="landscape_class", show_default=True)
+@click.option("--json", "as_json", is_flag=True, default=False, help="Emit JSON output.")
+def regime_cmd(
+    cohort_csv: Path,
+    target_incident: str | None,
+    incident_col: str,
+    landscape_col: str,
+    as_json: bool,
+) -> None:
+    """Characterize fire regimes and assess out-of-distribution shift."""
+    try:
+        helpers = importlib.import_module("honua_fire.discovery.cli_helpers")
+        payload = helpers.run_regime_cli(
+            cohort_csv=cohort_csv,
+            target_incident=target_incident,
+            incident_col=incident_col,
+            landscape_col=landscape_col,
+        )
+    except Exception as exc:
+        _emit({"status": "error", "error": str(exc)}, as_json=as_json, human_text=f"Error: {exc}")
+        _exit_with(ExitCode.RUNTIME_ERROR)
+    shift = payload.get("shift_report")
+    verdict = shift["verdict"] if shift else "COHORT_SUMMARIZED"
+    code = ExitCode.BLOCKED_EVALUATION if verdict == "OUT_OF_DISTRIBUTION" else ExitCode.OK
+    payload["exit_code"] = int(code)
+    _emit(payload, as_json=as_json, human_text=f"Regime check: {verdict}")
+    if code != ExitCode.OK:
+        _exit_with(code)
+
+
+@main.command("info-value")
+@click.argument("station_csv", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--model-name", default="earth2_corrdiff", show_default=True)
+@click.option("--min-stations", type=int, default=5, show_default=True)
+@click.option("--json", "as_json", is_flag=True, default=False, help="Emit JSON output.")
+def info_value_cmd(
+    station_csv: Path,
+    model_name: str,
+    min_stations: int,
+    as_json: bool,
+) -> None:
+    """Test whether dynamic weather downscaling beats calibrated baseline and a frozen field."""
+    try:
+        helpers = importlib.import_module("honua_fire.discovery.cli_helpers")
+        payload = helpers.run_info_value_weather_cli(
+            station_csv=station_csv,
+            model_name=model_name,
+            min_stations=min_stations,
+        )
+    except Exception as exc:
+        _emit({"status": "error", "error": str(exc)}, as_json=as_json, human_text=f"Error: {exc}")
+        _exit_with(ExitCode.RUNTIME_ERROR)
+    code = (
+        ExitCode.OK
+        if payload["verdict"] == "DYNAMIC_SKILL_SUPPORTED"
+        else ExitCode.BLOCKED_EVALUATION
+    )
+    payload["exit_code"] = int(code)
+    _emit(payload, as_json=as_json, human_text=f"{payload['verdict']}: {payload['rationale']}")
+    if code != ExitCode.OK:
+        _exit_with(code)
+
+
+@main.command("failure-audit")
+@click.argument("incidents_csv", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--comparison", "comparison_name", default="candidate_vs_baseline", show_default=True)
+@click.option("--incident-col", default="incident_id", show_default=True)
+@click.option("--candidate-col", default="candidate_score", show_default=True)
+@click.option("--baseline-col", default="baseline_score", show_default=True)
+@click.option("--higher-is-better/--lower-is-better", default=True, show_default=True)
+@click.option("--json", "as_json", is_flag=True, default=False, help="Emit JSON output.")
+def failure_audit_cmd(
+    incidents_csv: Path,
+    comparison_name: str,
+    incident_col: str,
+    candidate_col: str,
+    baseline_col: str,
+    higher_is_better: bool,
+    as_json: bool,
+) -> None:
+    """Run automated stratified failure and outlier-dominance audit."""
+    try:
+        helpers = importlib.import_module("honua_fire.discovery.cli_helpers")
+        payload = helpers.run_failure_audit_cli(
+            incidents_csv=incidents_csv,
+            comparison_name=comparison_name,
+            incident_col=incident_col,
+            candidate_col=candidate_col,
+            baseline_col=baseline_col,
+            higher_is_better=higher_is_better,
+        )
+    except Exception as exc:
+        _emit({"status": "error", "error": str(exc)}, as_json=as_json, human_text=f"Error: {exc}")
+        _exit_with(ExitCode.RUNTIME_ERROR)
+    payload["exit_code"] = int(ExitCode.OK)
+    _emit(
+        payload,
+        as_json=as_json,
+        human_text=(
+            f"Failure audit ({comparison_name}): {len(payload['findings'])} finding(s), "
+            f"mean_gain={payload['overall_mean_gain']:+.4f}"
+        ),
+    )
+
+
+@main.command("adaptive-study")
+@click.option(
+    "--out",
+    "out_bundle",
+    type=click.Path(dir_okay=False, path_type=Path),
+    required=True,
+    help="Output path for the native replayable within-fire adaptive study bundle (.zip).",
+)
+@click.option("--fresh-process/--in-process", default=True, show_default=True)
+@click.option("--n-blocks", type=int, default=12, show_default=True)
+@click.option("--json", "as_json", is_flag=True, default=False, help="Emit JSON output.")
+def adaptive_study_cmd(
+    out_bundle: Path,
+    fresh_process: bool,
+    n_blocks: int,
+    as_json: bool,
+) -> None:
+    """Run, package, and replay the within-fire neighborhood adaptive triage dossier."""
+    try:
+        helpers = importlib.import_module("honua_fire.discovery.cli_helpers")
+        payload = helpers.run_adaptive_study_cli(
+            out_bundle=out_bundle,
+            fresh_process=fresh_process,
+            n_blocks=n_blocks,
+        )
+    except Exception as exc:
+        _emit({"status": "error", "error": str(exc)}, as_json=as_json, human_text=f"Error: {exc}")
+        _exit_with(ExitCode.RUNTIME_ERROR)
+    ok = bool(payload["verification"]["ok"])
+    code = ExitCode.OK if ok else ExitCode.REPLAY_DIVERGENCE
+    payload["exit_code"] = int(code)
+    _emit(
+        payload,
+        as_json=as_json,
+        human_text=(
+            f"Adaptive study {payload['bundle_path']}: verdict={payload['summary']['verdict']} "
+            f"verified={ok} (fresh_process={fresh_process})"
+        ),
+    )
+    if code != ExitCode.OK:
+        _exit_with(code)
+
+
 if __name__ == "__main__":
     main()

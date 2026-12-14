@@ -19,11 +19,19 @@ from honua_fire.discovery.exposure import (
     DatasetExposureLedger,
     ExposureRecord,
 )
+from honua_fire.discovery.failure_analysis import run_automated_failure_analysis
 from honua_fire.discovery.feasibility import (
     aggregate_topk_table_from_rows,
     evaluate_oracle_ceiling,
 )
+from honua_fire.discovery.info_value import evaluate_dynamic_vs_frozen_weather_control
 from honua_fire.discovery.leak_audit import run_mosquito_fallback_leak_regression
+from honua_fire.discovery.regime import (
+    assess_regime_shift,
+    characterize_cohort_regimes,
+    summarize_regime_distribution,
+)
+from honua_fire.discovery.within_fire_adaptive import run_within_fire_discovery_dossier
 
 
 def run_feasibility_cli(
@@ -109,3 +117,79 @@ def run_discovery_study_cli(
         "verdict": verdict.model_dump(mode="json"),
         "verification": verification.model_dump(mode="json"),
     }
+
+
+def run_regime_cli(
+    *,
+    cohort_csv: Path,
+    target_incident: str | None,
+    incident_col: str,
+    landscape_col: str,
+) -> dict[str, Any]:
+    """Characterize fire regimes and optionally evaluate OOD shift for one target fire."""
+    df = pd.read_csv(cohort_csv)
+    profiles = characterize_cohort_regimes(
+        df, incident_col=incident_col, landscape_col=landscape_col
+    )
+    payload: dict[str, Any] = {
+        "cohort_summary": dict(summarize_regime_distribution(profiles)),
+        "profiles": [p.model_dump(mode="json") for p in profiles],
+    }
+    if target_incident is not None:
+        by_id = {p.incident_id: p for p in profiles}
+        if target_incident not in by_id:
+            raise ValueError(f"Target incident {target_incident!r} not found in {cohort_csv}.")
+        train_profs = [p for p in profiles if p.incident_id != target_incident]
+        shift = assess_regime_shift(by_id[target_incident], train_profs)
+        payload["shift_report"] = shift.model_dump(mode="json")
+    return payload
+
+
+def run_info_value_weather_cli(
+    *,
+    station_csv: Path,
+    model_name: str,
+    min_stations: int,
+) -> dict[str, Any]:
+    """Run dynamic-vs-frozen pre-issue weather downscaling control from station CSV."""
+    df = pd.read_csv(station_csv)
+    res = evaluate_dynamic_vs_frozen_weather_control(
+        df, model_name=model_name, min_stations=min_stations
+    )
+    return res.model_dump(mode="json")
+
+
+def run_failure_audit_cli(
+    *,
+    incidents_csv: Path,
+    comparison_name: str,
+    incident_col: str,
+    candidate_col: str,
+    baseline_col: str,
+    higher_is_better: bool,
+) -> dict[str, Any]:
+    """Run automated stratified failure and outlier-influence audit on incident CSV."""
+    df = pd.read_csv(incidents_csv)
+    report = run_automated_failure_analysis(
+        df,
+        comparison_name=comparison_name,
+        incident_col=incident_col,
+        candidate_col=candidate_col,
+        baseline_col=baseline_col,
+        higher_is_better=higher_is_better,
+    )
+    return report.model_dump(mode="json")
+
+
+def run_adaptive_study_cli(
+    *,
+    out_bundle: Path,
+    fresh_process: bool,
+    n_blocks: int,
+) -> dict[str, Any]:
+    """Run the within-fire neighborhood adaptive triage study + full Stage 3 dossier."""
+    return run_within_fire_discovery_dossier(
+        out_bundle,
+        n_blocks_per_panel=n_blocks,
+        fresh_process=fresh_process,
+    )
