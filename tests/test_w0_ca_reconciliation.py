@@ -1093,6 +1093,9 @@ def test_w0_full_california_archive_reconciliation_18_of_23(tmp_path: Path) -> N
     assert "n_bootstrap=1000" in e2_disc.notes
     assert "n_bootstrap=2000" not in e2_disc.notes
     assert "e2-protob-f00-hgbr-pooled-rmse" in disc_by_id
+    pooled_claims = {d.claim_id for d in rep.discrepancies if d.discrepancy_id.startswith("e2-protob-")}
+    assert len(pooled_claims) == 16
+    _assert_protocol_b_pooled_bindings(runs_dir, pooled_claims)
     assert "e4-prefire-canopy-3dep-vs-geometry-hist-parity" in disc_by_id
     assert "e5-historical-mosquito-peer-leakage" in disc_by_id
 
@@ -1272,3 +1275,22 @@ def test_e6_finding_2_rotation_failure_and_finding_10_synthetic_rejection(
     assert "rotation_symmetry_2d" not in failed_receipt.adapter_stages_executed
     assert any("rotation check should be performed" in d for d in failed_receipt.divergences)
 
+
+
+def _assert_protocol_b_pooled_bindings(runs_dir: Path, pooled_claims: set[str]) -> None:
+    for suffix, kind in (
+        ("hrrr_vs_gridmet", "hourly_hrrr_vs_daily_gridmet"),
+        ("hrrr_goes_vs_hrrr", "hrrr_plus_goes_vs_hrrr_base"),
+    ):
+        meta = read_firebundle_metadata(runs_dir / f"e2_protob_fwd8_{suffix}.firebundle")
+        assert "w5_decisive_tests/dfmc_hourly_weather/dfmc_hourly_weather_report.md" in meta["manifest"]["input_digests"]
+        by_claim = {d["claim_id"]: d for d in meta["claims"]["discrepancies"]}
+        assert len(by_claim) == 8
+        assert set(by_claim) <= pooled_claims
+        for axis, row in meta["metrics"]["sub_variants"].items():
+            claim_id = f"e2.protocol_b_forward_25km_n8.{axis}.{kind}"
+            assert row["claim_id"] == claim_id
+            assert (claim_id in by_claim) == axis.endswith(".pooled")
+            if claim_id in by_claim:
+                assert by_claim[claim_id]["status"] == "open"
+                assert by_claim[claim_id]["recomputed_value"].startswith(f"{row['candidate_rmse']:.4f} pp")

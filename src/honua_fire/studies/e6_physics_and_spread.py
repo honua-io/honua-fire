@@ -32,10 +32,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field
 
 from honua_fire.checks.physics_golden import (
@@ -100,26 +102,37 @@ E6_REQUIRED_FILES: tuple[str, ...] = (
     "w2_active_front_v2/results.json",
 )
 
-CALIFORNIA_8FIRE_SLUGS: tuple[str, ...] = (
-    "boone",
-    "hill",
-    "tennant",
-    "boise",
-    "shelly",
-    "basin",
-    "line",
-    "park",
-)
-
+# NIFC IR windows from the archived Wave-2 case metadata. Freeze their UTC
+# endpoints independently of the result files so shifted dates fail closed.
+_IR_WINDOWS_UTC = {
+    "boone": ("2024-09-04T20:14:00Z", "2024-09-05T20:15:00Z"),
+    "hill": ("2024-07-16T18:47:29Z", "2024-07-17T19:45:00Z"),
+    "tennant": ("2021-06-29T23:05:00Z", "2021-06-30T23:30:00Z"),
+    "boise": ("2024-08-10T05:29:11Z", "2024-08-11T10:30:00Z"),
+    "shelly": ("2024-07-09T05:10:00Z", "2024-07-10T07:59:00Z"),
+    "basin": ("2024-06-30T02:45:00Z", "2024-07-01T00:45:00Z"),
+    "line": ("2024-09-29T14:23:00Z", "2024-09-30T15:30:42Z"),
+    "park": ("2024-07-28T17:30:00Z", "2024-07-29T11:08:22Z"),
+}
+CALIFORNIA_8FIRE_SLUGS: tuple[str, ...] = tuple(_IR_WINDOWS_UTC)
 DIAGNOSTIC_AREA_RATIO_WARNING_THRESHOLD = 3.0
 
 
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
+def _window_hours(slug: str) -> float:
+    initial, target = _IR_WINDOWS_UTC[slug]
+    duration = datetime.fromisoformat(target) - datetime.fromisoformat(initial)
+    return round(duration.total_seconds() / 3600, 3)
+
+
+def _validate_ir_windows(cases: dict[str, Any]) -> None:
+    for slug, endpoints in _IR_WINDOWS_UTC.items():
+        case = cases[slug]
+        meta = case.get("meta", {})
+        if (
+            (meta.get("initial_map"), meta.get("target_map")) != endpoints
+            or case.get("duration_h") != _window_hours(slug)
+        ):
+            raise ValueError(f"E6 {slug} IR map timestamps or duration differ from the frozen window.")
 
 
 def build_e6_spread_contract(
@@ -147,9 +160,14 @@ def build_e6_spread_contract(
         ),
         time_and_geography=TimeAndGeographyContract(
             scenario=f"california_historical_spread_{len(cohort_slugs)}fires",
-            prediction_origin_per_unit="initial_ir_perimeter_utc",
+            prediction_origin_per_unit="initial_map_utc " + ", ".join(
+                f"{slug}={_IR_WINDOWS_UTC[slug][0]}" for slug in cohort_slugs
+            ),
             cutoff="initial_map_utc",
-            horizon="24h_to_48h_growth_window",
+            horizon="growth to target_map_utc " + ", ".join(
+                f"{slug}={_window_hours(slug):.3f}h ({_IR_WINDOWS_UTC[slug][1]})"
+                for slug in cohort_slugs
+            ),
             product_vintage=f"weather_arm_{weather_arm}",
             availability_mode=AvailabilityMode.ARCHIVE_VERIFIED,
             folds="independent_fire_windows",
@@ -172,6 +190,7 @@ def build_e6_spread_contract(
             aggregation="equal_fire_mean",
             resampling_unit="fire_window",
             seed=20261213,
+            n_bootstrap=2000,
             interval_method="paired_cluster_bootstrap",
             test_family="directional",
             minimum_independent_units=5,
@@ -266,6 +285,7 @@ class E6Wave1Reconciliation(BaseModel):
     p4_soft_collar_hh_dice: float
     p4_uniform_collar_hh_dice: float
     p4_rot180_soft_collar_hh_dice: float
+    p4_boone_hh_dice: float
     w2_parity_live_boone_hh_dice: float | None = None
     w2_parity_wave1_ref_dice: float | None = None
     w2_parity_abs_diff: float | None = None
@@ -311,6 +331,42 @@ class E6StudyResult(BaseModel):
     caveats: list[str] = Field(default_factory=list)
 
 
+def _wave1_reconciliation(p4: dict[str, Any], part1: dict[str, Any]) -> E6Wave1Reconciliation:
+    """Cross-check archived and live Boone HH Dice before attributing parity."""
+    p4_b = p4["part_b_active_front_experiment"]
+    p4_fp_hh = p4_b["primary_3fire_summary"]["full_perimeter"]["arms"]["HH"]
+    p4_soft_hh = p4_b["soft_collar_falsification_controls"]["summary_primary_3fire"]["HH"]
+    archived = float(p4_b["cases"]["boone"]["initializations"]["full_perimeter"]["arms"]["HH"]["dice"])
+    summary = float(p4_fp_hh["per_fire_dice"]["boone"])
+    imported = float(part1["cases"]["boone"]["ladder"]["full_perimeter"]["HH"]["dice"])
+    parity = part1.get("wave1_parity_check") or {}
+    live = parity.get("live_boone_HH_dice")
+    reported_ref = parity.get("wave1_ref_dice")
+    # The comparison is against the original Wave-1 case, never a cached difference.
+    parity_diff = abs(float(live) - archived) if live is not None else None
+    reconciled = (
+        parity_diff is not None
+        and parity_diff < 1e-4
+        and 0.0 <= live <= 1.0
+        and 0.0 <= archived <= 1.0
+        and archived == summary == imported == reported_ref
+        and parity.get("abs_diff") == round(parity_diff, 6)
+    )
+
+    return E6Wave1Reconciliation(
+        p4_boone_hh_dice=archived,
+        w2_parity_live_boone_hh_dice=live,
+        w2_parity_wave1_ref_dice=reported_ref,
+        p4_primary_3fire_hh_full_perimeter_dice=float(p4_fp_hh["mean_dice"]),
+        p4_primary_3fire_hh_full_perimeter_area_ratio=float(p4_fp_hh["mean_area_ratio"]),
+        p4_soft_collar_hh_dice=float(p4_soft_hh["viirs_soft_frp_collar_mean3"]),
+        p4_uniform_collar_hh_dice=float(p4_soft_hh["uniform_collar_matched_mean3"]),
+        p4_rot180_soft_collar_hh_dice=float(p4_soft_hh["rotated_soft_collar_180_mean3"]),
+        w2_parity_abs_diff=parity_diff,
+        reconciled=reconciled,
+    )
+
+
 def _evaluate_spread_from_dicts(
     p4: dict[str, Any],
     w2: dict[str, Any],
@@ -325,8 +381,7 @@ def _evaluate_spread_from_dicts(
             f"Expected all 8 California fires {CALIFORNIA_8FIRE_SLUGS}, found {fire_slugs}."
         )
 
-    # Confirm Maui is NOT inside California totals
-    assert all("maui" not in s.lower() and "lahaina" not in s.lower() for s in fire_slugs)
+    _validate_ir_windows(cases)
 
     truth_hash = sha256_canonical(input_digests)
     baseline_contract = build_e6_spread_contract(
@@ -337,6 +392,9 @@ def _evaluate_spread_from_dicts(
         truth_hash=truth_hash,
     )
 
+    wave1_rec = _wave1_reconciliation(p4, part1)
+    reconciled = wave1_rec.reconciled
+    parity_status = CheckStatus.PASS if reconciled else CheckStatus.FAIL
     arms_to_audit = (
         "full_perimeter",
         "viirs_only_raw",
@@ -427,8 +485,9 @@ def _evaluate_spread_from_dicts(
                 metric_name="growth_dice_vs_rot180",
                 units="dice",
                 higher_is_better=True,
-                n_bootstrap=2000,
-                seed=20261213,
+                n_bootstrap=baseline_contract.inference.n_bootstrap,
+                seed=baseline_contract.inference.seed,
+                alpha=baseline_contract.inference.alpha,
             )
             vs_uni = paired_cluster_bootstrap_equal(
                 list(fire_slugs),
@@ -437,8 +496,9 @@ def _evaluate_spread_from_dicts(
                 metric_name="growth_dice_vs_uniform_collar",
                 units="dice",
                 higher_is_better=True,
-                n_bootstrap=2000,
-                seed=20261213,
+                n_bootstrap=baseline_contract.inference.n_bootstrap,
+                seed=baseline_contract.inference.seed,
+                alpha=baseline_contract.inference.alpha,
             )
             # Per Plan v4 Sec 2 ("A results JSON alone supports an attributed historical summary at most")
             # and Sec 8 ("Do not count historical summary imports as reruns"), L1_INTEGRITY imports from
@@ -447,7 +507,7 @@ def _evaluate_spread_from_dicts(
             l1_reason = ["spread_perimeter_masks_not_archived_L1_summary_only"]
             claim_rot = evaluate_claim_decision(
                 claim_id=f"e6_hh_{arm_id}_vs_rot180",
-                required_checks={"g5_controls": CheckStatus.PASS},
+                required_checks={"g5_controls": parity_status},
                 missing_evidence_reasons=l1_reason,
                 oriented_effect=vs_rot.oriented_effect,
                 ci_low=vs_rot.oriented_ci_low,
@@ -459,7 +519,7 @@ def _evaluate_spread_from_dicts(
             )
             claim_uni = evaluate_claim_decision(
                 claim_id=f"e6_hh_{arm_id}_vs_uniform_collar",
-                required_checks={"g5_controls": CheckStatus.PASS},
+                required_checks={"g5_controls": parity_status},
                 missing_evidence_reasons=l1_reason,
                 oriented_effect=vs_uni.oriented_effect,
                 ci_low=vs_uni.oriented_ci_low,
@@ -487,32 +547,12 @@ def _evaluate_spread_from_dicts(
             claim_vs_uniform_collar=claim_uni,
         )
 
-    # Wave-1 p4 reconciliation
-    p4_b = p4["part_b_active_front_experiment"]
-    p4_fp_hh = p4_b["primary_3fire_summary"]["full_perimeter"]["arms"]["HH"]
-    p4_soft_hh = p4_b["soft_collar_falsification_controls"]["summary_primary_3fire"]["HH"]
-    parity = part1.get("wave1_parity_check", {})
-    parity_diff = float(parity["abs_diff"]) if "abs_diff" in parity else None
-    reconciled = parity_diff is None or parity_diff < 1e-4
-
-    wave1_rec = E6Wave1Reconciliation(
-        p4_primary_3fire_hh_full_perimeter_dice=float(p4_fp_hh["mean_dice"]),
-        p4_primary_3fire_hh_full_perimeter_area_ratio=float(p4_fp_hh["mean_area_ratio"]),
-        p4_soft_collar_hh_dice=float(p4_soft_hh["viirs_soft_frp_collar_mean3"]),
-        p4_uniform_collar_hh_dice=float(p4_soft_hh["uniform_collar_matched_mean3"]),
-        p4_rot180_soft_collar_hh_dice=float(p4_soft_hh["rotated_soft_collar_180_mean3"]),
-        w2_parity_live_boone_hh_dice=float(parity["live_boone_HH_dice"]) if "live_boone_HH_dice" in parity else None,
-        w2_parity_wave1_ref_dice=float(parity["wave1_ref_dice"]) if "wave1_ref_dice" in parity else None,
-        w2_parity_abs_diff=parity_diff,
-        reconciled=reconciled,
-    )
-
     fp_summary = arm_summaries["full_perimeter"]
     checks = [
         CheckResult(
             check_id="g5_comparison_controls_and_arm_binding",
             family=CheckFamily.G5_COMPARISON,
-            status=CheckStatus.PASS if reconciled else CheckStatus.FAIL,
+            status=parity_status,
             severity=CheckSeverity.REQUIRED,
             reason=(
                 f"Bound 8-fire HH full_perimeter baseline (mean Dice={fp_summary.mean_dice:.4f}, "
@@ -548,6 +588,89 @@ def _evaluate_spread_from_dicts(
     )
 
 
+def e6_reference_outputs(
+    ref_suite: PhysicsChallengeSuiteResult,
+    ref_contract: EvaluationContract,
+) -> tuple[PairedClusterBootstrapResult, pd.DataFrame, dict[str, Any]]:
+    """Derive all reference metrics and case-level rows from the executed physics suite."""
+    golden = ref_suite.clean.golden
+    rotation = ref_suite.clean.rotation
+    finney_lb = ref_suite.finney_lb_check
+    held_out = ref_suite.held_out_diagnostics
+    case_ids = tuple(c.case_id for c in golden.cases)
+    rel_errs = [float(c.ros_rel_error) for c in golden.cases]
+    zeros = [0.0 for _ in golden.cases]
+
+    pb_ref = paired_cluster_bootstrap_equal(
+        cluster_ids=case_ids,
+        candidate_values=rel_errs,
+        baseline_values=zeros,
+        metric_name="behave_ros_relative_error",
+        units="relative_error",
+        higher_is_better=False,
+        n_bootstrap=ref_contract.inference.n_bootstrap,
+        alpha=ref_contract.inference.alpha,
+        seed=int(ref_contract.inference.seed),
+    )
+    ref_aligned = pd.DataFrame(
+        [
+            {
+                "unit_id": c.case_id,
+                "cluster_id": c.case_id,
+                "candidate_value": float(c.ros_rel_error),
+                "baseline_value": 0.0,
+                "score": float(c.observed_ros_mps),
+                "decision": "pass" if c.passed else "fail",
+            }
+            for c in golden.cases
+        ]
+    )
+
+    metrics = {
+        "paired_bootstrap": pb_ref.model_dump(mode="json"),
+        "golden_summary": {
+            "n_cases": golden.n_cases,
+            "n_passed": golden.n_passed,
+            "max_ros_rel_error": golden.max_ros_rel_error,
+            "max_flame_length_rel_error": golden.max_flame_length_rel_error,
+        },
+        "finney_eq13_lb_check": {
+            "status": finney_lb.status.value,
+            "n_cases": finney_lb.n_cases,
+            "n_passed": finney_lb.n_passed,
+            "summary": finney_lb.summary,
+        },
+        "held_out_diagnostics": {
+            "status": held_out.status.value,
+            "n_cases": held_out.n_cases,
+            "n_passed": held_out.n_passed,
+            "max_ros_rel_error": held_out.max_ros_rel_error,
+            "max_flame_length_rel_error": held_out.max_flame_length_rel_error,
+            "summary": held_out.summary,
+            "cases": [c.model_dump(mode="json") for c in held_out.cases],
+        },
+        "rotation_symmetry": {
+            "min_mask_iou": rotation.min_mask_iou,
+            "max_phi_abs_diff": rotation.max_phi_abs_diff,
+            "status": rotation.status.value,
+        },
+        "orthogonal_fault_suite": {
+            "suite_passed": ref_suite.suite_passed,
+            "mph_fault_golden_status": ref_suite.fault_speed_unit_mph.golden.status.value,
+            "mph_fault_rotation_status": ref_suite.fault_speed_unit_mph.rotation.status.value,
+            "stencil_fault_golden_status": ref_suite.fault_ns_upwind_stencil.golden.status.value,
+            "stencil_fault_rotation_status": ref_suite.fault_ns_upwind_stencil.rotation.status.value,
+        },
+        "point_calculation_establishes_forecast_skill": False,
+        "coverage_summary": (
+            f"{golden.n_passed}/{golden.n_cases} selected INT-122 cases PASS "
+            f"(max ROS err {100.0 * golden.max_ros_rel_error:.2f}%), 4-cardinal IoU={rotation.min_mask_iou:.4f}; "
+            f"held-out FM7 diagnostic: {held_out.n_passed}/{held_out.n_cases}"
+        ),
+    }
+    return pb_ref, ref_aligned, metrics
+
+
 def verify_e6_report_matches_contract(
     report: E6StudyResult,
     contract: EvaluationContract,
@@ -560,6 +683,14 @@ def verify_e6_report_matches_contract(
         contract,
         check_contract_digest=check_contract_digest,
     )
+
+
+def read_e6_historical_spread(archive_root: Path) -> E6HistoricalSpreadAudit:
+    """Hash and evaluate the same bytes for both historical summaries."""
+    raw = {rel: (archive_root / rel).read_bytes() for rel in E6_REQUIRED_FILES}
+    digests = {rel: hashlib.sha256(payload).hexdigest() for rel, payload in raw.items()}
+    p4, w2 = (json.loads(raw[rel]) for rel in E6_REQUIRED_FILES)
+    return _evaluate_spread_from_dicts(p4, w2, input_digests=digests)
 
 
 def run_e6_study(
@@ -633,10 +764,7 @@ def run_e6_study(
             ],
         )
     else:
-        digests = {rel: _sha256_file(resolved_root / rel) for rel in E6_REQUIRED_FILES}
-        p4 = json.loads((resolved_root / "p4_active_front/results.json").read_text(encoding="utf-8"))
-        w2 = json.loads((resolved_root / "w2_active_front_v2/results.json").read_text(encoding="utf-8"))
-        spread_audit = _evaluate_spread_from_dicts(p4, w2, input_digests=digests)
+        spread_audit = read_e6_historical_spread(resolved_root)
 
     return E6StudyResult(
         reference_cases=ref_suite,
@@ -664,6 +792,8 @@ def run_e6_synthetic_spread_audit() -> E6StudyResult:
         g_dice = float(round(fp_dice + 0.05 + rng.normal(0.0, 0.015), 4))
         cases[slug] = {
             "cohort": "synthetic_california",
+            "meta": {"initial_map": _IR_WINDOWS_UTC[slug][0], "target_map": _IR_WINDOWS_UTC[slug][1]},
+            "duration_h": _window_hours(slug),
             "gv_branch": "goes_plus_viirs" if idx % 3 != 0 else "fallback_full_perimeter",
             "viirs_dense_fresh": idx % 2 == 0,
             "goes_sufficient": idx % 3 != 0,
@@ -688,8 +818,13 @@ def run_e6_synthetic_spread_audit() -> E6StudyResult:
         }
     p4_syn = {
         "part_b_active_front_experiment": {
+            "cases": {
+                "boone": {"initializations": {"full_perimeter": {"arms": {"HH": {"dice": 0.20}}}}}
+            },
             "primary_3fire_summary": {
-                "full_perimeter": {"arms": {"HH": {"mean_dice": 0.35, "mean_area_ratio": 4.5}}}
+                "full_perimeter": {"arms": {"HH": {
+                    "mean_dice": 0.35, "mean_area_ratio": 4.5, "per_fire_dice": {"boone": 0.20}
+                }}}
             },
             "soft_collar_falsification_controls": {
                 "summary_primary_3fire": {

@@ -18,7 +18,7 @@ import json
 import re
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -56,7 +56,6 @@ from honua_fire.contracts import (
 from honua_fire.inventory import assert_no_workstation_paths, sha256_file
 from honua_fire.metrics.typed_metrics import (
     compute_triage_metrics,
-    paired_cluster_bootstrap_equal,
 )
 from honua_fire.reports import (
     _index_inventory_artifacts,
@@ -65,6 +64,10 @@ from honua_fire.reports import (
     _validate_historical_bundle,
     compute_inventory_digest,
 )
+from honua_fire.studies.e1_budget import coverage_summary
+
+if TYPE_CHECKING:
+    from honua_fire.studies.e6_physics_and_spread import E6HistoricalSpreadAudit, E6StudyResult
 
 CaliforniaArmStatus = Literal[
     "EVALUATED_HISTORICAL",
@@ -441,9 +444,6 @@ def _package_e1_retro_arm(
                     "candidate_id": cand_arm,
                 }
             ),
-            "inference": comp_res.contract.inference.model_copy(
-                update={"alpha": 0.05, "n_bootstrap": 2000}
-            ),
         }
     )
     aligned = pd.DataFrame(
@@ -452,6 +452,10 @@ def _package_e1_retro_arm(
             "cluster_id": frame["fire_key"].astype(str),
             "candidate_value": frame[f"{cand_arm}_auc"].to_numpy(dtype=np.float64),
             "baseline_value": frame[f"{comp_arm}_auc"].to_numpy(dtype=np.float64),
+            "n_structures": frame["total"],
+            "n_destroyed": frame["loss"],
+            "candidate_found": frame[f"{cand_arm}_cap_d"],
+            "baseline_found": frame[f"{comp_arm}_cap_d"],
         }
     )
     pb = comp_res.bootstrap
@@ -576,9 +580,8 @@ def _package_e1_retro_arm(
             "directional_ci_low_gt_zero": bool(
                 pb.oriented_ci_low is not None and pb.oriented_ci_low > 0.0
             ),
-            "coverage_summary": (
-                f"n_fires={comp_res.n_fires} | delta_auroc={comp_res.mean_paired_auroc_diff:+.4f} "
-                f"| extra_destroyed_top20={comp_res.additional_destroyed_in_budget:+.1f}"
+            "coverage_summary": coverage_summary(
+                comp_res.n_fires, comp_res.mean_paired_auroc_diff, comp_res.additional_destroyed_in_budget
             ),
         },
         checks=checks,
@@ -640,9 +643,6 @@ def _package_e1_causal_arm(
                     "candidate_id": "clay_4x_plus_spectral_py",
                 }
             ),
-            "inference": comp_res.contract.inference.model_copy(
-                update={"alpha": 0.05, "n_bootstrap": 2000}
-            ),
         }
     )
     aligned = pd.DataFrame(
@@ -651,6 +651,10 @@ def _package_e1_causal_arm(
             "cluster_id": sub["fire_key"].astype(str),
             "candidate_value": sub["auc_clay_4x_plus_spectral_py"].to_numpy(dtype=np.float64),
             "baseline_value": sub["auc_spectral_linear_py"].to_numpy(dtype=np.float64),
+            "n_structures": sub["n_total"],
+            "n_destroyed": sub["n_dest"],
+            "candidate_found": sub["t100_clay_4x_plus_spectral_py"],
+            "baseline_found": sub["t100_spectral_linear_py"],
         }
     )
     pb = comp_res.bootstrap
@@ -748,9 +752,8 @@ def _package_e1_causal_arm(
             "wins": comp_res.wins,
             "losses": comp_res.losses,
             "ties": comp_res.ties,
-            "coverage_summary": (
-                f"day+{day} | n_fires={comp_res.n_fires} | delta_auroc={comp_res.mean_paired_auroc_diff:+.4f} "
-                f"| extra_destroyed_top100={comp_res.additional_destroyed_in_budget:+.1f}"
+            "coverage_summary": coverage_summary(
+                comp_res.n_fires, comp_res.mean_paired_auroc_diff, comp_res.additional_destroyed_in_budget, day
             ),
         },
         checks=checks,
@@ -881,7 +884,7 @@ def package_e2_bundles(
     created_utc: str | None = None,
 ) -> list[dict[str, Any]]:
     """Package the 4 archive-backed E2 arms (2 Protocol A at L2, 2 Protocol B at L1)."""
-    from honua_fire.studies.e2_dfmc import _rmse, run_e2_dfmc
+    from honua_fire.studies.e2_dfmc import PROTOCOL_B_REPORT, _rmse, run_e2_dfmc
 
     report = e2_report if e2_report is not None else run_e2_dfmc(archive_root)
     planned = _inventory_planned_map(inventory)
@@ -922,6 +925,8 @@ def package_e2_bundles(
                     "claim_state": item.claim.state.value,
                     "evidence_level": item.evidence_level.value,
                 }
+                if protocol_key == "protocol_b_forward_25km_n8":
+                    out[key]["claim_id"] = item.claim.claim_id
         return out
 
     def _placebo_variants(protocol_key: str) -> dict[str, Any]:
@@ -978,9 +983,6 @@ def package_e2_bundles(
                         "candidate_id": cand_name,
                         "comparator_aliases": (base_name,),
                     }
-                ),
-                "inference": comp_res.contract.inference.model_copy(
-                    update={"alpha": 0.05, "n_bootstrap": 1000}
                 ),
             }
         )
@@ -1152,9 +1154,6 @@ def package_e2_bundles(
                         "comparator_aliases": (base_name,),
                     }
                 ),
-                "inference": comp_res.contract.inference.model_copy(
-                    update={"alpha": 0.05, "n_bootstrap": 1000}
-                ),
                 "validity": comp_res.contract.validity.model_copy(
                     update={"required_evidence_level": EvidenceLevel.L1_INTEGRITY}
                 ),
@@ -1189,19 +1188,11 @@ def package_e2_bundles(
             ),
             **decision_kwargs_from_contract(contract),
         )
-        discrepancies: list[DiscrepancyRecord] = []
-        if comp_kind == "hourly_hrrr_vs_daily_gridmet" and report.protocol_b_audit.discrepancy_notes:
-            discrepancies.append(
-                DiscrepancyRecord(
-                    discrepancy_id="e2-protob-f00-hgbr-pooled-rmse",
-                    claim_id=claim.claim_id,
-                    historical_reference="2.521 pp (prose report / Plan v4 reference for f00 HGBR pooled Hourly_HRRR_Base)",
-                    recomputed_value="2.5039 pp (archived w5_decisive_tests/dfmc_hourly_weather/results.json)",
-                    first_divergent_stage="archived_results_json",
-                    status="open",
-                    notes="Preserved verbatim without tuning; Protocol B raw predictions are not archived.",
-                )
-            )
+        sub_variants = _sub_variants("protocol_b_forward_25km_n8", comp_kind)
+        pooled_ids = {row["claim_id"] for key, row in sub_variants.items() if key.endswith(".pooled")}
+        discrepancies = [
+            d for d in report.protocol_b_audit.pooled_discrepancies if d.claim_id in pooled_ids
+        ]
         claims_doc = build_claims_document(
             run_id=run_id,
             study_id="E2",
@@ -1217,7 +1208,7 @@ def package_e2_bundles(
             "delta_rmse": comp_res.delta_rmse,
             "ci95_low": comp_res.ci95_low,
             "ci95_high": comp_res.ci95_high,
-            "sub_variants": _sub_variants("protocol_b_forward_25km_n8", comp_kind),
+            "sub_variants": sub_variants,
             "protocol_b_split_audit": {
                 "n_target_episodes_all": report.protocol_b_audit.n_target_episodes_all,
                 "n_target_episodes_coastal": report.protocol_b_audit.n_target_episodes_coastal,
@@ -1253,7 +1244,7 @@ def package_e2_bundles(
             claims_doc=claims_doc,
             aligned_rows=None,
             seeds={"bootstrap": contract.inference.seed},
-            input_digests=_collect_archive_hashes(archive_root, (results_rel, dataset_rel, audit_rel)),
+            input_digests=_collect_archive_hashes(archive_root, (results_rel, dataset_rel, audit_rel, PROTOCOL_B_REPORT)),
             missing_artifacts={
                 "protocol_b_row_predictions": "Protocol B per-row predictions are not archived; only results.json summary and dataset.csv.gz split geometry exist."
             },
@@ -2118,45 +2109,25 @@ def _extract_matched_arm_interval(
     return interval.oriented_effect, interval.oriented_ci_low, interval.oriented_ci_high
 
 
-def _validate_e6_spread_report_provenance(
-    spread: Any,
-    archive_root: Path,
-    required_files: tuple[str, ...],
-) -> dict[str, str]:
-    """Fail closed BEFORE packaging if an E6 spread report is synthetic or mismatches archive digests."""
-    report_digests = dict(getattr(spread, "input_digests", None) or {})
-    if not report_digests:
-        raise ValueError(
-            "Refusing to package E6 spread bundle: report.historical_spread.input_digests is empty."
-        )
-    for key, val in report_digests.items():
-        if "synthetic" in str(key).lower() or "synthetic" in str(val).lower():
-            raise ValueError(
-                f"Refusing to package synthetic E6 spread audit as historical California evidence "
-                f"(synthetic provenance marker: {key!r}={val!r})."
-            )
+def _validate_e6_spread_report_provenance(spread: E6HistoricalSpreadAudit, archive_root: Path) -> None:
+    """Recompute supplied summaries from their original inputs before writing either bundle."""
+    from honua_fire.studies.e6_physics_and_spread import (
+        E6_REQUIRED_FILES,
+        read_e6_historical_spread,
+    )
 
-    archive_digests = _collect_archive_hashes(archive_root, required_files)
-    missing_local = [rel for rel in required_files if rel not in archive_digests]
-    if missing_local:
-        raise ValueError(
-            f"Refusing to package E6 spread bundle: archive root lacks required files {missing_local}."
-        )
-
-    mismatches: list[str] = []
-    for rel in required_files:
-        rep_sha = report_digests.get(rel)
-        arch_sha = archive_digests[rel]
-        if rep_sha is None:
-            mismatches.append(f"{rel}: missing from report input_digests")
-        elif str(rep_sha) != str(arch_sha):
-            mismatches.append(f"{rel}: report={str(rep_sha)[:12]} != archive={str(arch_sha)[:12]}")
-    if mismatches:
-        raise ValueError(
-            "Refusing to package E6 spread bundle: report input_digests do not match local archive "
-            f"({'; '.join(mismatches)})."
-        )
-    return {rel: archive_digests[rel] for rel in required_files}
+    if not spread.input_digests:
+        raise ValueError("E6 spread report input_digests is empty.")
+    if any("synthetic" in f"{key} {value}".lower() for key, value in spread.input_digests.items()):
+        raise ValueError("Refusing to package synthetic E6 spread audit as historical California evidence.")
+    missing = [rel for rel in E6_REQUIRED_FILES if not (archive_root / rel).is_file()]
+    if missing:
+        raise ValueError(f"E6 spread archive lacks required files {missing}.")
+    observed = read_e6_historical_spread(archive_root)
+    if spread.input_digests != observed.input_digests:
+        raise ValueError("E6 spread report input_digests do not match local archive.")
+    if spread != observed:
+        raise ValueError("E6 historical_spread diverged from the local archive reconciliation.")
 
 
 def _serialize_paired_interval(interval: Any | None) -> dict[str, float | None] | None:
@@ -2175,15 +2146,15 @@ def package_e6_bundles(
     *,
     inventory: dict[str, Any],
     inventory_digest: str,
-    e6_report: Any | None = None,
+    e6_report: E6StudyResult | None = None,
     created_utc: str | None = None,
 ) -> list[dict[str, Any]]:
     """Package E6.reference.behave_and_rotation (L3) and E6.spread.historical_8fire_hh (L1)."""
     from honua_fire.studies.e6_physics_and_spread import (
         CALIFORNIA_8FIRE_SLUGS,
-        E6_REQUIRED_FILES,
         build_e6_reference_contract,
         build_e6_spread_contract,
+        e6_reference_outputs,
         run_e6_study,
         verify_e6_report_matches_contract,
     )
@@ -2209,10 +2180,13 @@ def package_e6_bundles(
         if e6_report is not None
         else run_e6_study(archive_root, reference_contract=ref_contract)
     )
-    if e6_report is not None:
-        verify_e6_report_matches_contract(report, ref_contract, check_contract_digest=False)
     ref_suite = report.reference_cases
-    if getattr(ref_suite, "reference_contract", None) is not None and e6_report is not None:
+    spread = report.historical_spread
+    if e6_report is not None:
+        verify_e6_report_matches_contract(report, ref_suite.reference_contract)
+        verify_e6_report_matches_contract(report, ref_contract, check_contract_digest=False)
+        if spread.resolved and archive_root is not None:
+            _validate_e6_spread_report_provenance(spread, archive_root)
         ref_contract = ref_suite.reference_contract.model_copy(
             update={
                 "decision": ref_suite.reference_contract.decision.model_copy(
@@ -2227,33 +2201,7 @@ def package_e6_bundles(
     rotation = ref_suite.clean.rotation
     finney_lb = ref_suite.finney_lb_check
     held_out = ref_suite.held_out_diagnostics
-    case_ids = tuple(c.case_id for c in golden.cases)
-    rel_errs = [float(c.ros_rel_error) for c in golden.cases]
-    zeros = [0.0 for _ in golden.cases]
-
-    pb_ref = paired_cluster_bootstrap_equal(
-        cluster_ids=case_ids,
-        candidate_values=rel_errs,
-        baseline_values=zeros,
-        metric_name="behave_ros_relative_error",
-        units="relative_error",
-        higher_is_better=False,
-        n_bootstrap=int(ref_contract.decision.thresholds.get("n_bootstrap", 1000)),
-        seed=int(ref_contract.inference.seed),
-    )
-    ref_aligned = pd.DataFrame(
-        [
-            {
-                "unit_id": c.case_id,
-                "cluster_id": c.case_id,
-                "candidate_value": float(c.ros_rel_error),
-                "baseline_value": 0.0,
-                "score": float(c.observed_ros_mps),
-                "decision": "pass" if c.passed else "fail",
-            }
-            for c in golden.cases
-        ]
-    )
+    pb_ref, ref_aligned, ref_metrics = e6_reference_outputs(ref_suite, ref_contract)
     ref_truth_hash = ref_contract.population.truth_hash
     ref_checks = [
         CheckResult(
@@ -2332,48 +2280,7 @@ def package_e6_bundles(
         omitted_stages=("gridded_landfire_weather_spread",),
         evidence_level=EvidenceLevel.L3_MODEL_REPLAY,
         folds={"n_golden_cases": golden.n_cases, "rotation_angles_deg": [0, 90, 180, 270]},
-        metrics={
-            "paired_bootstrap": pb_ref.model_dump(mode="json"),
-            "golden_summary": {
-                "n_cases": golden.n_cases,
-                "n_passed": golden.n_passed,
-                "max_ros_rel_error": golden.max_ros_rel_error,
-                "max_flame_length_rel_error": golden.max_flame_length_rel_error,
-            },
-            "finney_eq13_lb_check": {
-                "status": finney_lb.status.value,
-                "n_cases": finney_lb.n_cases,
-                "n_passed": finney_lb.n_passed,
-                "summary": finney_lb.summary,
-            },
-            "held_out_diagnostics": {
-                "status": held_out.status.value,
-                "n_cases": held_out.n_cases,
-                "n_passed": held_out.n_passed,
-                "max_ros_rel_error": held_out.max_ros_rel_error,
-                "max_flame_length_rel_error": held_out.max_flame_length_rel_error,
-                "summary": held_out.summary,
-                "cases": [c.model_dump(mode="json") for c in held_out.cases],
-            },
-            "rotation_symmetry": {
-                "min_mask_iou": rotation.min_mask_iou,
-                "max_phi_abs_diff": rotation.max_phi_abs_diff,
-                "status": rotation.status.value,
-            },
-            "orthogonal_fault_suite": {
-                "suite_passed": ref_suite.suite_passed,
-                "mph_fault_golden_status": ref_suite.fault_speed_unit_mph.golden.status.value,
-                "mph_fault_rotation_status": ref_suite.fault_speed_unit_mph.rotation.status.value,
-                "stencil_fault_golden_status": ref_suite.fault_ns_upwind_stencil.golden.status.value,
-                "stencil_fault_rotation_status": ref_suite.fault_ns_upwind_stencil.rotation.status.value,
-            },
-            "point_calculation_establishes_forecast_skill": False,
-            "coverage_summary": (
-                f"{golden.n_passed}/{golden.n_cases} selected INT-122 cases PASS "
-                f"(max ROS err {100.0 * golden.max_ros_rel_error:.2f}%), 4-cardinal IoU={rotation.min_mask_iou:.4f}; "
-                f"held-out FM7 diagnostic: {held_out.n_passed}/{held_out.n_cases}"
-            ),
-        },
+        metrics=ref_metrics,
         checks=ref_checks,
         claims_doc=ref_claims_doc,
         aligned_rows=ref_aligned,
@@ -2398,13 +2305,10 @@ def package_e6_bundles(
     )
 
     # 2. E6.spread.historical_8fire_hh (L1_INTEGRITY results.json summary only -> INSUFFICIENT_EVIDENCE)
-    spread = report.historical_spread
     if spread.resolved and archive_root is not None:
         sp_comp_id = "E6.spread.historical_8fire_hh"
         sp_planned = planned[sp_comp_id][1]
-        # Finding 10: Reject synthetic or digest-mismatched E6 spread reports BEFORE packaging
-        # (never overwrite synthetic markers with real local archive hashes!).
-        sp_digests = _validate_e6_spread_report_provenance(spread, archive_root, E6_REQUIRED_FILES)
+        sp_digests = spread.input_digests
         sp_base_contract = build_e6_spread_contract(
             arm_id="full_perimeter",
             weather_arm="HH",
@@ -2533,7 +2437,7 @@ def package_e6_bundles(
             checks=sp_checks,
             claims_doc=sp_claims_doc,
             aligned_rows=None,
-            seeds={"bootstrap": 20261213},
+            seeds={"bootstrap": sp_contract.inference.seed},
             input_digests=sp_digests,
             missing_artifacts={
                 "e6_raw_landfire_fuel_and_wind_grids": "Raw LANDFIRE fuel/wind rasters and perimeter masks omitted; L1 results.json reconciliation only."

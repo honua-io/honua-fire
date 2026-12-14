@@ -613,3 +613,22 @@ def test_e5_fixture_manifest_json_serializable_roundtrip() -> None:
     assert decoded["challenge_passed"] is True
     assert decoded["faulty"]["canary"]["code"] == "LABEL_LEAKAGE_DETECTED"
     assert decoded["clean"]["canary"]["code"] == "PASS"
+
+
+@pytest.mark.parametrize(
+    ("low", "high", "expected"),
+    [
+        (0.020000000000000004, 0.04, ClaimState.INCONCLUSIVE),
+        (-0.04, -0.020000000000000004, ClaimState.INCONCLUSIVE),
+        (np.nextafter(0.020000000000000004, np.inf), 0.04, ClaimState.SUPERIOR),
+        (-0.04, np.nextafter(-0.020000000000000004, -np.inf), ClaimState.INFERIOR),
+    ],
+)
+def test_directional_roundoff_at_nonzero_margin(low: float, high: float, expected: ClaimState) -> None:
+    decision = evaluate_claim_decision(
+        claim_id="mme_boundary", required_checks={"g4": CheckStatus.PASS},
+        oriented_effect=(low + high) / 2, ci_low=low, ci_high=high, decision_threshold=0.02,
+        n_independent_units=15, min_independent_units=5,
+    )
+    assert decision.state == expected
+    assert (decision.ci_low, decision.ci_high) == (low, high)

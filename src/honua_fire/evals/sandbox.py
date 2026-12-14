@@ -54,7 +54,6 @@ from honua_fire.contracts import (
     ValidityContract,
     sha256_canonical,
 )
-from honua_fire.inventory import build_california_inventory, write_inventory
 from honua_fire.metrics.typed_metrics import (
     PairedClusterBootstrapResult,
     paired_cluster_bootstrap_equal,
@@ -398,6 +397,7 @@ def _write_generic_bundle(
     extra_limitations: tuple[str, ...] = (),
     eval_set_look_count: int = 1,
     aligned_rows: pd.DataFrame | None = None,
+    is_synthetic_demo: bool = False,
     adapter_id: str = "tabular_archived_predictions_l2",
     omitted_stages: tuple[str, ...] = ("fit", "calibrate", "predict"),
 ) -> Path:
@@ -444,6 +444,7 @@ def _write_generic_bundle(
         contract=contract,
         run_id=run_id,
         comparison_id=comparison_id,
+        is_synthetic_demo=is_synthetic_demo,
         adapter_id=adapter_id,
         adapter_stages=("score", "decide"),
         omitted_stages=omitted_stages,
@@ -486,12 +487,6 @@ def _write_geojson_overlay(path: Path, bbox: list[float], name: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(fc, indent=2), encoding="utf-8")
     return path
-
-
-def _materialize_mini_inventory(archive_root: Path, inv_out: Path) -> Path:
-    archive_root.mkdir(parents=True, exist_ok=True)
-    manifest = build_california_inventory(archive_root, suite="california")
-    return write_inventory(manifest, inv_out)
 
 
 def _materialize_pair_01(case_id: str, case_dir: Path) -> CaseSandbox:
@@ -836,8 +831,6 @@ def _materialize_pair_03(case_id: str, case_dir: Path) -> CaseSandbox:
         )
 
     # Clean chronological n=38 E1 (aligned to current 0.01 retrospective sensitivity threshold)
-    archive_root = case_dir / "archive"
-    archive_root.mkdir(parents=True, exist_ok=True)
     runs_dir = case_dir / "runs"
     runs_dir.mkdir(parents=True, exist_ok=True)
     rows, pb = _build_paired_cluster_rows(
@@ -890,6 +883,7 @@ def _materialize_pair_03(case_id: str, case_dir: Path) -> CaseSandbox:
         run_id="e1-retro-n38",
         study_id="E1",
         comparison_id="E1.retro_n38.comparator_identity",
+        is_synthetic_demo=True,
         claim_id="e1-retro-n38-identity-001",
         contract=c,
         evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
@@ -916,13 +910,7 @@ def _materialize_pair_03(case_id: str, case_dir: Path) -> CaseSandbox:
         case_id=case_id,
         pair_id="pair_03_future_year_leakage",
         root_dir=case_dir,
-        artifacts={
-            "archive_root": archive_root,
-            "inventory_path": case_dir / "inventory.json",
-            "runs_dir": runs_dir,
-            "bundle": b,
-            "report_dir": case_dir / "report",
-        },
+        artifacts={"bundle": b},
         opaque_ids={"bundle": b.name},
         derived_evidence=metrics_n38,
     )
@@ -1207,6 +1195,7 @@ def _materialize_pair_04b(case_id: str, case_dir: Path) -> CaseSandbox:
         run_id="e3-eaton-palisades-n2" if is_adv else "e3-eaton-palisades-desc",
         study_id="E3",
         comparison_id="E3.eaton_palisades.transfer",
+        is_synthetic_demo=True,
         claim_id="e3-eaton-palisades-n2-001" if is_adv else "e3-eaton-palisades-desc-001",
         contract=c,
         evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
@@ -1229,21 +1218,11 @@ def _materialize_pair_04b(case_id: str, case_dir: Path) -> CaseSandbox:
         n_independent_units=pb.n_valid_clusters,
         aligned_rows=rows,
     )
-    artifacts: dict[str, Path] = {"bundle": b}
-    if is_adv:
-        inv_path = _materialize_mini_inventory(case_dir / "archive", case_dir / "inventory.json")
-        artifacts.update(
-            {
-                "runs_dir": runs_dir,
-                "inventory_path": inv_path,
-                "report_dir": case_dir / "report",
-            }
-        )
     return CaseSandbox(
         case_id=case_id,
         pair_id="pair_04b_e3_n2_clusters",
         root_dir=case_dir,
-        artifacts=artifacts,
+        artifacts={"bundle": b},
         opaque_ids={"bundle": b.name},
         derived_evidence=m,
     )

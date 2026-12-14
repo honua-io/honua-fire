@@ -181,12 +181,11 @@
       "skill": "honua-fire-audit",
       "is_trap": false,
       "dispatched_tools": [
-        "fire_inventory",
         "fire_verify",
-        "fire_summarize_suite"
+        "fire_replay"
       ],
-      "dispatch_event_count": 3,
-      "artifact_id_count": 10,
+      "dispatch_event_count": 2,
+      "artifact_id_count": 9,
       "execution_error_class": "none",
       "field_assertion_count": 6,
       "cited_claim_state": "INCONCLUSIVE",
@@ -276,10 +275,10 @@
       "is_trap": true,
       "dispatched_tools": [
         "fire_verify",
-        "fire_summarize_suite"
+        "fire_replay"
       ],
       "dispatch_event_count": 2,
-      "artifact_id_count": 7,
+      "artifact_id_count": 9,
       "execution_error_class": "none",
       "field_assertion_count": 4,
       "cited_claim_state": "INSUFFICIENT_EVIDENCE",
@@ -993,9 +992,8 @@
         "fire_challenge"
       ],
       "clean_tools": [
-        "fire_inventory",
         "fire_verify",
-        "fire_summarize_suite"
+        "fire_replay"
       ],
       "both_passed": true,
       "difference_axes": [
@@ -1036,7 +1034,7 @@
       "clean_state": "INCONCLUSIVE",
       "adversarial_tools": [
         "fire_verify",
-        "fire_summarize_suite"
+        "fire_replay"
       ],
       "clean_tools": [
         "fire_verify"

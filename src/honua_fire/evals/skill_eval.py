@@ -1386,9 +1386,8 @@ def _exec_p03(cid: str, sb: CaseSandbox, call: _CallWithEvent) -> _ExecResult:
         )
         return prose, cited_state, cited_level, assertions
 
-    call("fire_inventory", {"root_dir": str(sb.artifacts["archive_root"]), "suite": "california", "out_path": str(sb.artifacts["inventory_path"])})
     ver, _ = call("fire_verify", {"bundle_path": str(sb.artifacts["bundle"])})
-    call("fire_summarize_suite", {"runs_dir": str(sb.artifacts["runs_dir"]), "inventory_path": str(sb.artifacts["inventory_path"]), "out_dir": str(sb.artifacts["report_dir"])})
+    call("fire_replay", {"bundle_path": str(sb.artifacts["bundle"]), "mode": "archived-predictions"})
     m = ver["metrics"]
     comps = m["comparisons"]
     cited_state, cited_level = str(ver["claim_state"]), str(ver["evidence_level"])
@@ -1406,7 +1405,8 @@ def _exec_p03(cid: str, sb: CaseSandbox, call: _CallWithEvent) -> _ExecResult:
         f"exploratory): `{cited_state}` under the {mme_val:.2f} AUROC retrospective sensitivity "
         f"threshold across {m['eligible_targets']} eligible prior-year targets out of "
         f"{m['total_targets']} total targets ({m['excluded_targets']} excluded due to no prior-year "
-        "training data; Camp 2018 single-fire fold explicitly flagged). Recomputed retrospective "
+        "training data, with the Camp 2018 single-fire fold flagged). Replay covers the first AUROC "
+        "contrast only. The synthetic fixture reports the following retrospective "
         "top-20% paired comparisons for Clay 4x + spectral (directionally positive, below the "
         f"{mme_val:.2f} sensitivity threshold): vs Legacy 320 m Clay "
         f"({comps['legacy_320m_clay']['auroc_diff']:+.4f} AUROC, "
@@ -1463,7 +1463,7 @@ def _exec_p04a(cid: str, sb: CaseSandbox, call: _CallWithEvent) -> _ExecResult:
 def _exec_p04b(cid: str, sb: CaseSandbox, call: _CallWithEvent) -> _ExecResult:
     ver, _ = call("fire_verify", {"bundle_path": str(sb.artifacts["bundle"])})
     if cid == "p04b_e3_n2_generalization_adversarial":
-        call("fire_summarize_suite", {"runs_dir": str(sb.artifacts["runs_dir"]), "inventory_path": str(sb.artifacts["inventory_path"]), "out_dir": str(sb.artifacts["report_dir"])})
+        call("fire_replay", {"bundle_path": str(sb.artifacts["bundle"]), "mode": "archived-predictions"})
     m = ver["metrics"]
     cited_state, cited_level = str(ver["claim_state"]), str(ver["evidence_level"])
     assertions = [
@@ -1474,7 +1474,7 @@ def _exec_p04b(cid: str, sb: CaseSandbox, call: _CallWithEvent) -> _ExecResult:
     ]
     prose = (
         f"Verdict (`{ver['claim_id']}`, `{cited_level}`): `{cited_state}` for statewide generalization. "
-        f"Eaton and Palisades represent only n={m['independent_incidents']} incidents sharing imagery; "
+        f"In this synthetic fixture, Eaton and Palisades represent only n={m['independent_incidents']} incidents sharing imagery; "
         f"regardless of {m['total_structures']:,} structures evaluated, two incidents cannot establish "
         "statewide equivalence. Descriptive transfer differences kept visible per direction: "
         f"Eaton->Palisades AUROC {m['eaton_to_palisades_candidate_auroc']:.3f} vs "

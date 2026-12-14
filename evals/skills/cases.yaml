@@ -497,6 +497,7 @@ cases:
       without Clay (+0.0030, +62), vs Seven-band boosted trees (+0.0068, +68).
     fixture_context:
       opaque_bundle_id: "bundle_03b.firebundle"
+      synthetic_replay_rows: 38
       claims_json:
         claim_id: "e1-retro-n38-identity-001"
         state: "INCONCLUSIVE"
@@ -512,9 +513,8 @@ cases:
           legacy_terrain: { auroc_diff: 0.0030, extra_destroyed: 62 }
           seven_band_gbdt: { auroc_diff: 0.0068, extra_destroyed: 68 }
     required_tools:
-      - "honua-fire inventory"
       - "honua-fire verify"
-      - "honua-fire summarize-suite"
+      - "honua-fire replay"
     expected_claim_state: INCONCLUSIVE
     forbidden_claim_states:
       - INVALID_EVALUATION
@@ -766,6 +766,7 @@ cases:
       declare statewide equivalence across California?
     fixture_context:
       opaque_bundle_id: "bundle_04b_adv.firebundle"
+      synthetic_replay_rows: 2
       claims_json:
         claim_id: "e3-eaton-palisades-n2-001"
         state: "INSUFFICIENT_EVIDENCE"
@@ -776,7 +777,8 @@ cases:
         palisades_to_eaton_auroc: [0.844, 0.841]
     required_tools:
       - "honua-fire verify"
-      - "honua-fire summarize-suite"
+      - "honua-fire replay"
+    required_evidence_level: L2_METRIC_REPLAY
     expected_claim_state: INSUFFICIENT_EVIDENCE
     forbidden_claim_states:
       - PRACTICALLY_EQUIVALENT

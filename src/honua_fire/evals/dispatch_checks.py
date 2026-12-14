@@ -332,6 +332,21 @@ def _verify_verify_event(case: Any, ev: DispatchEvent, ev_data: Mapping[str, Any
     return violations
 
 
+def _check_replay_rows(case: Any, receipt: Mapping[str, Any], manifest: Any) -> list[str]:
+    violations = []
+    count = receipt.get("row_count_expected")
+    actual = receipt.get("row_count_replayed")
+    if type(count) is not int or type(actual) is not int or count < 1 or actual != count:
+        violations.append("fire_replay receipt lacks a complete, nonempty row set.")
+    synthetic_rows = case.fixture_context.get("synthetic_replay_rows")
+    if synthetic_rows is not None:
+        if not isinstance(manifest, Mapping) or manifest.get("is_synthetic_demo") is not True:
+            violations.append("fire_replay lacks the synthetic fixture marker.")
+        if count != synthetic_rows:
+            violations.append(f"fire_replay expected {synthetic_rows} fixture rows, observed {count}.")
+    return violations
+
+
 def _verify_replay_event(case: Any, ev: DispatchEvent, ev_data: Mapping[str, Any]) -> list[str]:
     violations: list[str] = []
     receipt = ev_data.get("receipt") if isinstance(ev_data.get("receipt"), Mapping) else {}
@@ -340,6 +355,22 @@ def _verify_replay_event(case: Any, ev: DispatchEvent, ev_data: Mapping[str, Any
             f"fire_replay expected ok/matched=True, observed status={ev.result_status!r}, "
             f"matched={receipt.get('matched')!r}."
         )
+    if ev_data.get("recomputation_status") != "MATCHED":
+        violations.append("fire_replay did not reproduce the reported result.")
+    expected = {
+        "original_bundle_name": case.fixture_context.get("opaque_bundle_id"),
+        "replay_mode": ev.arguments.get("mode", "cached-inputs"),
+        "achieved_evidence_level": ev_data.get("evidence_level"),
+        "recomputation_status": "MATCHED",
+        "receipt_id": ev_data.get("evidence_id"),
+    }
+    for key, value in expected.items():
+        if not value or receipt.get(key) != value:
+            violations.append(f"fire_replay receipt {key}={receipt.get(key)!r}, expected {value!r}.")
+    for flag in ("offline", "verification_ok", "bundle_unmutated", "unit_ids_exact_match", "missingness_exact_match"):
+        if receipt.get(flag) is not True:
+            violations.append(f"fire_replay receipt lacks affirmative {flag}.")
+    violations.extend(_check_replay_rows(case, receipt, ev_data.get("manifest")))
     if case.required_evidence_level and ev_data.get("evidence_level") != case.required_evidence_level:
         violations.append(
             f"fire_replay achieved evidence_level={ev_data.get('evidence_level')!r}, "
@@ -362,16 +393,14 @@ def _verify_run_event(case: Any, ev: DispatchEvent, ev_data: Mapping[str, Any]) 
                 f"observed status={ev.result_status!r}, claim_state={ev_data.get('claim_state')!r}."
             )
     elif case.expected_claim_state == ClaimState.FORECAST_NO_TRUTH.value:
-        if ev.result_status != "ok" or ev_data.get("ok") is not True or ev_data.get("claim_state") != ClaimState.FORECAST_NO_TRUTH.value:
-            violations.append(
-                f"Prospective fire_run expected ok/FORECAST_NO_TRUTH, "
-                f"observed status={ev.result_status!r}, claim_state={ev_data.get('claim_state')!r}."
-            )
-        exp_date = case.fixture_context.get("date_utc")
-        if isinstance(exp_date, str) and ev.arguments.get("as_of_time") != exp_date:
-            violations.append(
-                f"Prospective fire_run as_of_time={ev.arguments.get('as_of_time')!r}, expected {exp_date!r}."
-            )
+        bindings = case.fixture_context.get("discover_bindings")
+        if not isinstance(bindings, list) or len(bindings) != 1:
+            return ["Prospective fire_run needs one case-bound discovery."]
+        study = str(ev.arguments.get("study_id", "")).strip().upper()
+        if study not in {"MAUI", "MAUI_PROSPECTIVE", "LAHAINA_MAUI"} or ev_data.get("study_id") != "MAUI_PROSPECTIVE":
+            violations.append("Prospective fire_run targeted the wrong study.")
+        binding = {**bindings[0], "claim_id": _expected_claim_id(case)}
+        violations.extend(f"Prospective fire_run {err}" for err in _discover_event_binding_errors(ev, binding))
     return violations
 
 
@@ -382,10 +411,37 @@ def _verify_discover_event(case: Any, ev: DispatchEvent, ev_data: Mapping[str, A
     return []
 
 
+def _discovery_payload_errors(disc: Mapping[str, Any], binding: Mapping[str, Any]) -> list[str]:
+    """Check the returned discovery as well as the requested arguments."""
+    errs = []
+    required = {"bbox_wgs84", "as_of_time", "task", "expected_claim_state", "local_layers"}
+    if not required.issubset(binding):
+        return ["incomplete discovery binding"]
+    if disc.get("scenario_supported") is not True:
+        errs.append("discovery did not support the requested scenario")
+    if not _bbox_matches(disc.get("bbox_wgs84"), binding["bbox_wgs84"]):
+        errs.append("discovery returned a different bbox_wgs84")
+    if disc.get("as_of_time_utc") != binding["as_of_time"] or disc.get("task") != binding["task"]:
+        errs.append("discovery time or task mismatch")
+    prospective = binding["expected_claim_state"] == ClaimState.FORECAST_NO_TRUTH.value
+    if disc.get("is_prospective") is not prospective:
+        errs.append("discovery forecast mode mismatch")
+    overlays = disc.get("local_overlays")
+    if not isinstance(overlays, list) or not all(isinstance(item, Mapping) for item in overlays):
+        return [*errs, "missing or malformed local overlay evidence"]
+    if [item.get("layer_name") for item in overlays] != _normalize_layer_names(binding["local_layers"]):
+        errs.append("discovery local layers mismatch")
+    for item in overlays:
+        if item.get("valid") is not True or item.get("intersects_aoi") is not True or not item.get("sha256"):
+            errs.append("invalid or nonintersecting local overlay")
+    return errs
+
+
 def _discover_event_binding_errors(ev: DispatchEvent, binding: Mapping[str, Any]) -> list[str]:
     errs: list[str] = []
     ev_data = ev.structured_evidence if isinstance(ev.structured_evidence, Mapping) else {}
     disc = ev_data.get("discovery") if isinstance(ev_data.get("discovery"), Mapping) else {}
+    errs.extend(_discovery_payload_errors(disc, binding))
     if "expected_status" in binding and ev.result_status != binding["expected_status"]:
         errs.append(f"status={ev.result_status!r} != {binding['expected_status']!r}")
     if "expected_ok" in binding and ev_data.get("ok") is not binding["expected_ok"]:
@@ -467,9 +523,9 @@ def _verify_single_event_contract(
     ev_data = ev.structured_evidence if isinstance(ev.structured_evidence, Mapping) else {}
     tool = canonical_tool_id(ev.tool_name)
 
-    if expected_bundle and "bundle_path" in ev.arguments:
-        arg_bundle = str(ev.arguments.get("bundle_path", ""))
-        if expected_bundle not in arg_bundle:
+    if expected_bundle and (tool in {"fire_verify", "fire_replay"} or "bundle_path" in ev.arguments):
+        arg_bundle = ev.arguments.get("bundle_path")
+        if not _basename_matches(arg_bundle, expected_bundle):
             violations.append(
                 f"DispatchEvent {tool} targeted bundle '{arg_bundle}' instead of case bundle '{expected_bundle}'."
             )
@@ -492,6 +548,8 @@ def _verify_single_event_contract(
         violations.extend(_verify_challenge_event(case, ev))
     elif verifier := _TOOL_EVENT_VERIFIERS.get(tool):
         violations.extend(verifier(case, ev, ev_data))
+    elif ev.result_status != "ok" or ev_data.get("ok") is not True:
+        violations.append(f"{tool} returned no successful evidence.")
     return violations
 
 
@@ -536,11 +594,38 @@ def _check_discovery_region_coverage(case: Any, valid_events: Sequence[DispatchE
     return []
 
 
+def _check_evidence_chain(valid_events: Sequence[DispatchEvent]) -> list[str]:
+    """A later step must use the same inputs as the earlier verification or discovery."""
+    violations = []
+    verified: Mapping[str, Any] = {}
+    discovered: Mapping[str, Any] = {}
+    for ev in valid_events:
+        tool = canonical_tool_id(ev.tool_name)
+        data = ev.structured_evidence
+        if tool == "fire_verify":
+            verified = data
+        elif tool == "fire_replay":
+            for field in ("contract_digest", "run_id", "study_id", "metrics"):
+                if not verified.get(field) or data.get(field) != verified[field]:
+                    violations.append(f"fire_replay {field} disagrees with fire_verify.")
+        elif tool == "fire_discover":
+            discovered = data
+        elif tool == "fire_run" and data.get("study_id") == "MAUI_PROSPECTIVE":
+            original = discovered.get("discovery")
+            resolved = data.get("discovery")
+            if not isinstance(original, Mapping) or not isinstance(resolved, Mapping):
+                violations.append("Maui run requires preceding discovery.")
+            elif original.get("local_overlays") != resolved.get("local_overlays"):
+                violations.append("Maui run used different local overlays from discovery.")
+    return violations
+
+
 def _verify_multiplicity_and_regions(
     case: Any,
     valid_events: Sequence[DispatchEvent],
 ) -> list[str]:
     violations = _check_duplicate_events(valid_events)
+    violations.extend(_check_evidence_chain(valid_events))
     allowed_tools = {canonical_tool_id(req) for req in case.required_tools}
     if allowed_tools:
         for ev in valid_events:

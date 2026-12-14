@@ -377,6 +377,47 @@ def evaluate_spatial_shift_localization(
     mean_drop = float(np.mean(drops))
     n_inc = int(len(drops))
     n_dropped = int(np.sum(drops > 0.0))
+    return evaluate_spatial_shift_summary(
+        arm_name=arm_name,
+        shift_meters=shift_meters,
+        metric_name=metric_name,
+        mean_real=mean_real,
+        mean_shifted=mean_shifted,
+        mean_drop=mean_drop,
+        n_inc=n_inc,
+        n_dropped=n_dropped,
+        min_expected_drop=min_expected_drop,
+        min_drop_fraction=min_drop_fraction,
+        real_within_100m_pair_acc=real_within_100m_pair_acc,
+        shifted_within_100m_pair_acc=shifted_within_100m_pair_acc,
+        max_shifted_pair_acc=max_shifted_pair_acc,
+    )
+
+
+def evaluate_spatial_shift_summary(
+    *,
+    arm_name: str,
+    mean_real: float,
+    mean_shifted: float,
+    mean_drop: float,
+    n_inc: int,
+    n_dropped: int,
+    shift_meters: float = 100.0,
+    metric_name: str = "mean_incident_auroc",
+    min_expected_drop: float = 0.05,
+    min_drop_fraction: float = 0.75,
+    real_within_100m_pair_acc: float | None = None,
+    shifted_within_100m_pair_acc: float | None = None,
+    max_shifted_pair_acc: float = 0.65,
+) -> SpatialShiftLocalizationResult:
+    """Apply the same drop and consistency gates to observed or archived aggregates."""
+    if n_inc <= 0 or not 0 <= n_dropped <= n_inc or shift_meters <= 0:
+        raise ValueError("Invalid spatial-shift count or distance.")
+    if not np.isfinite([mean_real, mean_shifted, mean_drop]).all():
+        raise ValueError("Spatial-shift scores must be finite.")
+    for accuracy in (real_within_100m_pair_acc, shifted_within_100m_pair_acc):
+        if accuracy is not None and not 0 <= accuracy <= 1:
+            raise ValueError("Spatial-shift pair accuracy outside [0, 1].")
     drop_frac = float(n_dropped / n_inc)
 
     reasons: list[str] = []

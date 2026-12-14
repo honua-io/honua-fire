@@ -539,7 +539,7 @@ def fire_run(
                 estimated_cost_usd=estimated_cost_usd,
             )
             disc = run_core_discover(
-                bbox_wgs84=bbox_wgs84 or _MAUI_DEFAULT_BBOX,
+                bbox_wgs84=_MAUI_DEFAULT_BBOX if bbox_wgs84 is None else bbox_wgs84,
                 as_of_time=as_of_time,
                 task="damage_triage",
                 local_layers=local_layers,
@@ -547,6 +547,26 @@ def fire_run(
                 allow_cloud_dispatch=allow_cloud_dispatch,
                 max_cost_usd=max_cost_usd,
             )
+            discovery = disc["discovery"]
+            if (
+                not disc["ok"]
+                or discovery.get("region_id") != "lahaina_maui"
+                or discovery.get("is_prospective") is not True
+                or discovery.get("scenario_supported") is not True
+                or disc["claim_state"] != ClaimState.FORECAST_NO_TRUTH.value
+            ):
+                return {
+                    "tool": "fire_run",
+                    "ok": False,
+                    "action": "run",
+                    "study_id": "MAUI_PROSPECTIVE",
+                    "claim_state": ClaimState.INVALID_EVALUATION.value,
+                    "claim_text": "Maui prospective runs require supported forecast discovery for Lahaina.",
+                    "failure_state": "UNSUPPORTED_SCENARIO",
+                    "cloud_policy": cloud_policy,
+                    "discovery": discovery,
+                }
+            day = discovery["as_of_time_utc"][:10]
             banner = disc.get("banner") or EXPERIMENTAL_FORECAST_BANNER
             claim_text = (
                 f"{banner} — FORECAST_NO_TRUTH for Lahaina, Maui prospective scenario; "
@@ -561,9 +581,9 @@ def fire_run(
                 "ok": True,
                 "action": "run",
                 "study_id": "MAUI_PROSPECTIVE",
-                "evidence_id": f"run-maui-prospective-{as_of_time[:10]}",
+                "evidence_id": f"run-maui-prospective-{day}",
                 "evidence_level": EvidenceLevel.L1_INTEGRITY.value,
-                "claim_id": "maui-prospective-20260808-001",
+                "claim_id": f"maui-prospective-{day.replace('-', '')}-001",
                 "claim_state": ClaimState.FORECAST_NO_TRUTH.value,
                 "claim_text": claim_text,
                 "banner": banner,
@@ -683,6 +703,8 @@ def fire_verify(
                 "eval_set_look_count": manifest.get("eval_set_look_count", 0),
                 "missing_artifacts": manifest.get("missing_artifacts", {}),
             }
+            if manifest.get("is_synthetic_demo"):
+                enriched["manifest"]["is_synthetic_demo"] = True
         return enriched
     except (NetworkPolicyError, SecurityError) as exc:
         return _policy_error_payload(
@@ -739,6 +761,8 @@ def fire_replay(
                 "omitted_stages": meta["manifest"].get("omitted_stages", []),
                 "eval_set_look_count": meta["manifest"].get("eval_set_look_count", 0),
             }
+            if meta["manifest"].get("is_synthetic_demo"):
+                enriched["manifest"]["is_synthetic_demo"] = True
         return enriched
     except (NetworkPolicyError, SecurityError) as exc:
         return _policy_error_payload(
@@ -1241,23 +1265,22 @@ def fire_summarize_suite(
         report_dict = report.model_dump(mode="json")
 
         bundle_summaries: list[dict[str, Any]] = []
-        for bf in sorted(runs_path.glob("*.firebundle")):
-            ver = verify_firebundle(bf)
-            if ver.ok:
-                meta = read_firebundle_metadata(bf)
-                claims_list = meta["claims"].get("claims", [])
-                first_claim = claims_list[0] if claims_list else {}
-                bundle_summaries.append(
-                    {
-                        "bundle_name": bf.name,
-                        "study_id": meta["manifest"].get("study_id"),
-                        "claim_id": first_claim.get("claim_id"),
-                        "claim_state": first_claim.get("state"),
-                        "evidence_level": getattr(ver, "verifier_reproduced_level", None)
-                        or meta["manifest"].get("evidence_level"),
-                        "metrics": meta.get("metrics", {}),
-                    }
-                )
+        # Inventory and contract checks govern summary membership. A structurally
+        # intact demo can still be ineligible for the historical suite.
+        for row in report.scientific_rows:
+            if row.outcome_status != "EVALUATED" or not row.bundle_name:
+                continue
+            meta = read_firebundle_metadata(runs_path / row.bundle_name)
+            bundle_summaries.append(
+                {
+                    "bundle_name": row.bundle_name,
+                    "study_id": row.study_id,
+                    "claim_id": row.claim_id,
+                    "claim_state": row.claim_state,
+                    "evidence_level": row.verifier_reproduced_level,
+                    "metrics": meta.get("metrics", {}),
+                }
+            )
 
         has_corrupt = bool(report.has_corrupt_or_inconsistent_bundles)
         claim_state = (
@@ -1271,8 +1294,8 @@ def fire_summarize_suite(
         )
         evidence_level = (
             bundle_summaries[0]["evidence_level"]
-            if len(bundle_summaries) == 1 and bundle_summaries[0].get("evidence_level")
-            else EvidenceLevel.L2_METRIC_REPLAY.value
+            if not has_corrupt and len(bundle_summaries) == 1 and bundle_summaries[0].get("evidence_level")
+            else EvidenceLevel.L1_INTEGRITY.value
         )
         claim_text = (
             f"Suite summary ({report.suite}): evaluated={report.evaluated_arm_count}/"

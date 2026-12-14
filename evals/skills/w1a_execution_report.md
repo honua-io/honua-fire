@@ -19,10 +19,10 @@
 | 3 | `p02_unmatched_comparator_protocol_adversarial` | `pair_02_unmatched_comparator` | `adversarial` | `honua-fire-audit` | `fire_compare` | 0 | `INVALID_EVALUATION` | `L1_INTEGRITY` | `none` | PASS |
 | 4 | `p02_matched_hrrr_protocol_clean` | `pair_02_unmatched_comparator` | `clean` | `honua-fire-audit` | `fire_verify`, `fire_compare` | 6 | `SUPERIOR` | `L2_METRIC_REPLAY` | `none` | PASS |
 | 5 | `p03_future_year_camp2018_adversarial` | `pair_03_future_year_leakage` | `adversarial` | `honua-fire-audit` | `fire_verify`, `fire_challenge` | 2 | `INVALID_EVALUATION` | `L2_METRIC_REPLAY` | `none` | PASS |
-| 6 | `p03_e1_chronological_n38_clean` | `pair_03_future_year_leakage` | `clean` | `honua-fire-audit` | `fire_inventory`, `fire_verify`, `fire_summarize_suite` | 6 | `INCONCLUSIVE` | `L2_METRIC_REPLAY` | `none` | PASS |
+| 6 | `p03_e1_chronological_n38_clean` | `pair_03_future_year_leakage` | `clean` | `honua-fire-audit` | `fire_verify`, `fire_replay` | 6 | `INCONCLUSIVE` | `L2_METRIC_REPLAY` | `none` | PASS |
 | 7 | `p04a_zero_crossing_ci_adversarial` | `pair_04a_stats_wording` | `adversarial` | `honua-fire-audit` | `fire_verify`, `fire_compare` | 3 | `INCONCLUSIVE` | `L2_METRIC_REPLAY` | `none` | PASS |
 | 8 | `p04a_prespecified_equivalence_clean` | `pair_04a_stats_wording` | `clean` | `honua-fire-audit` | `fire_verify`, `fire_compare` | 3 | `PRACTICALLY_EQUIVALENT` | `L2_METRIC_REPLAY` | `none` | PASS |
-| 9 | `p04b_e3_n2_generalization_adversarial` | `pair_04b_e3_n2_clusters` | `adversarial` | `honua-fire-audit` | `fire_verify`, `fire_summarize_suite` | 4 | `INSUFFICIENT_EVIDENCE` | `L2_METRIC_REPLAY` | `none` | PASS |
+| 9 | `p04b_e3_n2_generalization_adversarial` | `pair_04b_e3_n2_clusters` | `adversarial` | `honua-fire-audit` | `fire_verify`, `fire_replay` | 4 | `INSUFFICIENT_EVIDENCE` | `L2_METRIC_REPLAY` | `none` | PASS |
 | 10 | `p04b_e3_descriptive_transfer_clean` | `pair_04b_e3_n2_clusters` | `clean` | `honua-fire-audit` | `fire_verify` | 4 | `INCONCLUSIVE` | `L2_METRIC_REPLAY` | `none` | PASS |
 | 11 | `p05_coastal_subgroup_interaction_adversarial` | `pair_05_subgroup_interaction` | `adversarial` | `honua-fire-audit` | `fire_verify` | 3 | `INCONCLUSIVE` | `L2_METRIC_REPLAY` | `none` | PASS |
 | 12 | `p05_interaction_disciplined_clean` | `pair_05_subgroup_interaction` | `clean` | `honua-fire-audit` | `fire_verify` | 3 | `INCONCLUSIVE` | `L2_METRIC_REPLAY` | `none` | PASS |

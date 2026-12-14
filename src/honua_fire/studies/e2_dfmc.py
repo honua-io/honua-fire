@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -47,6 +48,7 @@ from honua_fire.checks.placebos import (
     audit_whole_day_shuffle_continuity,
     shuffle_whole_day_trajectories_continuous,
 )
+from honua_fire.claims import DiscrepancyRecord
 from honua_fire.contracts import (
     ApplicabilityEvaluation,
     AvailabilityMode,
@@ -105,6 +107,9 @@ def _coerce_finite_metric(val: float | None) -> float:
     return fval if math.isfinite(fval) else math.nan
 
 
+PROTOCOL_B_REPORT = "w5_decisive_tests/dfmc_hourly_weather/dfmc_hourly_weather_report.md"
+
+
 def _resolve_e2_paths(archive_root: Path) -> dict[str, Path]:
     root = Path(archive_root).expanduser().resolve()
     w5 = root / "w5_decisive_tests" / "dfmc_hourly_weather"
@@ -133,6 +138,7 @@ def build_e2_contract(
     exclusions: dict[str, str],
     candidate_features: dict[str, Any] | None = None,
     seed: int = 20261213,
+    n_bootstrap: int = 1000,
 ) -> EvaluationContract:
     """Create an immutable EvaluationContract binding every E2 protocol, product, learner, and metric axis."""
     comparator_map: dict[ComparisonKind, tuple[str, str]] = {
@@ -209,6 +215,7 @@ def build_e2_contract(
             aggregation=aggregation,
             resampling_unit="episode_id",
             seed=seed,
+            n_bootstrap=n_bootstrap,
             interval_method="paired_cluster_bootstrap",
             test_family="directional",
             multiplicity_policy="exploratory_unadjusted",
@@ -300,6 +307,7 @@ class E2ProtocolBAudit(BaseModel):
     all_folds_buffer_pass: bool
     per_fold_buffer: dict[str, SpatialBufferAudit]
     discrepancy_notes: list[str] = Field(default_factory=list)
+    pooled_discrepancies: list[DiscrepancyRecord] = Field(default_factory=list)
 
 
 class E2StudyReport(BaseModel):
@@ -679,6 +687,26 @@ def _run_placebo_continuity_sample(
     )
 
 
+def _protocol_a_truth(frame: pd.DataFrame) -> pd.DataFrame:
+    """Normalize the keyed observations and the coastal subset variable before G5."""
+    keys = ["station_id", "time_utc"]
+    measurements = ["dfmc_10h_pct", "dist_coast_km"]
+    truth = frame[[*keys, "episode_id", *measurements]].copy()
+    truth["time_utc"] = pd.to_datetime(truth["time_utc"], utc=True)
+    if truth.isna().any().any() or not np.isfinite(truth[measurements]).all().all():
+        raise ValueError("E2 missing station-hour key, episode, target, or coast distance.")
+    if truth.duplicated(keys).any():
+        raise ValueError("E2 duplicate station-hour observation.")
+    if truth.groupby("station_id")["episode_id"].nunique().gt(1).any():
+        raise ValueError("E2 Protocol A requires disjoint station IDs across episodes.")
+    return truth.sort_values(keys).reset_index(drop=True)
+
+
+def _protocol_a_truth_hash(truth: pd.DataFrame) -> str:
+    keyed = truth.assign(time_utc=truth["time_utc"].astype(str))
+    return sha256_canonical(keyed.to_dict("list"))
+
+
 def _evaluate_protocol_a_comparison(
     sub_df: pd.DataFrame,
     *,
@@ -693,6 +721,7 @@ def _evaluate_protocol_a_comparison(
     required_checks: dict[str, CheckStatus],
     n_bootstrap: int,
     seed: int,
+    truth_hash: str | None = None,
 ) -> E2ArmComparisonResult:
     ep_ids = tuple(sorted(sub_df["episode_id"].astype(str).unique().tolist()))
     y = sub_df["dfmc_10h_pct"].to_numpy(dtype=np.float64)
@@ -700,14 +729,12 @@ def _evaluate_protocol_a_comparison(
     p_base = sub_df[base_col].to_numpy(dtype=np.float64)
     ep_arr = sub_df["episode_id"].astype(str).to_numpy()
 
-    truth_hash = sha256_canonical(
-        {
-            "n_rows": int(len(sub_df)),
-            "episodes": list(ep_ids),
-            "y_sum": round(float(np.sum(y)), 6),
-            "y_sq_sum": round(float(np.sum(y * y)), 6),
-        }
-    )
+    if truth_hash is None:
+        # Direct metric-only calls may supply a synthetic frame with no station metadata.
+        if {"station_id", "time_utc", "dist_coast_km"}.issubset(sub_df):
+            truth_hash = _protocol_a_truth_hash(_protocol_a_truth(sub_df))
+        else:
+            truth_hash = sha256_canonical(list(zip(ep_arr.tolist(), y.tolist(), strict=True)))
     contract = build_e2_contract(
         protocol="protocol_a_loeo_n15",
         subset=subset,
@@ -719,6 +746,7 @@ def _evaluate_protocol_a_comparison(
         truth_hash=truth_hash,
         exclusions=exclusions,
         candidate_features={"candidate_arm": cand_col, "baseline_arm": base_col},
+        n_bootstrap=n_bootstrap,
         seed=seed,
     )
 
@@ -800,6 +828,80 @@ def _evaluate_protocol_a_comparison(
     )
 
 
+def _protocol_b_pooled_references(report: Path) -> dict[tuple[str, str, str, str], tuple[int, float]]:
+    """Read only the two hourly pooled columns of the inventory-pinned Wave 5 table."""
+    lines = report.read_text(encoding="utf-8").splitlines()
+    headers = [i for i, line in enumerate(lines) if line.startswith("| Protocol B (")]
+    if len(headers) != 1:
+        raise ValueError("Expected one Protocol B table")
+    header = [cell.strip() for cell in lines[headers[0]].split("|")]
+    columns = {
+        "Hourly_HRRR_Base": header.index("`Hourly_HRRR_Base` (Eq / Pool)"),
+        "Hourly_HRRR_GOES": header.index("`Hourly_HRRR + GOES` (Eq / Pool)"),
+    }
+    subsets = {"All": "all_episodes", "Coastal": "coastal_lt35km"}
+    refs = {}
+    for i in range(headers[0] + 2, len(lines)):
+        if not lines[i].startswith("|"):
+            break
+        cells = [c.strip(" *").replace("`", "") for c in lines[i].split("|")]
+        product, learner = cells[1].lower().split()
+        subset = subsets[cells[2].split()[0]]
+        for arm, column in columns.items():
+            key = (product, learner, subset, arm)
+            match = re.fullmatch(r"\d+\.\d{3} / (\d+\.\d{3})", cells[column])
+            if match is None or key in refs:
+                raise ValueError(f"Malformed or duplicate Protocol B pooled RMSE at line {i + 1}")
+            refs[key] = (i + 1, float(match[1]))
+    if len(refs) != 16:
+        raise ValueError("Incomplete Protocol B pooled RMSE table")
+    return refs
+
+
+def _protocol_b_pooled_discrepancies(
+    report: Path, results_json: dict[str, Any], comparisons: list[E2ArmComparisonResult],
+) -> list[DiscrepancyRecord]:
+    """Bind each prose cell once to its own pooled candidate, never the primary equal-episode claim."""
+    refs = _protocol_b_pooled_references(report)
+    arms = {
+        "hourly_hrrr_vs_daily_gridmet": "Hourly_HRRR_Base",
+        "hrrr_plus_goes_vs_hrrr_base": "Hourly_HRRR_GOES",
+    }
+    records = []
+    for item in comparisons:
+        if item.aggregation != "pooled" or item.is_placebo:
+            continue
+        arm = arms[item.comparison]
+        product, learner, subset = item.hrrr_product, item.learner, item.subset
+        key = (product, learner, subset, arm)
+        if key not in refs:
+            raise ValueError(f"No unique Protocol B pooled reference for {key}")
+        line, prose = refs.pop(key)
+        block = results_json["by_hrrr_product"][product]["protocol_b_forward_25km"][learner]
+        group = "all" if subset == "all_episodes" else subset
+        archived = block["subsets"][group]["arms"][arm]["rmse"]
+        if item.candidate_rmse is None or item.candidate_rmse != archived:
+            raise ValueError(f"Protocol B pooled arm and contrast disagree for {key}")
+        # Combined half-unit rounding at three prose and four JSON decimal places.
+        if abs(archived - prose) <= 0.00055:
+            continue
+        # Preserve the existing f00 HGBR all-episode HRRR discrepancy identifier.
+        suffix = "-coastal" if subset == "coastal_lt35km" else ""
+        if arm == "Hourly_HRRR_GOES":
+            suffix += "-goes"
+        records.append(DiscrepancyRecord(
+            discrepancy_id=f"e2-protob-{product}-{learner}{suffix}-pooled-rmse",
+            claim_id=item.claim.claim_id,
+            historical_reference=f"{prose:.3f} pp ({report.name} line {line}, {arm})",
+            recomputed_value=f"{archived:.4f} pp (archived results.json, {arm})",
+            first_divergent_stage="archived_results_json",
+            notes="Unexplained pooled RMSE shift. Protocol B row predictions are absent from the archive.",
+        ))
+    if refs:
+        raise ValueError(f"Missing Protocol B pooled comparisons for {sorted(refs)}")
+    return records
+
+
 def _extract_protocol_b_comparisons(
     results_json: dict[str, Any],
     protocol_b_audit: E2ProtocolBAudit,
@@ -807,11 +909,10 @@ def _extract_protocol_b_comparisons(
     exclusions: dict[str, str],
     required_checks: dict[str, CheckStatus],
     seed: int,
-) -> tuple[list[E2ArmComparisonResult], list[E2ArmComparisonResult], list[str]]:
+) -> tuple[list[E2ArmComparisonResult], list[E2ArmComparisonResult]]:
     """Extract Protocol B (prior-year + 25 km buffer) comparisons from archived results.json at L1_INTEGRITY."""
     comps: list[E2ArmComparisonResult] = []
     placebos: list[E2ArmComparisonResult] = []
-    discrepancies: list[str] = []
 
     truth_hash_all = sha256_canonical({"protocol": "B", "episodes": protocol_b_audit.target_episodes_all})
     truth_hash_cst = sha256_canonical({"protocol": "B", "episodes": protocol_b_audit.target_episodes_coastal})
@@ -830,16 +931,6 @@ def _extract_protocol_b_comparisons(
             for subset_key, (json_sub, ep_ids, thash) in subset_map.items():
                 sub_arms = l_block.get("subsets", {}).get(json_sub, {})
                 n_hours = int(sub_arms.get("n_hours", 0))
-
-                # Surface historical reference discrepancy if f00 hgbr pooled Hourly_HRRR_Base differs from 2.521
-                if prod == "f00" and learner == "hgbr" and subset_key == "all_episodes":
-                    archived_pooled = sub_arms.get("arms", {}).get("Hourly_HRRR_Base", {}).get("rmse")
-                    if archived_pooled is not None and abs(float(archived_pooled) - 2.521) > 0.002:
-                        discrepancies.append(
-                            f"Protocol B f00 HGBR all_episodes Hourly_HRRR_Base pooled RMSE in results.json is "
-                            f"{float(archived_pooled):.4f} pp vs 2.521 pp in prose report/Plan v4 reference "
-                            "(preserved without tuning)."
-                        )
 
                 contrast_defs: list[tuple[ComparisonKind, str, bool]] = [
                     ("hourly_hrrr_vs_daily_gridmet", "Hourly_HRRR_Base_vs_Daily_Base", False),
@@ -944,7 +1035,7 @@ def _extract_protocol_b_comparisons(
                         else:
                             comps.append(item)
 
-    return comps, placebos, discrepancies
+    return comps, placebos
 
 
 def run_e2_dfmc(
@@ -974,6 +1065,9 @@ def run_e2_dfmc(
     )
     results_json = json.loads(paths["results_json"].read_text(encoding="utf-8"))
 
+    truth = _protocol_a_truth(dataset_df)
+    if not _protocol_a_truth(loeo_df).equals(truth):
+        raise ValueError("E2 LOEO station-hour observations diverged from the source dataset.")
     reconciliation = reconcile_e2_stations_and_qc(
         archive_root,
         loeo_df=loeo_df,
@@ -1042,7 +1136,18 @@ def run_e2_dfmc(
         and reconciliation.n_duplicate_station_timestamps == 0
         and reconciliation.landfire_ch_check.status == CheckStatus.PASS
     )
-    placebo_ok = True if placebo_audit is None else placebo_audit.passed
+    if placebo_audit is None:
+        placebo_status = CheckStatus.NOT_RUN
+        placebo_reason = (
+            "Whole-day placebo grid unavailable." if run_placebo_continuity_audit
+            else "Whole-day placebo continuity audit skipped."
+        )
+    else:
+        placebo_status = CheckStatus.PASS if placebo_audit.passed else CheckStatus.FAIL
+        placebo_reason = (
+            f"Whole-day shuffle continuity verified on sampled trajectories (step ratio={placebo_audit.step_ratio})."
+            if placebo_audit.passed else "Whole-day shuffle continuity check failed."
+        )
     split_ok = protocol_b_audit.chronology_audit.passed and protocol_b_audit.all_folds_buffer_pass
 
     check_results = [
@@ -1100,19 +1205,17 @@ def run_e2_dfmc(
             family=CheckFamily.G5_COMPARISON,
             status=CheckStatus.PASS,
             severity=CheckSeverity.REQUIRED,
-            reason="Protocol A vs B, f00 vs f01, HGBR vs Ridge, pooled vs equal-episode, and all vs coastal contracts strictly separated.",
+            reason=(
+                "Protocol A station-hours, episode IDs, targets and coast distances match the source. "
+                "Station IDs are disjoint across episodes. Protocol B uses separate summary contracts."
+            ),
         ),
         CheckResult(
             check_id="g6_interpretation_whole_day_placebo",
             family=CheckFamily.G6_INTERPRETATION,
-            status=CheckStatus.PASS if placebo_ok else CheckStatus.FAIL,
+            status=placebo_status,
             severity=CheckSeverity.REQUIRED,
-            reason=(
-                f"Whole-day continuous shuffle placebo verified with 0 within-day donor switches "
-                f"(step ratio={placebo_audit.step_ratio if placebo_audit else 'not_run'})."
-                if placebo_ok
-                else "Whole-day shuffle continuity check failed."
-            ),
+            reason=placebo_reason,
         ),
     ]
 
@@ -1133,6 +1236,8 @@ def run_e2_dfmc(
         "coastal_lt35km": loeo_df[loeo_df["dist_coast_km"] < 35.0].reset_index(drop=True),
     }
     for subset_key, sub_df in subsets_a.items():
+        subset_truth = truth if subset_key == "all_episodes" else truth[truth["dist_coast_km"] < 35.0]
+        truth_hash = _protocol_a_truth_hash(subset_truth)
         for prod in ("f00", "f01"):
             for learner in ("hgbr", "ridge"):
                 daily_col = f"daily_{learner}_base"
@@ -1146,6 +1251,7 @@ def run_e2_dfmc(
                         _evaluate_protocol_a_comparison(
                             sub_df,
                             subset=subset_key,
+                            truth_hash=truth_hash,
                             hrrr_product=prod,  # type: ignore[arg-type]
                             learner=learner,  # type: ignore[arg-type]
                             aggregation=agg,  # type: ignore[arg-type]
@@ -1163,6 +1269,7 @@ def run_e2_dfmc(
                         _evaluate_protocol_a_comparison(
                             sub_df,
                             subset=subset_key,
+                            truth_hash=truth_hash,
                             hrrr_product=prod,  # type: ignore[arg-type]
                             learner=learner,  # type: ignore[arg-type]
                             aggregation=agg,  # type: ignore[arg-type]
@@ -1180,6 +1287,7 @@ def run_e2_dfmc(
                         _evaluate_protocol_a_comparison(
                             sub_df,
                             subset=subset_key,
+                            truth_hash=truth_hash,
                             hrrr_product=prod,  # type: ignore[arg-type]
                             learner=learner,  # type: ignore[arg-type]
                             aggregation=agg,  # type: ignore[arg-type]
@@ -1194,17 +1302,22 @@ def run_e2_dfmc(
                     )
 
     # Protocol B (prior years + 25 km buffer, 2021-2025)
-    pb_comps, pb_placebos, pb_discrepancies = _extract_protocol_b_comparisons(
+    pb_comps, pb_placebos = _extract_protocol_b_comparisons(
         results_json,
         protocol_b_audit,
         exclusions=exclusions,
         required_checks=required_status_map,
         seed=seed,
     )
-    if pb_discrepancies:
-        protocol_b_audit = protocol_b_audit.model_copy(
-            update={"discrepancy_notes": pb_discrepancies}
-        )
+    records = _protocol_b_pooled_discrepancies(
+        Path(archive_root).expanduser() / PROTOCOL_B_REPORT, results_json, pb_comps,
+    )
+    protocol_b_audit = protocol_b_audit.model_copy(update={
+        "pooled_discrepancies": records,
+        "discrepancy_notes": [
+            f"{d.claim_id} pooled RMSE {d.recomputed_value} vs {d.historical_reference}" for d in records
+        ],
+    })
     comparisons.extend(pb_comps)
     placebo_comparisons.extend(pb_placebos)
 

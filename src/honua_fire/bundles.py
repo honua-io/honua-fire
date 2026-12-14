@@ -48,6 +48,7 @@ from honua_fire.contracts import (
 )
 from honua_fire.inventory import assert_no_workstation_paths, sha256_file
 from honua_fire.metrics.typed_metrics import (
+    PairedClusterBootstrapResult,
     TriageDecisionMetrics,
     compute_triage_metrics,
     paired_cluster_bootstrap_equal,
@@ -554,38 +555,27 @@ def _check_paired_bootstrap_spec_parity(
     errors: list[str],
 ) -> None:
     """Enforce strict parity between metrics['paired_bootstrap'] and contract.inference."""
-    exp_alpha = float(contract.inference.alpha)
-    if "alpha" not in pb or pb["alpha"] is None:
-        errors.append("metrics['paired_bootstrap'] is missing required 'alpha' field.")
-    elif abs(float(pb["alpha"]) - exp_alpha) > 1e-9:
-        errors.append(
-            f"Paired bootstrap alpha ({pb['alpha']}) diverged from contract.inference.alpha ({exp_alpha})."
-        )
-
-    exp_n_boot = int(contract.inference.n_bootstrap)
-    if "n_bootstrap" not in pb or pb["n_bootstrap"] is None:
-        errors.append("metrics['paired_bootstrap'] is missing required 'n_bootstrap' field.")
-    elif int(pb["n_bootstrap"]) != exp_n_boot:
-        errors.append(
-            f"Paired bootstrap n_bootstrap ({pb['n_bootstrap']}) diverged from "
-            f"contract.inference.n_bootstrap ({exp_n_boot})."
-        )
-
-    exp_seed = int(contract.inference.seed)
-    if "seed" not in pb or pb["seed"] is None:
-        errors.append("metrics['paired_bootstrap'] is missing required 'seed' field.")
-    elif int(pb["seed"]) != exp_seed:
-        errors.append(
-            f"Paired bootstrap seed ({pb['seed']}) diverged from contract.inference.seed ({exp_seed})."
-        )
-
-    exp_higher = contract.inference.direction == MetricDirection.HIGHER_IS_BETTER
-    if "higher_is_better" in pb and pb["higher_is_better"] is not None:
-        if bool(pb["higher_is_better"]) != exp_higher:
+    spec = contract.inference
+    expected = {
+        "alpha": spec.alpha,
+        "n_bootstrap": spec.n_bootstrap,
+        "seed": spec.seed,
+        "higher_is_better": spec.direction == MetricDirection.HIGHER_IS_BETTER,
+    }
+    for name, value in expected.items():
+        if pb.get(name) is None:
+            errors.append(f"metrics['paired_bootstrap'] is missing required '{name}' field.")
+        elif type(pb[name]) is not type(value) or pb[name] != value:
+            field = "direction" if name == "higher_is_better" else name
             errors.append(
-                f"Paired bootstrap higher_is_better ({pb['higher_is_better']}) diverged from "
-                f"contract.inference.direction ({contract.inference.direction.value})."
+                f"Paired bootstrap {name} ({pb[name]}) diverged from contract.inference.{field} ({value})."
             )
+
+
+def _metric_matches(value: Any, expected: float | None, atol: float) -> bool:
+    if expected is None:
+        return value is None
+    return type(value) in (float, int) and abs(value - expected) <= atol
 
 
 def _compare_paired_bootstrap_fields(
@@ -594,26 +584,20 @@ def _compare_paired_bootstrap_fields(
     metric_atol: float,
     errors: list[str],
 ) -> None:
-    for field_name in (
-        "oriented_effect",
-        "oriented_ci_low",
-        "oriented_ci_high",
-        "native_diff",
-        "native_ci_low",
-        "native_ci_high",
+    for name in (
+        "oriented_effect", "oriented_ci_low", "oriented_ci_high",
+        "native_candidate", "native_baseline", "native_diff", "native_ci_low", "native_ci_high",
     ):
-        if field_name in pb:
-            v_stored = pb[field_name]
-            v_recomp = getattr(recomp_pb, field_name)
-            if v_stored is None or v_recomp is None or abs(float(v_stored) - float(v_recomp)) > metric_atol:
-                errors.append(
-                    f"Paired bootstrap {field_name} diverged: stored={v_stored}, recomputed={v_recomp}."
-                )
-    if "n_valid_clusters" in pb and pb["n_valid_clusters"] is not None:
-        if int(pb["n_valid_clusters"]) != int(recomp_pb.n_valid_clusters):
+        expected = getattr(recomp_pb, name)
+        if name not in pb or not _metric_matches(pb[name], expected, metric_atol):
             errors.append(
-                f"Paired bootstrap n_valid_clusters diverged: stored={pb['n_valid_clusters']}, "
-                f"recomputed={recomp_pb.n_valid_clusters}."
+                f"Paired bootstrap {name} diverged: stored={pb.get(name)}, recomputed={expected}."
+            )
+    for name in ("n_clusters", "n_valid_clusters", "wins", "losses", "ties"):
+        expected = getattr(recomp_pb, name)
+        if type(pb.get(name)) is not int or pb[name] != expected:
+            errors.append(
+                f"Paired bootstrap {name} diverged: stored={pb.get(name)}, recomputed={expected}."
             )
 
 
@@ -650,17 +634,17 @@ def _verify_paired_summary_metrics(
         ("delta_rmse", diff_mean),
     ):
         if key in metrics and metrics[key] is not None:
-            stored_val = float(metrics[key])
-            if abs(stored_val - expected_val) > summary_atol:
+            stored_val = metrics[key]
+            if not _metric_matches(stored_val, expected_val, summary_atol):
                 errors.append(
                     f"Summary metric '{key}' diverged from aligned_rows.csv: "
-                    f"stored={stored_val:.6f}, recomputed={expected_val:.6f}."
+                    f"stored={stored_val}, recomputed={expected_val:.6f}."
                 )
 
     for count_key in ("wins", "losses", "ties"):
         if count_key in metrics and metrics[count_key] is not None:
             expected_count = int(getattr(recomp_pb, count_key))
-            if int(metrics[count_key]) != expected_count:
+            if type(metrics[count_key]) is not int or metrics[count_key] != expected_count:
                 errors.append(
                     f"Summary metric '{count_key}' diverged: stored={metrics[count_key]}, "
                     f"recomputed={expected_count}."
@@ -696,6 +680,10 @@ def _verify_paired_bootstrap_rows(
     )
     _compare_paired_bootstrap_fields(pb, recomp_pb, metric_atol, errors)
     _verify_paired_summary_metrics(df, recomp_pb, metrics, metric_atol, errors)
+    if contract.population.task == "e1_damage_triage":
+        from honua_fire.studies.e1_budget import verify_e1_budget_rows
+
+        verify_e1_budget_rows(df, contract, recomp_pb, metrics, errors)
     return True, recomp_pb
 
 
@@ -866,7 +854,6 @@ def _check_claim_decision_fields(
     stored_claim: Any,
     expected_decision: ContractDecisionKwargs,
     has_truth: bool,
-    metric_atol: float,
     errors: list[str],
 ) -> None:
     """Independently check redundant claim decision fields against EvaluationContract."""
@@ -875,7 +862,7 @@ def _check_claim_decision_fields(
             f"Claim '{stored_claim.claim_id}' primary_rule ({stored_claim.primary_rule!r}) "
             f"diverged from contract test_family ({expected_decision['primary_rule']!r})."
         )
-    if abs(float(stored_claim.decision_threshold) - expected_decision["decision_threshold"]) > metric_atol:
+    if stored_claim.decision_threshold != expected_decision["decision_threshold"]:
         errors.append(
             f"Claim '{stored_claim.claim_id}' decision_threshold ({stored_claim.decision_threshold}) "
             f"diverged from contract minimum_meaningful_effect ({expected_decision['decision_threshold']})."
@@ -884,7 +871,7 @@ def _check_claim_decision_fields(
     if (stored_claim.equivalence_margin is None) != (exp_margin is None) or (
         stored_claim.equivalence_margin is not None
         and exp_margin is not None
-        and abs(float(stored_claim.equivalence_margin) - float(exp_margin)) > metric_atol
+        and stored_claim.equivalence_margin != exp_margin
     ):
         errors.append(
             f"Claim '{stored_claim.claim_id}' equivalence_margin ({stored_claim.equivalence_margin}) "
@@ -984,7 +971,6 @@ def _check_claim_identity_and_spec(
 def _validate_claim_against_contract(
     *,
     stored_claim: Any,
-    claim_idx: int,
     contract: EvaluationContract,
     manifest: BundleManifest,
     recomputed_contract_sha: str,
@@ -996,10 +982,12 @@ def _validate_claim_against_contract(
 ) -> None:
     """Independently check stored claim fields against contract decision rules and recompute wording."""
     has_truth = stored_claim.state != ClaimState.FORECAST_NO_TRUTH
-    _check_claim_decision_fields(stored_claim, expected_decision, has_truth, metric_atol, errors)
+    _check_claim_decision_fields(stored_claim, expected_decision, has_truth, errors)
     _check_claim_identity_and_spec(stored_claim, contract, errors)
 
-    if recomputed_pb is not None and claim_idx == 0 and has_truth:
+    # A storage tolerance must never change which side of a decision boundary wins.
+    evidence = recomputed_pb if has_truth else None
+    if evidence is not None:
         for claim_attr, pb_attr in (
             ("oriented_effect", "oriented_effect"),
             ("ci_low", "oriented_ci_low"),
@@ -1007,9 +995,7 @@ def _validate_claim_against_contract(
         ):
             c_val = getattr(stored_claim, claim_attr)
             p_val = getattr(recomputed_pb, pb_attr)
-            if p_val is not None and (
-                c_val is None or abs(float(c_val) - float(p_val)) > metric_atol
-            ):
+            if not _metric_matches(c_val, p_val, metric_atol):
                 errors.append(
                     f"Claim '{stored_claim.claim_id}' {claim_attr} ({c_val}) diverged from "
                     f"recomputed paired_bootstrap.{pb_attr} ({p_val})."
@@ -1056,10 +1042,10 @@ def _validate_claim_against_contract(
         protocol_violations=proto_violations,
         has_observed_truth=has_truth,
         missing_evidence_reasons=missing_reasons,
-        oriented_effect=stored_claim.oriented_effect,
-        ci_low=stored_claim.ci_low,
-        ci_high=stored_claim.ci_high,
-        n_independent_units=stored_claim.n_independent_units,
+        oriented_effect=evidence.oriented_effect if evidence is not None else stored_claim.oriented_effect,
+        ci_low=evidence.oriented_ci_low if evidence is not None else stored_claim.ci_low,
+        ci_high=evidence.oriented_ci_high if evidence is not None else stored_claim.ci_high,
+        n_independent_units=evidence.n_valid_clusters if evidence is not None else stored_claim.n_independent_units,
         **expected_decision,
     )
     if recomp_claim.state != stored_claim.state:
@@ -1070,6 +1056,126 @@ def _validate_claim_against_contract(
     if recomp_claim.allowed_wording != stored_claim.allowed_wording:
         errors.append(
             f"Claim '{stored_claim.claim_id}' allowed_wording diverged from deterministic rule output."
+        )
+
+
+def _read_aligned_rows(path: Path) -> pd.DataFrame:
+    """Preserve the exact floats used at decision thresholds across CSV replay."""
+    def parse_float(value: str) -> float:
+        return float(value) if value else float("nan")
+
+    fields = ("candidate_value", "baseline_value", "candidate_found", "baseline_found")
+    return pd.read_csv(path, converters=dict.fromkeys(fields, parse_float))
+
+
+def _check_replay_contract(
+    manifest: BundleManifest,
+    contract: EvaluationContract,
+    metrics: dict[str, Any],
+    claims_doc: ClaimsDocument,
+    errors: list[str],
+) -> tuple[float, str, ContractDecisionKwargs]:
+    """Validate the tolerance, contract digest, seed and decision rule used for verification."""
+    metric_atol = float(manifest.tolerances.get("metric_atol", 1e-6))
+    if not 0.0 <= metric_atol <= 1e-6:
+        errors.append("Manifest metric_atol must be finite and in [0, 1e-6].")
+        metric_atol = 1e-6
+
+    recomputed_contract_sha = contract.sha256()
+    if recomputed_contract_sha != manifest.contract_digest:
+        errors.append(
+            f"Contract SHA-256 mismatch: manifest={manifest.contract_digest} vs recomputed={recomputed_contract_sha}."
+        )
+    if claims_doc.contract_digest != recomputed_contract_sha:
+        errors.append(
+            f"Claims contract_digest mismatch: claims={claims_doc.contract_digest} vs recomputed={recomputed_contract_sha}."
+        )
+
+    if "bootstrap" in manifest.seeds and int(manifest.seeds["bootstrap"]) != int(contract.inference.seed):
+        errors.append(
+            f"manifest.seeds['bootstrap'] ({manifest.seeds['bootstrap']}) diverged from "
+            f"contract.inference.seed ({contract.inference.seed})."
+        )
+
+    expected_decision = decision_kwargs_from_contract(contract)
+    if "minimum_meaningful_effect" in metrics:
+        m_mme = metrics["minimum_meaningful_effect"]
+        if not _metric_matches(m_mme, expected_decision["decision_threshold"], 0.0):
+            errors.append(
+                f"metrics.json minimum_meaningful_effect ({m_mme}) diverged from "
+                f"contract minimum_meaningful_effect ({expected_decision['decision_threshold']})."
+            )
+    return metric_atol, recomputed_contract_sha, expected_decision
+
+
+@dataclass(frozen=True)
+class _RecomputedRows:
+    """Track which inputs supported recomputation, even when a result diverged."""
+
+    triage: bool = False
+    paired: bool = False
+    auroc: bool = False
+    bootstrap: PairedClusterBootstrapResult | None = None
+
+    @property
+    def stages(self) -> tuple[str, ...]:
+        checks = (
+            (self.triage, "triage_rates_recompute"),
+            (self.paired, "paired_bootstrap_recompute"),
+            (self.auroc, "row_level_auroc_recompute"),
+        )
+        return tuple(stage for checked, stage in checks if checked)
+
+
+def _recompute_row_metrics(
+    df: pd.DataFrame,
+    contract: EvaluationContract,
+    manifest: BundleManifest,
+    metrics: dict[str, Any],
+    claims_doc: ClaimsDocument,
+    metric_atol: float,
+    errors: list[str],
+) -> _RecomputedRows:
+    """Run the same metric checks during verification and archived-predictions replay."""
+    triage = _verify_triage_rows(df, metrics, errors)
+    paired, paired_result = _verify_paired_bootstrap_rows(
+        df, contract, manifest, metrics, metric_atol, errors
+    )
+    auroc, row_result = _verify_row_level_auroc_rows(
+        df, contract, manifest, metrics, claims_doc, metric_atol, errors
+    )
+    return _RecomputedRows(
+        triage=triage,
+        paired=paired,
+        auroc=auroc,
+        bootstrap=paired_result if paired_result is not None else row_result,
+    )
+
+
+def _check_required_metric_evidence(
+    manifest: BundleManifest,
+    aligned_csv: Path,
+    metrics: dict[str, Any],
+    all_no_truth: bool,
+    row_metric_verified: bool,
+    errors: list[str],
+) -> None:
+    if manifest.evidence_level.rank >= EvidenceLevel.L2_METRIC_REPLAY.rank and not all_no_truth:
+        if not aligned_csv.is_file():
+            errors.append(
+                f"Bundle declares {manifest.evidence_level.value} without required aligned_rows.csv "
+                "for positive metric verification."
+            )
+        elif not row_metric_verified:
+            errors.append(
+                f"Bundle declares {manifest.evidence_level.value} with aligned_rows.csv, but no supported "
+                "row-level metric verifier matched (missing/renamed columns or omitted paired_bootstrap / "
+                "triage_metrics / AUROC targets)."
+            )
+    elif aligned_csv.is_file() and isinstance(metrics.get("paired_bootstrap"), dict) and not row_metric_verified:
+        errors.append(
+            "aligned_rows.csv and metrics['paired_bootstrap'] are present, but required paired columns "
+            "(cluster_id, candidate_value, baseline_value) or row-level AUROC inputs did not match."
         )
 
 
@@ -1091,80 +1197,28 @@ def _recompute_metrics_and_claims(
     errors: list[str] = []
     warnings: list[str] = []
     verified_stages: list[str] = ["integrity_verify", "contract_and_claim_rules"]
-    metric_atol = float(manifest.tolerances.get("metric_atol", 1e-6))
-
-    # 1. Contract digest, seed, and decision-rule consistency.
-    recomputed_contract_sha = contract.sha256()
-    if recomputed_contract_sha != manifest.contract_digest:
-        errors.append(
-            f"Contract SHA-256 mismatch: manifest={manifest.contract_digest} vs recomputed={recomputed_contract_sha}."
-        )
-    if claims_doc.contract_digest != recomputed_contract_sha:
-        errors.append(
-            f"Claims contract_digest mismatch: claims={claims_doc.contract_digest} vs recomputed={recomputed_contract_sha}."
-        )
-
-    if "bootstrap" in manifest.seeds and int(manifest.seeds["bootstrap"]) != int(contract.inference.seed):
-        errors.append(
-            f"manifest.seeds['bootstrap'] ({manifest.seeds['bootstrap']}) diverged from "
-            f"contract.inference.seed ({contract.inference.seed})."
-        )
-
-    expected_decision = decision_kwargs_from_contract(contract)
-    if "minimum_meaningful_effect" in metrics and metrics["minimum_meaningful_effect"] is not None:
-        m_mme = float(metrics["minimum_meaningful_effect"])
-        if abs(m_mme - expected_decision["decision_threshold"]) > metric_atol:
-            errors.append(
-                f"metrics.json minimum_meaningful_effect ({m_mme}) diverged from "
-                f"contract minimum_meaningful_effect ({expected_decision['decision_threshold']})."
-            )
-
+    metric_atol, recomputed_contract_sha, expected_decision = _check_replay_contract(
+        manifest, contract, metrics, claims_doc, errors
+    )
     all_no_truth = bool(claims_doc.claims) and all(
         c.state == ClaimState.FORECAST_NO_TRUTH for c in claims_doc.claims
     )
 
-    # 2. Recompute metrics from aligned_rows.csv and require positive evidence for claimed >= L2 stages.
     aligned_csv = root / "aligned_rows.csv"
-    recomputed_pb: Any | None = None
-    row_metric_verified = False
+    rows = _RecomputedRows()
     if aligned_csv.is_file():
-        df = pd.read_csv(aligned_csv)
+        df = _read_aligned_rows(aligned_csv)
         _verify_aligned_unit_membership(df, contract, errors)
-        v_triage = _verify_triage_rows(df, metrics, errors)
-        v_pb, recomp_pb_paired = _verify_paired_bootstrap_rows(
-            df, contract, manifest, metrics, metric_atol, errors
-        )
-        v_row_auroc, recomp_pb_row = _verify_row_level_auroc_rows(
-            df, contract, manifest, metrics, claims_doc, metric_atol, errors
-        )
-        if v_triage:
-            verified_stages.append("triage_rates_recompute")
-        if v_pb:
-            verified_stages.append("paired_bootstrap_recompute")
-        if v_row_auroc:
-            verified_stages.append("row_level_auroc_recompute")
-        row_metric_verified = v_triage or v_pb or v_row_auroc
-        recomputed_pb = recomp_pb_paired if recomp_pb_paired is not None else recomp_pb_row
+        rows = _recompute_row_metrics(df, contract, manifest, metrics, claims_doc, metric_atol, errors)
+        if not rows.paired and contract.population.task == "e1_damage_triage":
+            errors.append("E1 requires paired per-fire AUROCs and budget counts.")
+    row_stages = rows.stages
+    verified_stages.extend(row_stages)
+    _check_required_metric_evidence(
+        manifest, aligned_csv, metrics, all_no_truth, bool(row_stages), errors
+    )
 
-    if manifest.evidence_level.rank >= EvidenceLevel.L2_METRIC_REPLAY.rank and not all_no_truth:
-        if not aligned_csv.is_file():
-            errors.append(
-                f"Bundle declares {manifest.evidence_level.value} without required aligned_rows.csv "
-                "for positive metric verification."
-            )
-        elif not row_metric_verified:
-            errors.append(
-                f"Bundle declares {manifest.evidence_level.value} with aligned_rows.csv, but no supported "
-                "row-level metric verifier matched (missing/renamed columns or omitted paired_bootstrap / "
-                "triage_metrics / AUROC targets)."
-            )
-    elif aligned_csv.is_file() and isinstance(metrics.get("paired_bootstrap"), dict) and not row_metric_verified:
-        errors.append(
-            "aligned_rows.csv and metrics['paired_bootstrap'] are present, but required paired columns "
-            "(cluster_id, candidate_value, baseline_value) or row-level AUROC inputs did not match."
-        )
-
-    # 3. Re-evaluate every claim deterministically from contract decision rules.
+    # Re-evaluate every claim deterministically from contract decision rules.
     req_checks_map: dict[str, CheckStatus] = {
         ch.check_id: ch.status
         for ch in checks
@@ -1174,15 +1228,14 @@ def _recompute_metrics_and_claims(
         if declared_req not in req_checks_map and declared_req not in contract.validity.allowed_exceptions:
             req_checks_map[declared_req] = CheckStatus.NOT_RUN
 
-    for claim_idx, stored_claim in enumerate(claims_doc.claims):
+    for stored_claim in claims_doc.claims:
         _validate_claim_against_contract(
             stored_claim=stored_claim,
-            claim_idx=claim_idx,
             contract=contract,
             manifest=manifest,
             recomputed_contract_sha=recomputed_contract_sha,
             req_checks_map=req_checks_map,
-            recomputed_pb=recomputed_pb,
+            recomputed_pb=rows.bootstrap,
             expected_decision=expected_decision,
             metric_atol=metric_atol,
             errors=errors,
@@ -1192,9 +1245,37 @@ def _recompute_metrics_and_claims(
         return "DIVERGED", EvidenceLevel.L1_INTEGRITY, tuple(verified_stages), errors, warnings
     if all_no_truth:
         return "NOT_APPLICABLE_NO_TRUTH", EvidenceLevel.L1_INTEGRITY, tuple(verified_stages), errors, warnings
-    if row_metric_verified:
+    if row_stages:
         return "MATCHED", EvidenceLevel.L2_METRIC_REPLAY, tuple(verified_stages), errors, warnings
     return "SUMMARY_DIGEST_ONLY", EvidenceLevel.L1_INTEGRITY, tuple(verified_stages), errors, warnings
+
+
+def _verify_manifest_files(
+    tmp_root: Path,
+    manifest: BundleManifest,
+    extracted_rel: set[str],
+    integrity_errors: list[str],
+) -> None:
+    manifest_paths = {entry.path for entry in manifest.files}
+    extra_unmanifested = sorted((extracted_rel - {"manifest.json"}) - manifest_paths)
+    if extra_unmanifested:
+        integrity_errors.append(f"Unmanifested extra files in archive: {extra_unmanifested}")
+
+    for entry in manifest.files:
+        fp = tmp_root / entry.path
+        if not fp.is_file():
+            integrity_errors.append(f"Manifested file missing: {entry.path}")
+            continue
+        actual_size = int(fp.stat().st_size)
+        actual_sha = sha256_file(fp)
+        if actual_size != entry.size_bytes:
+            integrity_errors.append(
+                f"Size mismatch for {entry.path}: expected={entry.size_bytes}, actual={actual_size}"
+            )
+        if actual_sha != entry.sha256:
+            integrity_errors.append(
+                f"SHA-256 mismatch for {entry.path}: expected={entry.sha256}, actual={actual_sha}"
+            )
 
 
 def verify_firebundle(bundle_path: Path | str) -> BundleVerificationResult:
@@ -1262,27 +1343,7 @@ def verify_firebundle(bundle_path: Path | str) -> BundleVerificationResult:
                 errors=(f"Invalid manifest.json: {exc}",),
             )
 
-        manifest_paths = {entry.path for entry in manifest.files}
-        extra_unmanifested = sorted((extracted_rel - {"manifest.json"}) - manifest_paths)
-        if extra_unmanifested:
-            integrity_errors.append(f"Unmanifested extra files in archive: {extra_unmanifested}")
-
-        for entry in manifest.files:
-            fp = tmp_root / entry.path
-            if not fp.is_file():
-                integrity_errors.append(f"Manifested file missing: {entry.path}")
-                continue
-            actual_size = int(fp.stat().st_size)
-            actual_sha = sha256_file(fp)
-            if actual_size != entry.size_bytes:
-                integrity_errors.append(
-                    f"Size mismatch for {entry.path}: expected={entry.size_bytes}, actual={actual_size}"
-                )
-            if actual_sha != entry.sha256:
-                integrity_errors.append(
-                    f"SHA-256 mismatch for {entry.path}: expected={entry.sha256}, actual={actual_sha}"
-                )
-
+        _verify_manifest_files(tmp_root, manifest, extracted_rel, integrity_errors)
         if integrity_errors:
             return BundleVerificationResult(
                 bundle_path_name=src.name,
@@ -1312,6 +1373,9 @@ def verify_firebundle(bundle_path: Path | str) -> BundleVerificationResult:
             claims_doc = ClaimsDocument.model_validate(
                 json.loads((tmp_root / "claims.json").read_text(encoding="utf-8"))
             )
+            recomp_status, verifier_lvl, verified_stages, recomp_errors, recomp_warnings = (
+                _recompute_metrics_and_claims(tmp_root, manifest, contract, metrics, checks, claims_doc)
+            )
         except Exception as exc:
             return BundleVerificationResult(
                 bundle_path_name=src.name,
@@ -1330,9 +1394,6 @@ def verify_firebundle(bundle_path: Path | str) -> BundleVerificationResult:
                 errors=(f"Schema validation error during recomputation: {exc}",),
             )
 
-        recomp_status, verifier_lvl, verified_stages, recomp_errors, recomp_warnings = (
-            _recompute_metrics_and_claims(tmp_root, manifest, contract, metrics, checks, claims_doc)
-        )
         ok = recomp_status in ("MATCHED", "SUMMARY_DIGEST_ONLY", "NOT_APPLICABLE_NO_TRUTH")
 
         return BundleVerificationResult(
@@ -1448,6 +1509,7 @@ def _run_e6_behave_reference_adapter(
         return pd.read_csv(aligned)
 
     from honua_fire.checks.physics_golden import run_physics_challenge_suite
+    from honua_fire.studies.e6_physics_and_spread import e6_reference_outputs
 
     contract = EvaluationContract.model_validate(
         json.loads((extracted_root / "contract.json").read_text(encoding="utf-8"))
@@ -1457,64 +1519,15 @@ def _run_e6_behave_reference_adapter(
     # Execute ALL required E6 physics stages directly from the bundle's frozen contract:
     # Behave surface point checks + Finney Eq. 13 L/B + 4-cardinal rotation symmetry + orthogonal faults.
     suite = run_physics_challenge_suite(contract=contract)
-    golden = suite.clean.golden
-    rotation = suite.clean.rotation
-    finney_lb = suite.finney_lb_check
-
-    e6_divs: list[str] = []
-    metric_atol = float(manifest.tolerances.get("metric_atol", 1e-6))
-
-    stored_golden = metrics.get("golden_summary")
-    if isinstance(stored_golden, dict):
-        if int(stored_golden.get("n_cases", -1)) != int(golden.n_cases) or int(
-            stored_golden.get("n_passed", -1)
-        ) != int(golden.n_passed):
-            e6_divs.append(
-                f"E6 golden_summary count diverged: stored={stored_golden.get('n_passed')}/{stored_golden.get('n_cases')}, "
-                f"replayed={golden.n_passed}/{golden.n_cases}."
-            )
-
-    stored_finney = metrics.get("finney_eq13_lb_check")
-    if isinstance(stored_finney, dict) and str(stored_finney.get("status", "")) != finney_lb.status.value:
-        e6_divs.append(
-            f"E6 finney_eq13_lb_check status diverged: stored={stored_finney.get('status')}, "
-            f"replayed={finney_lb.status.value}."
-        )
-
-    stored_rot = metrics.get("rotation_symmetry")
-    if isinstance(stored_rot, dict):
-        if str(stored_rot.get("status", "")) != rotation.status.value:
-            e6_divs.append(
-                f"E6 rotation_symmetry status diverged: stored={stored_rot.get('status')}, "
-                f"replayed={rotation.status.value}."
-            )
-        if stored_rot.get("min_mask_iou") is not None:
-            if abs(float(stored_rot["min_mask_iou"]) - float(rotation.min_mask_iou)) > metric_atol:
-                e6_divs.append(
-                    f"E6 rotation_symmetry min_mask_iou diverged: stored={stored_rot['min_mask_iou']}, "
-                    f"replayed={rotation.min_mask_iou}."
-                )
-
-    stored_faults = metrics.get("orthogonal_fault_suite")
-    if isinstance(stored_faults, dict) and bool(stored_faults.get("suite_passed")) != bool(suite.suite_passed):
-        e6_divs.append(
-            f"E6 orthogonal_fault_suite.suite_passed diverged: stored={stored_faults.get('suite_passed')}, "
-            f"replayed={suite.suite_passed}."
-        )
-
-    df = pd.DataFrame(
-        [
-            {
-                "unit_id": c.case_id,
-                "cluster_id": c.case_id,
-                "candidate_value": float(c.ros_rel_error),
-                "baseline_value": 0.0,
-                "score": float(c.observed_ros_mps),
-                "decision": "pass" if c.passed else "fail",
-            }
-            for c in golden.cases
-        ]
-    )
+    _, df, replayed = e6_reference_outputs(suite, contract)
+    # These deterministic reference outputs include the held-out failures and max errors.
+    # Missing, extra and edited fields must all prevent a model-replay match.
+    e6_divs = [
+        f"E6 {key} diverged from the frozen physics replay."
+        for key in sorted(metrics.keys() | replayed.keys())
+        if key not in metrics or key not in replayed
+        or sha256_canonical(metrics[key]) != sha256_canonical(replayed[key])
+    ]
     return AdapterExecutionResult(
         df=df,
         stages_executed=(
@@ -1623,6 +1636,103 @@ def _compare_cached_inputs_replay(
     return row_expected, row_replayed, ids_match, miss_match, max_score_diff, decision_mismatches
 
 
+@dataclass(frozen=True)
+class _ReplayResult:
+    """Row comparison and executed stages for a single replay attempt."""
+
+    row_expected: int
+    row_replayed: int = 0
+    ids_match: bool = False
+    miss_match: bool = False
+    max_score_diff: float = 0.0
+    decision_mismatches: int = 0
+    executed_stages: tuple[str, ...] = ()
+    l2_metric_verified: bool = False
+    cached_inputs_succeeded: bool = False
+
+
+def _replay_archived_predictions(
+    expected_df: pd.DataFrame,
+    contract: EvaluationContract,
+    manifest: BundleManifest,
+    metrics: dict[str, Any],
+    claims_doc: ClaimsDocument,
+    metric_atol: float,
+    divergences: list[str],
+) -> _ReplayResult:
+    """Recompute L2 metrics against separate targets in metrics.json and claims.json."""
+    ids_match = "unit_id" in expected_df.columns
+    if not ids_match:
+        divergences.append("aligned_rows.csv lacks required 'unit_id' column.")
+
+    replay_metric_errors: list[str] = []
+    rows = _recompute_row_metrics(
+        expected_df, contract, manifest, metrics, claims_doc, metric_atol, replay_metric_errors
+    )
+    for err in replay_metric_errors:
+        if err not in divergences:
+            divergences.append(err)
+    verified = bool(rows.stages)
+    if not verified:
+        claimed_metric = (
+            claims_doc.claims[0].metric_name
+            if claims_doc.claims
+            else contract.inference.metric_version
+        )
+        msg = (
+            f"Insufficient metric-replay inputs in aligned_rows.csv / metrics.json to "
+            f"recompute claimed metric '{claimed_metric}': require row-level predictions "
+            "(y_true, candidate_score, baseline_score), paired cluster rows "
+            "(cluster_id, candidate_value, baseline_value) + paired_bootstrap, or triage "
+            "rows (y_destroyed, auto_clear, auto_flag, review) + triage_metrics; "
+            "withholding L2_METRIC_REPLAY (capped at L1_INTEGRITY)."
+        )
+        if msg not in divergences:
+            divergences.append(msg)
+    return _ReplayResult(
+        row_expected=len(expected_df),
+        row_replayed=len(expected_df),
+        ids_match=ids_match,
+        miss_match=True,
+        executed_stages=("score", "decide") if verified else (),
+        l2_metric_verified=verified,
+    )
+
+
+def _replay_cached_inputs(
+    tmp_root: Path,
+    adapter: RegisteredAdapter,
+    manifest: BundleManifest,
+    mode: Literal["cached-inputs"],
+    expected_df: pd.DataFrame,
+    score_atol: float,
+    divergences: list[str],
+) -> _ReplayResult:
+    """Execute the local adapter and compare its output to the archived rows."""
+    try:
+        adapter_out = adapter.runner(tmp_root, manifest, mode)
+    except SecurityError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        divergences.append(
+            f"Adapter '{adapter.adapter_id}' cached-inputs replay failed: "
+            f"{type(exc).__name__}: {exc}"
+        )
+        return _ReplayResult(row_expected=len(expected_df))
+
+    if isinstance(adapter_out, AdapterExecutionResult):
+        replayed_df = adapter_out.df
+        executed_stages = adapter_out.stages_executed
+        for d in adapter_out.divergences:
+            if d not in divergences:
+                divergences.append(d)
+    else:
+        replayed_df = adapter_out
+        executed_stages = adapter.stages
+    comparison = _compare_cached_inputs_replay(expected_df, replayed_df, score_atol, divergences)
+    return _ReplayResult(*comparison, executed_stages=executed_stages, cached_inputs_succeeded=True)
+
+
 def replay_firebundle(
     bundle_path: Path | str,
     *,
@@ -1646,7 +1756,6 @@ def replay_firebundle(
     # Finding 1: Propagate EVERY semantic/threshold/claim/row divergence from verify_firebundle
     # directly into the replay receipt so replay NEVER returns ok=True/matched=True on a rejected bundle!
     divergences: list[str] = list(verification.errors)
-    executed_stages: tuple[str, ...] = ()
     with tempfile.TemporaryDirectory(prefix="hf_replay_") as tmp:
         tmp_root = Path(tmp)
         safe_extract_zip(src, tmp_root)
@@ -1676,92 +1785,18 @@ def replay_firebundle(
         aligned_path = tmp_root / "aligned_rows.csv"
         if not aligned_path.is_file():
             raise FileNotFoundError("Bundle lacks aligned_rows.csv for replay.")
-        expected_df = pd.read_csv(aligned_path)
+        expected_df = _read_aligned_rows(aligned_path)
         score_atol = float(manifest.tolerances.get("score_atol", 1e-6))
         metric_atol = float(manifest.tolerances.get("metric_atol", 1e-6))
 
-        l2_metric_verified = False
-        cached_inputs_succeeded = False
         if mode == "archived-predictions":
-            # Genuine L2 replay: recompute claimed metrics from archived prediction inputs
-            # against separately stored targets in metrics.json & claims.json (NEVER by
-            # comparing aligned_rows.csv to itself!).
-            replayed_df = expected_df
-            row_expected = len(expected_df)
-            row_replayed = len(replayed_df)
-            ids_match = "unit_id" in expected_df.columns
-            if not ids_match:
-                divergences.append("aligned_rows.csv lacks required 'unit_id' column.")
-            miss_match = True
-            max_score_diff = 0.0
-            decision_mismatches = 0
-
-            replay_metric_errors: list[str] = []
-            v_triage = _verify_triage_rows(expected_df, metrics, replay_metric_errors)
-            v_pb, _ = _verify_paired_bootstrap_rows(
-                expected_df, contract, manifest, metrics, metric_atol, replay_metric_errors
+            result = _replay_archived_predictions(
+                expected_df, contract, manifest, metrics, claims_doc, metric_atol, divergences
             )
-            v_row_auroc, _ = _verify_row_level_auroc_rows(
-                expected_df, contract, manifest, metrics, claims_doc, metric_atol, replay_metric_errors
-            )
-            for err in replay_metric_errors:
-                if err not in divergences:
-                    divergences.append(err)
-            l2_metric_verified = v_triage or v_pb or v_row_auroc
-            if l2_metric_verified:
-                executed_stages = ("score", "decide")
-            else:
-                claimed_metric = (
-                    claims_doc.claims[0].metric_name
-                    if claims_doc.claims
-                    else contract.inference.metric_version
-                )
-                msg = (
-                    f"Insufficient metric-replay inputs in aligned_rows.csv / metrics.json to "
-                    f"recompute claimed metric '{claimed_metric}': require row-level predictions "
-                    "(y_true, candidate_score, baseline_score), paired cluster rows "
-                    "(cluster_id, candidate_value, baseline_value) + paired_bootstrap, or triage "
-                    "rows (y_destroyed, auto_clear, auto_flag, review) + triage_metrics; "
-                    "withholding L2_METRIC_REPLAY (capped at L1_INTEGRITY)."
-                )
-                if msg not in divergences:
-                    divergences.append(msg)
         else:
-            row_expected = len(expected_df)
-            row_replayed = 0
-            ids_match = False
-            miss_match = False
-            max_score_diff = 0.0
-            decision_mismatches = 0
-            try:
-                adapter_out = adapter.runner(tmp_root, manifest, mode)
-            except SecurityError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                divergences.append(
-                    f"Adapter '{adapter.adapter_id}' cached-inputs replay failed: "
-                    f"{type(exc).__name__}: {exc}"
-                )
-                executed_stages = ()
-            else:
-                if isinstance(adapter_out, AdapterExecutionResult):
-                    replayed_df = adapter_out.df
-                    executed_stages = adapter_out.stages_executed
-                    for d in adapter_out.divergences:
-                        if d not in divergences:
-                            divergences.append(d)
-                else:
-                    replayed_df = adapter_out
-                    executed_stages = adapter.stages
-                (
-                    row_expected,
-                    row_replayed,
-                    ids_match,
-                    miss_match,
-                    max_score_diff,
-                    decision_mismatches,
-                ) = _compare_cached_inputs_replay(expected_df, replayed_df, score_atol, divergences)
-                cached_inputs_succeeded = True
+            result = _replay_cached_inputs(
+                tmp_root, adapter, manifest, mode, expected_df, score_atol, divergences
+            )
 
     original_sha_after = sha256_file(src)
     bundle_unmutated = original_sha_before == original_sha_after
@@ -1775,11 +1810,11 @@ def replay_firebundle(
     if (
         matched
         and mode == "cached-inputs"
-        and cached_inputs_succeeded
+        and result.cached_inputs_succeeded
         and adapter.adapter_id != "tabular_archived_predictions_l2"
     ):
         achieved_level = EvidenceLevel.L3_MODEL_REPLAY
-    elif matched and l2_metric_verified:
+    elif matched and result.l2_metric_verified:
         achieved_level = EvidenceLevel.L2_METRIC_REPLAY
     else:
         achieved_level = EvidenceLevel.L1_INTEGRITY
@@ -1801,7 +1836,7 @@ def replay_firebundle(
         replay_mode=mode,
         offline=offline,
         adapter_id=adapter.adapter_id,
-        adapter_stages_executed=executed_stages,
+        adapter_stages_executed=result.executed_stages,
         omitted_stages=omitted_stages,
         actor=actor,
         is_author_self_replay=(not is_external_actor),
@@ -1811,12 +1846,12 @@ def replay_firebundle(
         verification_ok=verification.ok,
         recomputation_status="MATCHED" if matched else "DIVERGED",
         matched=matched,
-        row_count_expected=row_expected,
-        row_count_replayed=row_replayed,
-        unit_ids_exact_match=ids_match,
-        missingness_exact_match=miss_match,
-        max_score_abs_diff=max_score_diff,
-        decision_mismatch_count=decision_mismatches,
+        row_count_expected=result.row_expected,
+        row_count_replayed=result.row_replayed,
+        unit_ids_exact_match=result.ids_match,
+        missingness_exact_match=result.miss_match,
+        max_score_abs_diff=result.max_score_diff,
+        decision_mismatch_count=result.decision_mismatches,
         code_digest=compute_code_digest(),
         environment_lock=compute_environment_lock(),
         divergences=tuple(divergences),

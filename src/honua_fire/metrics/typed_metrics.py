@@ -16,6 +16,7 @@ Implements Plan v4 Section 3 (E5 typed FOR vs FNR metrics) and Section 4
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Sequence
 from typing import Any, Literal
 
@@ -897,7 +898,10 @@ def evaluate_claim_decision(
         )
 
     # Rule 5: SUPERIOR or INFERIOR (directional comparison)
-    if ci_low > decision_threshold:
+    # An interval endpoint one representable step beyond a positive margin
+    # can be a rounding tie (e.g. 0.020000000000000004 vs 0.02).
+    boundary = math.nextafter(decision_threshold, math.inf) if decision_threshold else 0.0
+    if ci_low > boundary:
         return ClaimDecision(
             claim_id=claim_id,
             state=ClaimState.SUPERIOR,
@@ -918,7 +922,7 @@ def evaluate_claim_decision(
             ),
         )
 
-    if ci_high < -decision_threshold:
+    if ci_high < -boundary:
         return ClaimDecision(
             claim_id=claim_id,
             state=ClaimState.INFERIOR,

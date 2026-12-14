@@ -45,7 +45,7 @@ from honua_fire.checks.causality import (
 from honua_fire.checks.placebos import (
     SpatialShiftLocalizationResult,
     _binary_auroc,
-    evaluate_spatial_shift_localization,
+    evaluate_spatial_shift_summary,
 )
 from honua_fire.claims import decision_kwargs_from_contract
 from honua_fire.contracts import (
@@ -65,7 +65,6 @@ from honua_fire.contracts import (
     TimeAndGeographyContract,
     ValidityContract,
     default_applicability_matrix,
-    sha256_canonical,
 )
 from honua_fire.metrics.typed_metrics import (
     ClaimDecision,
@@ -73,6 +72,7 @@ from honua_fire.metrics.typed_metrics import (
     evaluate_claim_decision,
     paired_cluster_bootstrap_equal,
 )
+from honua_fire.studies.e1_budget import TOP20, TOP100, e1_truth_hash
 
 E1CohortName = Literal["forward_n38", "forward_2021_2025_n24", "unrestricted_n39"]
 E1RegimeName = Literal[
@@ -193,6 +193,7 @@ def build_e1_contract(
     required_evidence_level: EvidenceLevel = EvidenceLevel.L2_METRIC_REPLAY,
     minimum_meaningful_effect: float | None = None,
     seed: int = 20261213,
+    n_bootstrap: int = 2000,
 ) -> EvaluationContract:
     """Build an immutable EvaluationContract separating cohort, regime/cutoff, budget, and comparator."""
     is_retro = regime == "retrospective_clear_scene"
@@ -202,14 +203,14 @@ def build_e1_contract(
         else (0.0 if minimum_meaningful_effect is None else float(minimum_meaningful_effect))
     )
     if is_retro:
-        budget = "top_20pct_per_fire_ceil_N_div_5_tie_split"
+        budget = TOP20
         cutoff = "retrospective_clear_scene_21_to_53_days_post_start"
         horizon = "retrospective_clear_scene"
         avail_mode = AvailabilityMode.UNKNOWN
         fallback = "none_retrospective_clear_scene"
     else:
         day_num = int(regime.split("_")[-1])
-        budget = "top_100_fixed_count_per_fire"
+        budget = TOP100
         cutoff = f"day_plus_{day_num}_from_incident_anchor_date"
         horizon = f"day_plus_{day_num}"
         avail_mode = AvailabilityMode.MODELLED_LATENCY
@@ -275,6 +276,7 @@ def build_e1_contract(
             aggregation="equal_incident_mean",
             resampling_unit="fire_key",
             seed=seed,
+            n_bootstrap=n_bootstrap,
             interval_method="paired_cluster_bootstrap",
             test_family="directional",
             multiplicity_policy="exploratory_unadjusted",
@@ -472,9 +474,66 @@ def _build_forward_chronology_audits(
     return fwd_audit, unr_audit, sorted(camp_only_fires)
 
 
+_FIRE_COLUMNS = ["group", "case", "year"]
+
+
+def _verify_retrospective_labels(preds: pd.DataFrame) -> None:
+    """Check that each structure is unique and its flags reproduce the source label."""
+    if preds["OBJECTID"].isna().any() or not preds["OBJECTID"].is_unique:
+        raise ValueError("E1 structure identifiers are missing or repeated.")
+    flags = {
+        "d": ["Destroyed (>50%)"],
+        "u": ["No Damage"],
+        "p": ["Affected (>0-10%)", "Minor (10-25%)", "Major (25-50%)"],
+    }
+    for col, labels in flags.items():
+        if not preds[col].equals(preds["DAMAGE"].isin(labels)):
+            raise ValueError(f"E1 {col} flag disagrees with DAMAGE.")
+    if not (preds[["d", "u", "p"]].any(axis=1) | preds["DAMAGE"].eq("Inaccessible").fillna(False)).all():
+        raise ValueError("E1 unrecognized damage label.")
+
+
+def _verify_retrospective_rows(pf38: pd.DataFrame, preds: pd.DataFrame) -> dict[str, float]:
+    """Require a complete structure replay before using any archived fire summary."""
+    _verify_retrospective_labels(preds)
+    fire_names = pf38["case"] + " (" + pf38["year"].astype(str) + ")"
+    if len(pf38) != 38 or not fire_names.is_unique or not pf38["fire_key"].equals(fire_names):
+        raise ValueError("E1 forward fire roster is incomplete or mislabeled.")
+    saved = pf38.set_index(_FIRE_COLUMNS)
+    groups = preds.groupby(_FIRE_COLUMNS, sort=False, dropna=False)
+    if set(saved.index) != set(groups.groups):
+        raise ValueError("E1 prediction and per-fire rosters diverged.")
+    missing = set(RETROSPECTIVE_ARMS).difference(preds)
+    if missing:
+        raise ValueError(f"E1 missing prediction arms: {sorted(missing)}.")
+    max_diff = dict.fromkeys(RETROSPECTIVE_ARMS, 0.0)
+    for key, rows in groups:
+        row = saved.loc[key]
+        destroyed = rows["d"].to_numpy()
+        partial = rows["p"].to_numpy()
+        binary = destroyed | rows["u"].to_numpy()
+        slots = (len(rows) + 4) // 5
+        counts = (len(rows), binary.sum(), destroyed.sum(), partial.sum(), slots, min(slots, destroyed.sum()))
+        columns = ["total", "binary", "loss", "partial", "b20_slots", "max_ach_d"]
+        if not np.array_equal(row[columns].to_numpy(), counts):
+            raise ValueError(f"E1 population counts diverged at {key}.")
+        for arm in RETROSPECTIVE_ARMS:
+            scores = rows[arm].to_numpy(dtype=float)
+            if not np.isfinite(scores).all():
+                raise ValueError(f"E1 nonfinite {arm} predictions at {key}.")
+            auc = _binary_auroc(destroyed[binary].astype(int), scores[binary])
+            w = _sv_quota_top20(scores)
+            observed = [auc, w[destroyed].sum(), w[partial].sum()]
+            archived = [row[f"{arm}_{suffix}"] for suffix in ("auc", "cap_d", "cap_p")]
+            if auc is None or not np.allclose(observed, archived, rtol=0, atol=1e-9):
+                raise ValueError(f"E1 {arm} AUROC or budget diverged from structure predictions at {key}.")
+            max_diff[arm] = max(max_diff[arm], abs(auc - archived[0]))
+    return max_diff
+
+
 def _compute_retrospective_arm_summaries_n38(
     pf38: pd.DataFrame,
-    preds_n38: pd.DataFrame | None,
+    preds_n38: pd.DataFrame,
 ) -> dict[str, E1ArmSummary]:
     """Compute structure-level destroyed found/missed/partial/unscored and AUROC per arm."""
     summaries: dict[str, E1ArmSummary] = {}
@@ -487,66 +546,23 @@ def _compute_retrospective_arm_summaries_n38(
     total_slots = int(pf38["b20_slots"].sum())
     max_ach = int(pf38["max_ach_d"].sum())
 
-    # Pre-group Parquet predictions by (group, case) for independent L2 recomputation
-    pq_groups: dict[tuple[str, str], pd.DataFrame] = {}
-    inacc_from_pq = inacc_from_csv
-    if preds_n38 is not None:
-        inacc_from_pq = int((~(preds_n38["d"] | preds_n38["u"] | preds_n38["p"])).sum())
-        for (grp_k, case_k), gdf in preds_n38.groupby(["group", "case"], sort=False):
-            pq_groups[(str(grp_k), str(case_k))] = gdf
-
+    max_diffs = _verify_retrospective_rows(pf38, preds_n38)
     for arm in RETROSPECTIVE_ARMS:
-        auc_col = f"{arm}_auc"
-        cap_d_col = f"{arm}_cap_d"
-        cap_p_col = f"{arm}_cap_p"
-        if auc_col not in pf38.columns:
-            continue
-
-        csv_mean_auc = float(pf38[auc_col].mean())
-        csv_found_d = float(pf38[cap_d_col].sum())
-        csv_found_p = float(pf38[cap_p_col].sum())
-        nonfinite_unscored = 0
-        max_auc_diff: float | None = None
-        ev_level = EvidenceLevel.L2_METRIC_REPLAY
-
-        if preds_n38 is not None and arm in preds_n38.columns:
-            nonfinite_unscored = int((~np.isfinite(preds_n38[arm].to_numpy(dtype=np.float64))).sum())
-            pq_aucs: list[float] = []
-            pq_diffs: list[float] = []
-            pq_found_d = 0.0
-            pq_found_p = 0.0
-            for _, row in pf38.iterrows():
-                gdf = pq_groups.get((str(row["group"]), str(row["case"])))
-                if gdf is None:
-                    continue
-                scores = gdf[arm].to_numpy(dtype=np.float64)
-                is_bin = (gdf["d"] | gdf["u"]).to_numpy(dtype=bool)
-                y_bin = gdf["d"].to_numpy(dtype=np.int64)[is_bin]
-                auc_val = _binary_auroc(y_bin, scores[is_bin])
-                if auc_val is not None:
-                    pq_aucs.append(auc_val)
-                    pq_diffs.append(abs(auc_val - float(row[auc_col])))
-                w20 = _sv_quota_top20(scores)
-                pq_found_d += float(np.sum(w20 * gdf["d"].to_numpy(dtype=np.float64)))
-                pq_found_p += float(np.sum(w20 * gdf["p"].to_numpy(dtype=np.float64)))
-            if pq_diffs:
-                max_auc_diff = round(float(max(pq_diffs)), 6)
-                csv_mean_auc = float(np.mean(pq_aucs))
-                csv_found_d = pq_found_d
-                csv_found_p = pq_found_p
-
+        csv_mean_auc = float(pf38[f"{arm}_auc"].mean())
+        csv_found_d = float(pf38[f"{arm}_cap_d"].sum())
+        csv_found_p = float(pf38[f"{arm}_cap_p"].sum())
         summaries[arm] = E1ArmSummary(
             arm_name=arm,
             cohort="forward_n38",
             regime="retrospective_clear_scene",
-            evidence_level=ev_level,
+            evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
             n_fires=n_fires,
             total_structures=total_struct,
             binary_structures=binary_struct,
             total_destroyed=total_dest,
             total_partial=total_partial,
-            inaccessible_unscored=inacc_from_pq,
-            nonfinite_prediction_unscored=nonfinite_unscored,
+            inaccessible_unscored=inacc_from_csv,
+            nonfinite_prediction_unscored=0,
             budget_slots=total_slots,
             max_achievable_destroyed=max_ach,
             mean_incident_auroc=round(csv_mean_auc, 6),
@@ -554,7 +570,7 @@ def _compute_retrospective_arm_summaries_n38(
             destroyed_missed=round(total_dest - csv_found_d, 2),
             achievable_destroyed_missed=round(max_ach - csv_found_d, 2),
             partial_found=round(csv_found_p, 2),
-            csv_parquet_auroc_max_diff=max_auc_diff,
+            csv_parquet_auroc_max_diff=round(max_diffs[arm], 6),
         )
     return summaries
 
@@ -572,14 +588,7 @@ def _compare_retrospective_pair(
 ) -> E1ComparatorResult:
     ordered = pf_df.sort_values("fire_key").reset_index(drop=True)
     fire_keys = tuple(ordered["fire_key"].astype(str).tolist())
-    truth_hash = sha256_canonical(
-        {
-            "cohort": cohort,
-            "fire_keys": list(fire_keys),
-            "total_destroyed": int(ordered["loss"].sum()),
-            "total_structures": int(ordered["total"].sum()),
-        }
-    )
+    truth_hash = e1_truth_hash(fire_keys, ordered["total"], ordered["loss"])
     contract = build_e1_contract(
         cohort=cohort,
         regime="retrospective_clear_scene",
@@ -590,6 +599,7 @@ def _compare_retrospective_pair(
         exclusions=exclusions,
         required_evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
         seed=seed,
+        n_bootstrap=n_bootstrap,
     )
 
     cand_auc = ordered[f"{candidate_arm}_auc"].to_numpy(dtype=np.float64)
@@ -674,14 +684,7 @@ def _evaluate_causal_day_cutoff(
 
     fire_keys = tuple(sub["fire_key"].tolist())
     regime: E1RegimeName = f"causal_day_{cutoff_day}"  # type: ignore[assignment]
-    truth_hash = sha256_canonical(
-        {
-            "cohort": cohort,
-            "regime": regime,
-            "fire_keys": list(fire_keys),
-            "n_dest_total": int(sub["n_dest"].sum()),
-        }
-    )
+    truth_hash = e1_truth_hash(fire_keys, sub["n_total"], sub["n_dest"])
     contract = build_e1_contract(
         cohort=cohort,
         regime=regime,
@@ -692,6 +695,7 @@ def _evaluate_causal_day_cutoff(
         exclusions=exclusions,
         required_evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
         seed=seed,
+        n_bootstrap=n_bootstrap,
     )
 
     cand_auc = sub[f"auc_{candidate_arm}"].to_numpy(dtype=np.float64)
@@ -874,44 +878,48 @@ def audit_e1_prerequisites(
     return audits
 
 
-def _audit_shift100_from_results(results_json: dict[str, Any]) -> dict[str, SpatialShiftLocalizationResult]:
-    """Run the +100 m spatial-shift localization check on archived forward n=38 shift100 records."""
-    shift_block = results_json.get("retrospective", {}).get("shift100_placebo", {}).get("forward_in_time_n38", {})
-    out: dict[str, SpatialShiftLocalizationResult] = {}
-    for arm, rec in shift_block.items():
-        real_auc = float(rec["real_auc"])
-        sh_auc = float(rec["shift100_auc"])
-        drop_ci = rec.get("auc_drop_ci", {})
-        n_fires = int(drop_ci.get("n", 38))
-        wins = int(drop_ci.get("wins", n_fires))
-        # Synthesize per-incident summary matching exact archived real/shifted means and drop count
-        # so evaluate_spatial_shift_localization applies identical acceptance criteria.
-        real_map: dict[str, float] = {}
-        sh_map: dict[str, float] = {}
-        drop_mean = real_auc - sh_auc
-        for idx in range(n_fires):
-            fid = f"fire_{idx:02d}"
-            real_map[fid] = real_auc
-            if idx < wins:
-                sh_map[fid] = real_auc - drop_mean * (n_fires / max(wins, 1))
-            else:
-                sh_map[fid] = real_auc
-        # Re-center shifted scores so exact mean matches archived sh_auc
-        adj = sh_auc - float(np.mean(list(sh_map.values())))
-        for fid in sh_map:
-            sh_map[fid] += adj
+_SHIFT100_ARMS = {
+    "dnbr_boa", "hgbc_boa_6band", "cnn_3x3_multiscale", "clay_4x_probe",
+    "clay_4x_plus_spectral", "cnn_3x3_plus_clay_4x",
+}
 
-        out[arm] = evaluate_spatial_shift_localization(
+
+def _audit_shift100_from_results(
+    results_json: dict[str, Any], pf38: pd.DataFrame
+) -> dict[str, SpatialShiftLocalizationResult]:
+    """Audit archived shift summaries. Per-fire shifted predictions are unavailable."""
+    records = results_json.get("retrospective", {}).get("shift100_placebo", {}).get("forward_in_time_n38", {})
+    if set(records) != _SHIFT100_ARMS:
+        raise ValueError("E1 +100 m placebo requires the six archived forward arms.")
+    out: dict[str, SpatialShiftLocalizationResult] = {}
+    for arm, rec in records.items():
+        ci = rec["auc_drop_ci"]
+        counts = [ci.get(k) for k in ("wins", "losses", "ties")]
+        if (
+            ci.get("n") != len(pf38)
+            or any(type(x) is not int or x < 0 for x in counts)
+            or sum(counts) != len(pf38)
+        ):
+            raise ValueError(f"E1 +100 m invalid drop counts for {arm}.")
+        # Archive summary scores are rounded to four decimals independently.
+        real, shifted = rec["real_auc"], rec["shift100_auc"]
+        pair_acc = pf38[f"{arm}_wins_100m"].sum() / pf38["n_pairs_100m"].sum()
+        if (
+            not 0 <= shifted <= 1
+            or not math.isclose(real, pf38[f"{arm}_auc"].mean(), abs_tol=5e-5)
+            or not math.isclose(rec["real_p100m_pw"], pair_acc, abs_tol=5e-5)
+            or not math.isclose(ci["mean"], real - shifted, abs_tol=1.5e-4)
+        ):
+            raise ValueError(f"E1 +100 m archived means diverged for {arm}.")
+        out[arm] = evaluate_spatial_shift_summary(
             arm_name=arm,
-            real_incident_scores=real_map,
-            shifted_incident_scores=sh_map,
-            shift_meters=100.0,
-            metric_name="mean_incident_auroc",
-            min_expected_drop=0.05,
-            min_drop_fraction=0.75,
-            real_within_100m_pair_acc=rec.get("real_p100m_pw"),
-            shifted_within_100m_pair_acc=rec.get("shift100_p100m_pw"),
-            max_shifted_pair_acc=0.65,
+            mean_real=real,
+            mean_shifted=shifted,
+            mean_drop=ci["mean"],
+            n_inc=ci["n"],
+            n_dropped=ci["wins"],
+            real_within_100m_pair_acc=float(rec["real_p100m_pw"]),
+            shifted_within_100m_pair_acc=float(rec["shift100_p100m_pw"]),
         )
     return out
 
@@ -927,7 +935,7 @@ def run_e1_triage(
     paths = _resolve_e1_paths(Path(archive_root))
     pf38 = pd.read_csv(paths["per_fire_n38"])
     pf39 = pd.read_csv(paths["per_fire_n39"])
-    preds_n38 = pd.read_parquet(paths["preds_n38"]) if paths["preds_n38"].exists() else None
+    preds_n38 = pd.read_parquet(paths["preds_n38"])
     results_json = json.loads(paths["results_json"].read_text(encoding="utf-8"))
 
     # 1. Reconcile 39 targets vs 38 forward-eligible targets
@@ -964,7 +972,7 @@ def run_e1_triage(
     )
 
     # 4. +100 m spatial-shift localization check
-    shift100 = _audit_shift100_from_results(results_json)
+    shift100 = _audit_shift100_from_results(results_json, pf38)
     shift100_all_pass = bool(shift100) and all(s.passed for s in shift100.values())
 
     # 5. Build CheckResults for the E1 ApplicabilityMatrix
@@ -1013,7 +1021,7 @@ def run_e1_triage(
             family=CheckFamily.G5_COMPARISON,
             status=CheckStatus.PASS,
             severity=CheckSeverity.REQUIRED,
-            reason="Retrospective top-20%, causal Day +3/+7/+14/+30 top-100, n=38, and 2021-2025 n=24 contracts strictly separated.",
+            reason="Recomputed each retrospective AUROC and top-20% capture from structure rows. Causal top-100 and cohort contracts are separate.",
         ),
         CheckResult(
             check_id="g6_interpretation_placebos_and_claims",
@@ -1021,7 +1029,7 @@ def run_e1_triage(
             status=CheckStatus.PASS if shift100_all_pass else CheckStatus.FAIL,
             severity=CheckSeverity.REQUIRED,
             reason=(
-                f"+100 m spatial shift collapses all {len(shift100)} audited arms cleanly."
+                f"Archived +100 m summaries pass the localization gates for {len(shift100)} arms."
                 if shift100_all_pass
                 else "+100 m spatial shift localization check failed."
             ),
@@ -1101,6 +1109,12 @@ def run_e1_triage(
         if not day_csv.exists():
             continue
         day_df = pd.read_csv(day_csv)
+        day_counts = day_df.loc[day_df["year"] > 2018].set_index(_FIRE_COLUMNS)
+        expected_counts = pf38.set_index(_FIRE_COLUMNS)[["total", "loss"]].sort_index()
+        actual_counts = day_counts[["n_total", "n_dest"]].sort_index()
+        actual_counts.columns = expected_counts.columns
+        if not actual_counts.equals(expected_counts):
+            raise ValueError(f"E1 day +{cut} forward fire roster or population counts diverged.")
         for cohort_name, excl in (
             ("forward_n38", exclusions_n38),
             ("forward_2021_2025_n24", exclusions_n24),
