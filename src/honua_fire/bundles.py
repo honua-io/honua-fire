@@ -1,0 +1,1355 @@
+"""Portable .firebundle creation, offline verification, immutable replay receipts, and comparison."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.metadata as importlib_metadata
+import json
+import platform
+import sys
+import tempfile
+import time
+import zipfile
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+import pandas as pd
+from pydantic import BaseModel, ConfigDict, Field
+
+from honua_fire.claims import (
+    ClaimsDocument,
+    DiscrepancyRecord,
+    build_claim_record,
+    build_claims_document,
+)
+from honua_fire.contracts import (
+    AvailabilityMode,
+    CheckFamily,
+    CheckResult,
+    CheckStatus,
+    ClaimState,
+    DecisionContract,
+    EvaluationContract,
+    EvidenceLevel,
+    InferenceContract,
+    MetricDirection,
+    PopulationContract,
+    StudyStatus,
+    TimeAndGeographyContract,
+    ValidityContract,
+    sha256_canonical,
+)
+from honua_fire.inventory import assert_no_workstation_paths, sha256_file
+from honua_fire.metrics.typed_metrics import (
+    TriageDecisionMetrics,
+    compute_triage_metrics,
+    paired_cluster_bootstrap_equal,
+)
+from honua_fire.reports import render_checkcard_html
+from honua_fire.security.netguard import (
+    SecurityError,
+    assert_no_pickle_bytes,
+    assert_offline_mode,
+    safe_extract_zip,
+)
+
+REQUIRED_BUNDLE_FILES: frozenset[str] = frozenset(
+    {
+        "manifest.json",
+        "contract.json",
+        "ro-crate-metadata.json",
+        "folds.json",
+        "metrics.json",
+        "checks.json",
+        "claims.json",
+        "checkcard.html",
+    }
+)
+
+_DETERMINISTIC_ZIP_TIME: tuple[int, int, int, int, int, int] = (2026, 1, 1, 0, 0, 0)
+
+
+class BundleFileEntry(BaseModel):
+    """Integrity record for a single file inside a .firebundle archive."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    path: str
+    size_bytes: int = Field(ge=0)
+    sha256: str = Field(min_length=64, max_length=64)
+
+
+class LargeExternalInput(BaseModel):
+    """Reference for inputs exceeding 50 MiB (kept out of portable bundles)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    artifact_id: str
+    sha256: str = Field(min_length=64, max_length=64)
+    size_bytes: int = Field(ge=1)
+    license_id: str
+    retrieval_instructions: str
+
+
+class BundleManifest(BaseModel):
+    """Top-level manifest.json inside a .firebundle archive."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    schema_version: str = "honua.fire.bundle.manifest.v1"
+    bundle_id: str
+    run_id: str
+    study_id: str
+    comparison_id: str
+    adapter_id: str
+    adapter_stages: tuple[str, ...]
+    omitted_stages: tuple[str, ...] = ()
+    contract_digest: str
+    candidate_features_digest: str | None = None
+    evidence_level: EvidenceLevel
+    created_utc: str
+    is_intentional_challenge: bool = False
+    challenge_expected_outcome: str | None = None
+    seeds: dict[str, int] = Field(default_factory=dict)
+    tolerances: dict[str, float] = Field(default_factory=lambda: {"score_atol": 1e-6, "metric_atol": 1e-6})
+    environment_lock: dict[str, Any] = Field(default_factory=dict)
+    code_digest: str
+    input_digests: dict[str, str] = Field(default_factory=dict)
+    large_external_inputs: tuple[LargeExternalInput, ...] = ()
+    missing_artifacts: dict[str, str] = Field(default_factory=dict)
+    eval_set_look_count: int = 0
+    unknown_external_history: bool = True
+    files: tuple[BundleFileEntry, ...]
+
+
+class BundleVerificationResult(BaseModel):
+    """Offline verification result separating integrity, provenance trust, and recomputation."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    bundle_path_name: str
+    bundle_sha256: str
+    ok: bool
+    integrity_status: Literal["INTACT", "TAMPERED"]
+    provenance_trust: Literal["UNAUTHENTICATED_LOCAL_DIGEST"] = "UNAUTHENTICATED_LOCAL_DIGEST"
+    provenance_note: str = "An internally consistent archive does not authenticate its author."
+    recomputation_status: Literal[
+        "MATCHED",
+        "DIVERGED",
+        "NOT_RUN_INTEGRITY_FAILED",
+        "NOT_APPLICABLE_NO_TRUTH",
+    ]
+    study_id: str | None = None
+    run_id: str | None = None
+    contract_digest: str | None = None
+    evidence_level: str | None = None
+    claim_states: dict[str, str] = Field(default_factory=dict)
+    elapsed_seconds: float = 0.0
+    errors: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+
+class ReplayReceipt(BaseModel):
+    """Immutable replay receipt written separately and tied to original bundle SHA-256."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    schema_version: str = "honua.fire.replay_receipt.v1"
+    receipt_id: str
+    replayed_utc: str
+    original_bundle_name: str
+    original_bundle_sha256: str
+    bundle_unmutated: bool
+    replay_mode: Literal["cached-inputs", "archived-predictions"]
+    offline: bool
+    adapter_id: str
+    adapter_stages_executed: tuple[str, ...]
+    omitted_stages: tuple[str, ...]
+    actor: str
+    is_author_self_replay: bool
+    achieved_evidence_level: EvidenceLevel
+    l5_independent_replication_claimed: bool = False
+    matched: bool
+    row_count_expected: int
+    row_count_replayed: int
+    unit_ids_exact_match: bool
+    missingness_exact_match: bool
+    max_score_abs_diff: float
+    decision_mismatch_count: int
+    code_digest: str
+    environment_lock: dict[str, Any]
+    divergences: tuple[str, ...] = ()
+
+
+class BundleComparisonResult(BaseModel):
+    """Structured comparison between two intact .firebundle archives with identical contracts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    comparable: bool
+    contract_digest: str
+    left_run_id: str
+    right_run_id: str
+    left_candidate_digest: str | None = None
+    right_candidate_digest: str | None = None
+    unit_ids_aligned: bool
+    left_claims: dict[str, str]
+    right_claims: dict[str, str]
+    metric_differences: dict[str, float | None] = Field(default_factory=dict)
+
+
+def compute_environment_lock() -> dict[str, Any]:
+    """Capture locked Python/platform/key-package versions without workstation paths."""
+    tracked = (
+        "honua-fire",
+        "numpy",
+        "pandas",
+        "pyarrow",
+        "pydantic",
+        "scipy",
+        "scikit-learn",
+        "click",
+        "pyyaml",
+        "pint",
+        "pyrothermel",
+    )
+    pkgs: dict[str, str] = {}
+    for name in tracked:
+        try:
+            pkgs[name] = importlib_metadata.version(name)
+        except importlib_metadata.PackageNotFoundError:
+            continue
+    return {
+        "python_version": sys.version.split()[0],
+        "platform": platform.platform(),
+        "packages": dict(sorted(pkgs.items())),
+    }
+
+
+def compute_code_digest() -> str:
+    """Compute deterministic SHA-256 digest of installed honua_fire package source files."""
+    pkg_root = Path(__file__).resolve().parent
+    entries: list[tuple[str, str]] = []
+    for py_file in sorted(pkg_root.rglob("*.py")):
+        rel = py_file.relative_to(pkg_root).as_posix()
+        entries.append((rel, sha256_file(py_file)))
+    return sha256_canonical(entries)
+
+
+def _build_ro_crate_metadata(
+    *,
+    run_id: str,
+    study_id: str,
+    contract_digest: str,
+    adapter_id: str,
+    code_digest: str,
+    environment_lock: dict[str, Any],
+    created_utc: str,
+    input_digests: dict[str, str],
+    actor: str = "honua-fire-cli",
+) -> dict[str, Any]:
+    """Build Workflow Run RO-Crate-aligned provenance JSON-LD."""
+    return {
+        "@context": "https://w3id.org/ro/crate/1.1/context",
+        "profile": "https://w3id.org/workflowhub/workflow-run-crate/0.1",
+        "trust_model": "self_asserted_archive_integrity_only",
+        "provenance_note": "An internally consistent RO-Crate digest does not authenticate authorship.",
+        "@graph": [
+            {
+                "@id": "ro-crate-metadata.json",
+                "@type": "CreativeWork",
+                "about": {"@id": "./"},
+                "conformsTo": {"@id": "https://w3id.org/ro/crate/1.1"},
+            },
+            {
+                "@id": "./",
+                "@type": "Dataset",
+                "name": f"honua-fire evidence bundle ({study_id} / {run_id})",
+                "license": "https://www.apache.org/licenses/LICENSE-2.0",
+                "datePublished": created_utc,
+                "hasPart": [
+                    {"@id": "manifest.json"},
+                    {"@id": "contract.json"},
+                    {"@id": "folds.json"},
+                    {"@id": "metrics.json"},
+                    {"@id": "checks.json"},
+                    {"@id": "claims.json"},
+                    {"@id": "checkcard.html"},
+                ],
+            },
+            {
+                "@id": f"#run-{run_id}",
+                "@type": "CreateAction",
+                "name": f"Run adapter {adapter_id} for {study_id}",
+                "endTime": created_utc,
+                "agent": {"@type": "SoftwareApplication", "name": actor},
+                "instrument": {
+                    "@type": "SoftwareSourceCode",
+                    "name": "honua-fire",
+                    "adapter_id": adapter_id,
+                    "code_digest_sha256": code_digest,
+                    "environment_lock": environment_lock,
+                },
+                "contract_digest_sha256": contract_digest,
+                "input_digests_sha256": input_digests,
+                "result": [
+                    {"@id": "metrics.json"},
+                    {"@id": "checks.json"},
+                    {"@id": "claims.json"},
+                    {"@id": "checkcard.html"},
+                ],
+            },
+        ],
+    }
+
+
+def _write_deterministic_zip(out_path: Path, payload_files: Mapping[str, bytes]) -> Path:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(out_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for rel_name in sorted(payload_files.keys()):
+            data = payload_files[rel_name]
+            assert_no_pickle_bytes(data, source_name=rel_name)
+            info = zipfile.ZipInfo(filename=rel_name, date_time=_DETERMINISTIC_ZIP_TIME)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            zf.writestr(info, data)
+    return out_path
+
+
+def create_firebundle(
+    out_path: Path | str,
+    *,
+    contract: EvaluationContract,
+    run_id: str,
+    comparison_id: str,
+    adapter_id: str,
+    adapter_stages: Sequence[str],
+    omitted_stages: Sequence[str] = (),
+    evidence_level: EvidenceLevel,
+    folds: dict[str, Any],
+    metrics: dict[str, Any],
+    checks: Sequence[CheckResult],
+    claims_doc: ClaimsDocument,
+    aligned_rows: pd.DataFrame | None = None,
+    cached_inputs: Mapping[str, bytes] | None = None,
+    map_summary_geojson: dict[str, Any] | None = None,
+    seeds: dict[str, int] | None = None,
+    tolerances: dict[str, float] | None = None,
+    input_digests: dict[str, str] | None = None,
+    large_external_inputs: Sequence[LargeExternalInput] = (),
+    missing_artifacts: dict[str, str] | None = None,
+    eval_set_look_count: int = 0,
+    is_intentional_challenge: bool = False,
+    challenge_expected_outcome: str | None = None,
+    created_utc: str | None = None,
+) -> Path:
+    """Assemble and write an immutable, self-contained .firebundle archive."""
+    ts = created_utc or datetime.now(UTC).isoformat()
+    env_lock = compute_environment_lock()
+    code_digest = compute_code_digest()
+    contract_digest = contract.sha256()
+    if claims_doc.contract_digest != contract_digest:
+        raise ValueError(
+            f"claims_doc.contract_digest ({claims_doc.contract_digest}) does not match "
+            f"contract.sha256() ({contract_digest})."
+        )
+
+    checkcard_html = render_checkcard_html(
+        contract=contract,
+        claims_doc=claims_doc,
+        metrics=metrics,
+        checks=checks,
+        eval_set_look_count=eval_set_look_count,
+        unknown_external_history=True,
+    )
+
+    ro_crate = _build_ro_crate_metadata(
+        run_id=run_id,
+        study_id=contract.study_id,
+        contract_digest=contract_digest,
+        adapter_id=adapter_id,
+        code_digest=code_digest,
+        environment_lock=env_lock,
+        created_utc=ts,
+        input_digests=input_digests or {},
+    )
+
+    raw_files: dict[str, bytes] = {
+        "contract.json": (
+            json.dumps(contract.model_dump(mode="json"), indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8"),
+        "ro-crate-metadata.json": (
+            json.dumps(ro_crate, indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8"),
+        "folds.json": (json.dumps(folds, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+        "metrics.json": (json.dumps(metrics, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+        "checks.json": (
+            json.dumps(
+                {"checks": [c.model_dump(mode="json") for c in checks]},
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n"
+        ).encode("utf-8"),
+        "claims.json": (
+            json.dumps(claims_doc.model_dump(mode="json"), indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8"),
+        "checkcard.html": checkcard_html.encode("utf-8"),
+    }
+
+    if aligned_rows is not None:
+        raw_files["aligned_rows.csv"] = aligned_rows.to_csv(index=False).encode("utf-8")
+
+    if map_summary_geojson is not None:
+        raw_files["map_summary.geojson"] = (
+            json.dumps(map_summary_geojson, indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8")
+
+    if cached_inputs:
+        for rel_key, content in sorted(cached_inputs.items()):
+            raw_key = rel_key.strip()
+            if (
+                not raw_key
+                or raw_key.startswith("/")
+                or "\\" in raw_key
+                or ".." in Path(raw_key).parts
+                or ".." in raw_key
+            ):
+                raise ValueError(f"Unsafe cached_inputs key rejected: {rel_key!r}")
+            norm = raw_key if raw_key.startswith("cached_inputs/") else f"cached_inputs/{raw_key}"
+            raw_files[norm] = content
+
+    # Verify zero workstation paths in all JSON/HTML metadata payloads.
+    for name, payload in raw_files.items():
+        if name.endswith((".json", ".html", ".geojson")):
+            assert_no_workstation_paths(payload.decode("utf-8"))
+
+    file_entries = tuple(
+        BundleFileEntry(
+            path=name,
+            size_bytes=len(raw_files[name]),
+            sha256=hashlib.sha256(raw_files[name]).hexdigest(),
+        )
+        for name in sorted(raw_files.keys())
+    )
+
+    manifest = BundleManifest(
+        bundle_id=f"{contract.study_id.lower()}-{run_id}",
+        run_id=run_id,
+        study_id=contract.study_id,
+        comparison_id=comparison_id,
+        adapter_id=adapter_id,
+        adapter_stages=tuple(adapter_stages),
+        omitted_stages=tuple(omitted_stages),
+        contract_digest=contract_digest,
+        candidate_features_digest=contract.candidate_features_sha256(),
+        evidence_level=evidence_level,
+        created_utc=ts,
+        is_intentional_challenge=is_intentional_challenge,
+        challenge_expected_outcome=challenge_expected_outcome,
+        seeds=dict(seeds or {"bootstrap": contract.inference.seed}),
+        tolerances=dict(tolerances or {"score_atol": 1e-6, "metric_atol": 1e-6}),
+        environment_lock=env_lock,
+        code_digest=code_digest,
+        input_digests=dict(input_digests or {}),
+        large_external_inputs=tuple(large_external_inputs),
+        missing_artifacts=dict(missing_artifacts or {}),
+        eval_set_look_count=int(eval_set_look_count),
+        unknown_external_history=True,
+        files=file_entries,
+    )
+
+    manifest_bytes = (
+        json.dumps(manifest.model_dump(mode="json"), indent=2, sort_keys=True) + "\n"
+    ).encode("utf-8")
+    assert_no_workstation_paths(manifest_bytes.decode("utf-8"))
+    raw_files["manifest.json"] = manifest_bytes
+
+    return _write_deterministic_zip(Path(out_path), raw_files)
+
+
+def read_firebundle_metadata(bundle_path: Path | str) -> dict[str, Any]:
+    """Safely extract and read manifest, contract, metrics, checks, and claims from a bundle."""
+    src = Path(bundle_path)
+    with tempfile.TemporaryDirectory(prefix="hf_read_") as tmp:
+        safe_extract_zip(src, tmp)
+        root = Path(tmp)
+        return {
+            "manifest": json.loads((root / "manifest.json").read_text(encoding="utf-8")),
+            "contract": json.loads((root / "contract.json").read_text(encoding="utf-8")),
+            "folds": json.loads((root / "folds.json").read_text(encoding="utf-8")),
+            "metrics": json.loads((root / "metrics.json").read_text(encoding="utf-8")),
+            "checks": json.loads((root / "checks.json").read_text(encoding="utf-8")),
+            "claims": json.loads((root / "claims.json").read_text(encoding="utf-8")),
+        }
+
+
+def _recompute_metrics_and_claims(
+    root: Path,
+    manifest: BundleManifest,
+    contract: EvaluationContract,
+    metrics: dict[str, Any],
+    checks: list[CheckResult],
+    claims_doc: ClaimsDocument,
+) -> tuple[Literal["MATCHED", "DIVERGED", "NOT_APPLICABLE_NO_TRUTH"], list[str], list[str]]:
+    """Independently recompute supported metrics and claim text from extracted bundle contents."""
+    errors: list[str] = []
+    warnings: list[str] = []
+    metric_atol = float(manifest.tolerances.get("metric_atol", 1e-6))
+
+    # 1. Contract digest consistency.
+    recomputed_contract_sha = contract.sha256()
+    if recomputed_contract_sha != manifest.contract_digest:
+        errors.append(
+            f"Contract SHA-256 mismatch: manifest={manifest.contract_digest} vs recomputed={recomputed_contract_sha}."
+        )
+    if claims_doc.contract_digest != recomputed_contract_sha:
+        errors.append(
+            f"Claims contract_digest mismatch: claims={claims_doc.contract_digest} vs recomputed={recomputed_contract_sha}."
+        )
+
+    # 2. Recompute metrics from aligned_rows.csv when present.
+    aligned_csv = root / "aligned_rows.csv"
+    if aligned_csv.is_file():
+        df = pd.read_csv(aligned_csv)
+        if isinstance(metrics.get("triage_metrics"), dict):
+            req_triage = {"y_destroyed", "auto_clear", "auto_flag", "review"}
+            if req_triage.issubset(df.columns):
+                recomp_triage = compute_triage_metrics(
+                    y_destroyed=df["y_destroyed"].astype(bool).to_numpy(),
+                    auto_clear=df["auto_clear"].astype(bool).to_numpy(),
+                    auto_flag=df["auto_flag"].astype(bool).to_numpy(),
+                    review=df["review"].astype(bool).to_numpy(),
+                )
+                stored_triage = TriageDecisionMetrics.model_validate(metrics["triage_metrics"])
+                if recomp_triage.n_total != stored_triage.n_total:
+                    errors.append(
+                        f"Triage n_total diverged: stored={stored_triage.n_total}, recomputed={recomp_triage.n_total}."
+                    )
+                for rate_field in ("false_omission_rate", "false_negative_rate", "auto_clear_coverage", "abstention_rate"):
+                    r_stored = getattr(stored_triage, rate_field)
+                    r_recomp = getattr(recomp_triage, rate_field)
+                    if r_stored.numerator != r_recomp.numerator or r_stored.denominator != r_recomp.denominator:
+                        errors.append(
+                            f"Triage {rate_field} diverged: stored={r_stored.numerator}/{r_stored.denominator}, "
+                            f"recomputed={r_recomp.numerator}/{r_recomp.denominator}."
+                        )
+
+        if isinstance(metrics.get("paired_bootstrap"), dict):
+            pb = metrics["paired_bootstrap"]
+            req_paired = {"cluster_id", "candidate_value", "baseline_value"}
+            if req_paired.issubset(df.columns):
+                recomp_pb = paired_cluster_bootstrap_equal(
+                    cluster_ids=df["cluster_id"].astype(str).tolist(),
+                    candidate_values=df["candidate_value"].to_numpy(dtype=float),
+                    baseline_values=df["baseline_value"].to_numpy(dtype=float),
+                    metric_name=str(pb.get("metric_name", contract.inference.metric_version)),
+                    units=str(pb.get("units", contract.inference.units)),
+                    higher_is_better=(contract.inference.direction == MetricDirection.HIGHER_IS_BETTER),
+                    alpha=float(pb.get("alpha", 0.05)),
+                    n_bootstrap=int(pb.get("n_bootstrap", 1000)),
+                    seed=int(pb.get("seed", manifest.seeds.get("bootstrap", contract.inference.seed))),
+                )
+                for field_name in (
+                    "oriented_effect",
+                    "oriented_ci_low",
+                    "oriented_ci_high",
+                    "native_diff",
+                    "native_ci_low",
+                    "native_ci_high",
+                ):
+                    if field_name in pb:
+                        v_stored = pb[field_name]
+                        v_recomp = getattr(recomp_pb, field_name)
+                        if v_stored is None or abs(float(v_stored) - float(v_recomp)) > metric_atol:
+                            errors.append(
+                                f"Paired bootstrap {field_name} diverged: stored={v_stored}, recomputed={v_recomp}."
+                            )
+
+    # 3. Re-evaluate every claim deterministically via Plan v4 Section 4 decision rules.
+    req_checks_map: dict[str, CheckStatus] = {
+        ch.check_id: ch.status
+        for ch in checks
+        if ch.severity.value == "REQUIRED"
+    }
+    all_no_truth = bool(claims_doc.claims) and all(
+        c.state == ClaimState.FORECAST_NO_TRUTH for c in claims_doc.claims
+    )
+
+    for stored_claim in claims_doc.claims:
+        has_truth = stored_claim.state != ClaimState.FORECAST_NO_TRUTH
+        # Re-run exact Plan v4 decision rules & wording generator.
+        missing_reasons = [
+            r
+            for r in stored_claim.blocking_reasons
+            if not r.startswith("required_check_failed:")
+            and not r.startswith("required_check_not_run:")
+            and not r.startswith("protocol_violation:")
+            and not r.startswith("insufficient_independent_units:")
+            and r not in ("no_observed_truth", "missing_confidence_interval")
+        ]
+        proto_violations = [
+            r.split("protocol_violation:", 1)[1]
+            for r in stored_claim.blocking_reasons
+            if r.startswith("protocol_violation:")
+        ]
+        recomp_claim = build_claim_record(
+            claim_id=stored_claim.claim_id,
+            run_id=manifest.run_id,
+            study_id=manifest.study_id,
+            contract_digest=recomputed_contract_sha,
+            evidence_level=manifest.evidence_level,
+            study_status=contract.validity.study_status,
+            availability_mode=contract.time_and_geography.availability_mode,
+            candidate_name=stored_claim.candidate_name,
+            baseline_name=stored_claim.baseline_name,
+            metric_name=stored_claim.metric_name,
+            metric_units=stored_claim.metric_units,
+            required_checks=req_checks_map,
+            protocol_violations=proto_violations,
+            has_observed_truth=has_truth,
+            missing_evidence_reasons=missing_reasons,
+            oriented_effect=stored_claim.oriented_effect,
+            ci_low=stored_claim.ci_low,
+            ci_high=stored_claim.ci_high,
+            primary_rule=stored_claim.primary_rule,
+            decision_threshold=stored_claim.decision_threshold,
+            equivalence_margin=stored_claim.equivalence_margin,
+            n_independent_units=stored_claim.n_independent_units,
+            min_independent_units=stored_claim.min_independent_units,
+        )
+        if recomp_claim.state != stored_claim.state:
+            errors.append(
+                f"Claim '{stored_claim.claim_id}' state diverged: stored={stored_claim.state.value}, "
+                f"recomputed={recomp_claim.state.value}."
+            )
+        if recomp_claim.allowed_wording != stored_claim.allowed_wording:
+            errors.append(
+                f"Claim '{stored_claim.claim_id}' allowed_wording diverged from deterministic rule output."
+            )
+
+    if errors:
+        return "DIVERGED", errors, warnings
+    if all_no_truth:
+        return "NOT_APPLICABLE_NO_TRUTH", errors, warnings
+    return "MATCHED", errors, warnings
+
+
+def verify_firebundle(bundle_path: Path | str) -> BundleVerificationResult:
+    """Offline verification: safe zip extraction, manifest SHA-256 checks, and independent recomputation."""
+    t0 = time.perf_counter()
+    src = Path(bundle_path)
+    if not src.is_file():
+        return BundleVerificationResult(
+            bundle_path_name=src.name,
+            bundle_sha256="",
+            ok=False,
+            integrity_status="TAMPERED",
+            recomputation_status="NOT_RUN_INTEGRITY_FAILED",
+            elapsed_seconds=round(time.perf_counter() - t0, 4),
+            errors=(f"Bundle file does not exist: {src.name}",),
+        )
+
+    bundle_sha = sha256_file(src)
+    integrity_errors: list[str] = []
+
+    with tempfile.TemporaryDirectory(prefix="hf_verify_") as tmp:
+        tmp_root = Path(tmp)
+        try:
+            extracted = safe_extract_zip(src, tmp_root)
+        except SecurityError as exc:
+            return BundleVerificationResult(
+                bundle_path_name=src.name,
+                bundle_sha256=bundle_sha,
+                ok=False,
+                integrity_status="TAMPERED",
+                recomputation_status="NOT_RUN_INTEGRITY_FAILED",
+                elapsed_seconds=round(time.perf_counter() - t0, 4),
+                errors=(f"Archive security/integrity error: {exc}",),
+            )
+
+        extracted_rel = {p.relative_to(tmp_root).as_posix() for p in extracted}
+        missing_req = sorted(REQUIRED_BUNDLE_FILES - extracted_rel)
+        if missing_req:
+            integrity_errors.append(f"Missing required bundle files: {missing_req}")
+
+        manifest_file = tmp_root / "manifest.json"
+        if not manifest_file.is_file():
+            return BundleVerificationResult(
+                bundle_path_name=src.name,
+                bundle_sha256=bundle_sha,
+                ok=False,
+                integrity_status="TAMPERED",
+                recomputation_status="NOT_RUN_INTEGRITY_FAILED",
+                elapsed_seconds=round(time.perf_counter() - t0, 4),
+                errors=tuple(integrity_errors),
+            )
+
+        try:
+            manifest = BundleManifest.model_validate(
+                json.loads(manifest_file.read_text(encoding="utf-8"))
+            )
+        except Exception as exc:
+            return BundleVerificationResult(
+                bundle_path_name=src.name,
+                bundle_sha256=bundle_sha,
+                ok=False,
+                integrity_status="TAMPERED",
+                recomputation_status="NOT_RUN_INTEGRITY_FAILED",
+                elapsed_seconds=round(time.perf_counter() - t0, 4),
+                errors=(f"Invalid manifest.json: {exc}",),
+            )
+
+        manifest_paths = {entry.path for entry in manifest.files}
+        extra_unmanifested = sorted((extracted_rel - {"manifest.json"}) - manifest_paths)
+        if extra_unmanifested:
+            integrity_errors.append(f"Unmanifested extra files in archive: {extra_unmanifested}")
+
+        for entry in manifest.files:
+            fp = tmp_root / entry.path
+            if not fp.is_file():
+                integrity_errors.append(f"Manifested file missing: {entry.path}")
+                continue
+            actual_size = int(fp.stat().st_size)
+            actual_sha = sha256_file(fp)
+            if actual_size != entry.size_bytes:
+                integrity_errors.append(
+                    f"Size mismatch for {entry.path}: expected={entry.size_bytes}, actual={actual_size}"
+                )
+            if actual_sha != entry.sha256:
+                integrity_errors.append(
+                    f"SHA-256 mismatch for {entry.path}: expected={entry.sha256}, actual={actual_sha}"
+                )
+
+        if integrity_errors:
+            return BundleVerificationResult(
+                bundle_path_name=src.name,
+                bundle_sha256=bundle_sha,
+                ok=False,
+                integrity_status="TAMPERED",
+                recomputation_status="NOT_RUN_INTEGRITY_FAILED",
+                study_id=manifest.study_id,
+                run_id=manifest.run_id,
+                contract_digest=manifest.contract_digest,
+                evidence_level=manifest.evidence_level.value,
+                elapsed_seconds=round(time.perf_counter() - t0, 4),
+                errors=tuple(integrity_errors),
+            )
+
+        # Integrity is INTACT -> independently recompute metrics and claims.
+        try:
+            contract = EvaluationContract.model_validate(
+                json.loads((tmp_root / "contract.json").read_text(encoding="utf-8"))
+            )
+            metrics = json.loads((tmp_root / "metrics.json").read_text(encoding="utf-8"))
+            checks_payload = json.loads((tmp_root / "checks.json").read_text(encoding="utf-8"))
+            checks = [CheckResult.model_validate(c) for c in checks_payload.get("checks", [])]
+            claims_doc = ClaimsDocument.model_validate(
+                json.loads((tmp_root / "claims.json").read_text(encoding="utf-8"))
+            )
+        except Exception as exc:
+            return BundleVerificationResult(
+                bundle_path_name=src.name,
+                bundle_sha256=bundle_sha,
+                ok=False,
+                integrity_status="INTACT",
+                recomputation_status="DIVERGED",
+                study_id=manifest.study_id,
+                run_id=manifest.run_id,
+                contract_digest=manifest.contract_digest,
+                evidence_level=manifest.evidence_level.value,
+                elapsed_seconds=round(time.perf_counter() - t0, 4),
+                errors=(f"Schema validation error during recomputation: {exc}",),
+            )
+
+        recomp_status, recomp_errors, recomp_warnings = _recompute_metrics_and_claims(
+            tmp_root, manifest, contract, metrics, checks, claims_doc
+        )
+
+        return BundleVerificationResult(
+            bundle_path_name=src.name,
+            bundle_sha256=bundle_sha,
+            ok=(recomp_status in ("MATCHED", "NOT_APPLICABLE_NO_TRUTH")),
+            integrity_status="INTACT",
+            recomputation_status=recomp_status,
+            study_id=manifest.study_id,
+            run_id=manifest.run_id,
+            contract_digest=manifest.contract_digest,
+            evidence_level=manifest.evidence_level.value,
+            claim_states={c.claim_id: c.state.value for c in claims_doc.claims},
+            elapsed_seconds=round(time.perf_counter() - t0, 4),
+            errors=tuple(recomp_errors),
+            warnings=tuple(recomp_warnings),
+        )
+
+
+@dataclass(frozen=True)
+class RegisteredAdapter:
+    """Locally installed, registered replay adapter (never loaded from a bundle)."""
+
+    adapter_id: str
+    stages: tuple[str, ...]
+    omitted_stages: tuple[str, ...]
+    supported_modes: tuple[Literal["cached-inputs", "archived-predictions"], ...]
+    runner: Callable[[Path, BundleManifest, Literal["cached-inputs", "archived-predictions"]], pd.DataFrame]
+
+
+def _run_triage_mini_adapter(
+    extracted_root: Path,
+    manifest: BundleManifest,
+    mode: Literal["cached-inputs", "archived-predictions"],
+    *,
+    faulty: bool,
+) -> pd.DataFrame:
+    """Execute locally installed E5 triage pipeline on cached_inputs/structures.csv."""
+    if mode == "archived-predictions":
+        return pd.read_csv(extracted_root / "aligned_rows.csv")
+
+    from honua_fire.studies.e5_mosquito import (
+        FIXTURE_FEATURE_COLS,
+        make_e5_clean_pipeline,
+        make_e5_faulty_pipeline,
+    )
+
+    structures_csv = extracted_root / "cached_inputs" / "structures.csv"
+    if not structures_csv.is_file():
+        raise FileNotFoundError("Bundle lacks cached_inputs/structures.csv for cached-inputs replay.")
+    df = pd.read_csv(structures_csv)
+    folds = json.loads((extracted_root / "folds.json").read_text(encoding="utf-8"))
+    held_out = str(folds.get("held_out_incident", "SYN_MOSQUITO"))
+
+    pipeline = (
+        make_e5_faulty_pipeline(feature_cols=FIXTURE_FEATURE_COLS)
+        if faulty
+        else make_e5_clean_pipeline(feature_cols=FIXTURE_FEATURE_COLS)
+    )
+    te_mask = (df["incident_id"].astype(str) == held_out).to_numpy()
+    te_df = df.loc[te_mask].reset_index(drop=True)
+    trace = pipeline(df, te_mask, {})
+    actions = np.asarray(trace.final_actions, dtype=str)
+    return pd.DataFrame(
+        {
+            "unit_id": np.asarray(trace.unit_ids, dtype=str),
+            "incident_id": te_df["incident_id"].astype(str).to_numpy(),
+            "y_destroyed": te_df["y_dest"].astype(bool).to_numpy(),
+            "score": np.asarray(trace.held_out_scores, dtype=float),
+            "auto_clear": (actions == "auto_clear"),
+            "auto_flag": (actions == "auto_flag"),
+            "review": (actions == "review"),
+            "decision": actions,
+        }
+    )
+
+
+def _run_archived_predictions_l2_adapter(
+    extracted_root: Path,
+    manifest: BundleManifest,
+    mode: Literal["cached-inputs", "archived-predictions"],
+) -> pd.DataFrame:
+    aligned = extracted_root / "aligned_rows.csv"
+    if not aligned.is_file():
+        raise FileNotFoundError("Bundle lacks aligned_rows.csv for L2 metric replay.")
+    return pd.read_csv(aligned)
+
+
+ADAPTER_REGISTRY: dict[str, RegisteredAdapter] = {
+    "triage_mini_clean": RegisteredAdapter(
+        adapter_id="triage_mini_clean",
+        stages=("fit", "calibrate", "predict", "decide"),
+        omitted_stages=("upstream_base_imagery",),
+        supported_modes=("cached-inputs", "archived-predictions"),
+        runner=lambda root, m, mode: _run_triage_mini_adapter(root, m, mode, faulty=False),
+    ),
+    "triage_mini_faulty": RegisteredAdapter(
+        adapter_id="triage_mini_faulty",
+        stages=("fit", "calibrate", "predict", "decide"),
+        omitted_stages=("upstream_base_imagery",),
+        supported_modes=("cached-inputs", "archived-predictions"),
+        runner=lambda root, m, mode: _run_triage_mini_adapter(root, m, mode, faulty=True),
+    ),
+    "tabular_archived_predictions_l2": RegisteredAdapter(
+        adapter_id="tabular_archived_predictions_l2",
+        stages=("score", "decide"),
+        omitted_stages=("fit", "calibrate", "predict"),
+        supported_modes=("archived-predictions",),
+        runner=_run_archived_predictions_l2_adapter,
+    ),
+}
+
+
+def replay_firebundle(
+    bundle_path: Path | str,
+    *,
+    mode: Literal["cached-inputs", "archived-predictions"] = "cached-inputs",
+    offline: bool = True,
+    receipt_out: Path | str | None = None,
+    actor: str = "author_self_replay",
+    is_external_actor: bool = False,
+) -> ReplayReceipt:
+    """Replay a .firebundle using a locally registered adapter and emit a separate immutable receipt."""
+    assert_offline_mode(offline=not offline, operation="online replay")  # enforces offline flag awareness
+    src = Path(bundle_path)
+    original_sha_before = sha256_file(src)
+
+    verification = verify_firebundle(src)
+    if verification.integrity_status != "INTACT":
+        raise ValueError(
+            f"Refusing to replay tampered bundle '{src.name}': {'; '.join(verification.errors)}"
+        )
+
+    divergences: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="hf_replay_") as tmp:
+        tmp_root = Path(tmp)
+        safe_extract_zip(src, tmp_root)
+        manifest = BundleManifest.model_validate(
+            json.loads((tmp_root / "manifest.json").read_text(encoding="utf-8"))
+        )
+
+        adapter = ADAPTER_REGISTRY.get(manifest.adapter_id)
+        if adapter is None:
+            raise KeyError(
+                f"Adapter '{manifest.adapter_id}' is not registered locally; "
+                "honua-fire never executes code embedded in a bundle."
+            )
+        if mode not in adapter.supported_modes:
+            raise ValueError(
+                f"Adapter '{adapter.adapter_id}' does not support mode={mode!r} "
+                f"(supported: {adapter.supported_modes})."
+            )
+
+        expected_df = pd.read_csv(tmp_root / "aligned_rows.csv")
+        replayed_df = adapter.runner(tmp_root, manifest, mode)
+
+        score_atol = float(manifest.tolerances.get("score_atol", 1e-6))
+        row_expected = len(expected_df)
+        row_replayed = len(replayed_df)
+        if row_expected != row_replayed:
+            divergences.append(f"Row count mismatch: expected={row_expected}, replayed={row_replayed}")
+
+        exp_ids = expected_df["unit_id"].astype(str).tolist()
+        rep_ids = replayed_df["unit_id"].astype(str).tolist()
+        ids_match = exp_ids == rep_ids
+        if not ids_match:
+            divergences.append("Ordered unit_id alignment diverged during replay.")
+
+        common_cols = sorted(set(expected_df.columns) & set(replayed_df.columns))
+        miss_match = True
+        for col in common_cols:
+            if int(expected_df[col].isna().sum()) != int(replayed_df[col].isna().sum()):
+                miss_match = False
+                divergences.append(f"Missingness count diverged in column '{col}'.")
+
+        max_score_diff = 0.0
+        if ids_match and "score" in expected_df.columns and "score" in replayed_df.columns:
+            diff_arr = np.abs(
+                expected_df["score"].to_numpy(dtype=float)
+                - replayed_df["score"].to_numpy(dtype=float)
+            )
+            max_score_diff = float(np.max(diff_arr)) if diff_arr.size else 0.0
+            if max_score_diff > score_atol:
+                divergences.append(
+                    f"Max score abs diff {max_score_diff:.3e} exceeded tolerance {score_atol:.3e}."
+                )
+
+        decision_mismatches = 0
+        if ids_match and "decision" in expected_df.columns and "decision" in replayed_df.columns:
+            dec_diff = (
+                expected_df["decision"].astype(str).to_numpy()
+                != replayed_df["decision"].astype(str).to_numpy()
+            )
+            decision_mismatches = int(np.sum(dec_diff))
+            if decision_mismatches > 0:
+                divergences.append(
+                    f"Discrete decision mismatch on {decision_mismatches} unit(s)."
+                )
+
+    original_sha_after = sha256_file(src)
+    bundle_unmutated = original_sha_before == original_sha_after
+    if not bundle_unmutated:
+        divergences.append("Submitted bundle digest changed during replay (immutability violation).")
+
+    # Enforce Plan v4 Sec 2: replay stays at its technical level; NEVER self-certifies L5.
+    achieved_level = (
+        EvidenceLevel.L3_MODEL_REPLAY
+        if mode == "cached-inputs" and adapter.adapter_id != "tabular_archived_predictions_l2"
+        else EvidenceLevel.L2_METRIC_REPLAY
+    )
+    executed_stages = (
+        adapter.stages if mode == "cached-inputs" else ("score", "decide")
+    )
+    omitted_stages = (
+        adapter.omitted_stages
+        if mode == "cached-inputs"
+        else tuple(sorted(set(adapter.omitted_stages) | {"fit", "calibrate", "predict"}))
+    )
+
+    replayed_ts = datetime.now(UTC).isoformat()
+    receipt = ReplayReceipt(
+        receipt_id=hashlib.sha256(
+            f"{original_sha_before}:{mode}:{actor}:{replayed_ts}".encode()
+        ).hexdigest()[:16],
+        replayed_utc=replayed_ts,
+        original_bundle_name=src.name,
+        original_bundle_sha256=original_sha_before,
+        bundle_unmutated=bundle_unmutated,
+        replay_mode=mode,
+        offline=offline,
+        adapter_id=adapter.adapter_id,
+        adapter_stages_executed=executed_stages,
+        omitted_stages=omitted_stages,
+        actor=actor,
+        is_author_self_replay=(not is_external_actor),
+        achieved_evidence_level=achieved_level,
+        l5_independent_replication_claimed=False,
+        matched=(len(divergences) == 0),
+        row_count_expected=row_expected,
+        row_count_replayed=row_replayed,
+        unit_ids_exact_match=ids_match,
+        missingness_exact_match=miss_match,
+        max_score_abs_diff=max_score_diff,
+        decision_mismatch_count=decision_mismatches,
+        code_digest=compute_code_digest(),
+        environment_lock=compute_environment_lock(),
+        divergences=tuple(divergences),
+    )
+
+    out_file = (
+        Path(receipt_out)
+        if receipt_out is not None
+        else src.with_suffix(".replay_receipt.json")
+    )
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    receipt_json = json.dumps(receipt.model_dump(mode="json"), indent=2, sort_keys=True) + "\n"
+    assert_no_workstation_paths(receipt_json)
+    out_file.write_text(receipt_json, encoding="utf-8")
+    return receipt
+
+
+def compare_firebundles(
+    left_path: Path | str,
+    right_path: Path | str,
+) -> BundleComparisonResult:
+    """Compare two intact .firebundle archives; refuses with field-level diff if contracts differ."""
+    left_ver = verify_firebundle(left_path)
+    if not left_ver.ok:
+        raise ValueError(f"Left bundle failed verification: {'; '.join(left_ver.errors)}")
+    right_ver = verify_firebundle(right_path)
+    if not right_ver.ok:
+        raise ValueError(f"Right bundle failed verification: {'; '.join(right_ver.errors)}")
+
+    left_meta = read_firebundle_metadata(left_path)
+    right_meta = read_firebundle_metadata(right_path)
+
+    left_contract = EvaluationContract.model_validate(left_meta["contract"])
+    right_contract = EvaluationContract.model_validate(right_meta["contract"])
+
+    # Raises ContractMismatchError with exact field-level differences if contracts differ.
+    left_contract.assert_comparable(right_contract)
+
+    # Check aligned unit IDs when both bundles contain aligned_rows.csv.
+    unit_ids_aligned = True
+    with tempfile.TemporaryDirectory(prefix="hf_cmp_") as tmp:
+        l_dir = Path(tmp) / "left"
+        r_dir = Path(tmp) / "right"
+        safe_extract_zip(left_path, l_dir)
+        safe_extract_zip(right_path, r_dir)
+        l_csv = l_dir / "aligned_rows.csv"
+        r_csv = r_dir / "aligned_rows.csv"
+        if l_csv.is_file() and r_csv.is_file():
+            l_ids = pd.read_csv(l_csv)["unit_id"].astype(str).tolist()
+            r_ids = pd.read_csv(r_csv)["unit_id"].astype(str).tolist()
+            unit_ids_aligned = l_ids == r_ids
+
+    left_claims = ClaimsDocument.model_validate(left_meta["claims"])
+    right_claims = ClaimsDocument.model_validate(right_meta["claims"])
+
+    metric_diffs: dict[str, float | None] = {}
+    l_triage = left_meta["metrics"].get("triage_metrics")
+    r_triage = right_meta["metrics"].get("triage_metrics")
+    if isinstance(l_triage, dict) and isinstance(r_triage, dict):
+        for rate_key in ("false_omission_rate", "false_negative_rate", "auto_clear_coverage"):
+            lv = (l_triage.get(rate_key) or {}).get("value")
+            rv = (r_triage.get(rate_key) or {}).get("value")
+            metric_diffs[f"delta_{rate_key}"] = (
+                None if (lv is None or rv is None) else round(float(lv) - float(rv), 6)
+            )
+
+    return BundleComparisonResult(
+        comparable=True,
+        contract_digest=left_contract.sha256(),
+        left_run_id=str(left_meta["manifest"]["run_id"]),
+        right_run_id=str(right_meta["manifest"]["run_id"]),
+        left_candidate_digest=left_contract.candidate_features_sha256(),
+        right_candidate_digest=right_contract.candidate_features_sha256(),
+        unit_ids_aligned=unit_ids_aligned,
+        left_claims={c.claim_id: c.state.value for c in left_claims.claims},
+        right_claims={c.claim_id: c.state.value for c in right_claims.claims},
+        metric_differences=metric_diffs,
+    )
+
+
+def build_triage_mini_demo_bundle(
+    out_path: Path | str,
+    *,
+    faulty: bool = False,
+    fixture_dir: Path | str | None = None,
+    eval_set_look_count: int = 1,
+) -> Path:
+    """Build a small (<200 KB), redistributable, zero-workstation-path demo .firebundle from the E5 synthetic fixture."""
+    from honua_fire.checks.leakage_canary import run_leakage_canary_with_trace
+    from honua_fire.studies.e5_mosquito import (
+        FIXTURE_FEATURE_COLS,
+        load_e5_fixture,
+        make_e5_clean_pipeline,
+        make_e5_faulty_pipeline,
+    )
+
+    df, fixture_manifest = load_e5_fixture(Path(fixture_dir) if fixture_dir else None)
+    held_out = str(fixture_manifest.get("held_out_incident", "SYN_MOSQUITO"))
+    te_mask = (df["incident_id"].astype(str) == held_out).to_numpy()
+    te_df = df.loc[te_mask].reset_index(drop=True)
+
+    pipeline = (
+        make_e5_faulty_pipeline(feature_cols=FIXTURE_FEATURE_COLS)
+        if faulty
+        else make_e5_clean_pipeline(feature_cols=FIXTURE_FEATURE_COLS)
+    )
+    canary, trace = run_leakage_canary_with_trace(
+        df,
+        pipeline,
+        group_col="incident_id",
+        held_out_group=held_out,
+        label_col="y_dest",
+        binary_mask_col="is_bin",
+    )
+    assert trace is not None
+    actions = np.asarray(trace.final_actions, dtype=str)
+    aligned = pd.DataFrame(
+        {
+            "unit_id": np.asarray(trace.unit_ids, dtype=str),
+            "incident_id": te_df["incident_id"].astype(str).to_numpy(),
+            "y_destroyed": te_df["y_dest"].astype(bool).to_numpy(),
+            "score": np.asarray(trace.held_out_scores, dtype=float),
+            "auto_clear": (actions == "auto_clear"),
+            "auto_flag": (actions == "auto_flag"),
+            "review": (actions == "review"),
+            "decision": actions,
+        }
+    )
+
+    triage_metrics = compute_triage_metrics(
+        y_destroyed=aligned["y_destroyed"].to_numpy(dtype=bool),
+        auto_clear=aligned["auto_clear"].to_numpy(dtype=bool),
+        auto_flag=aligned["auto_flag"].to_numpy(dtype=bool),
+        review=aligned["review"].to_numpy(dtype=bool),
+    )
+
+    truth_hash = sha256_canonical(
+        [
+            {"unit_id": uid, "y_destroyed": bool(y)}
+            for uid, y in zip(aligned["unit_id"], aligned["y_destroyed"], strict=True)
+        ]
+    )
+    incident_groups = tuple(sorted(df["incident_id"].astype(str).unique().tolist()))
+
+    variant = "faulty_flat_lofo" if faulty else "clean_nested_lofo"
+    contract = EvaluationContract(
+        contract_id="e5.triage_mini.mosquito_fixture.v1",
+        study_id="E5",
+        population=PopulationContract(
+            task="conformal_tasking",
+            endpoint="auto_clear_for_and_fnr",
+            label_version="synthetic_e5_fixture_v1",
+            ordered_unit_ids=tuple(aligned["unit_id"].tolist()),
+            truth_hash=truth_hash,
+            eligible_roster=incident_groups,
+            exclusions={},
+            missing_data_rules="all_synthetic_structures_retained",
+            coverage_policy="report_auto_clear_flag_abstain_denominators",
+        ),
+        time_and_geography=TimeAndGeographyContract(
+            scenario="e5_mosquito_synthetic_demo",
+            prediction_origin_per_unit="day+30_conformal_tasking",
+            cutoff="day+30",
+            horizon="static_post_fire_triage",
+            product_vintage="synthetic_e5_fixture_v1",
+            availability_mode=AvailabilityMode.ARCHIVE_VERIFIED,
+            folds=f"outer_incident_holdout_{held_out}",
+            incident_groups=incident_groups,
+            spatial_buffers="incident_level_holdout",
+        ),
+        decision=DecisionContract(
+            comparator_id="clean_nested_lofo_control",
+            comparator_version="v1",
+            operating_budget="alpha_0.05_gate_q0.72",
+            tie_rule="deterministic_id_order",
+            thresholds={"alpha": 0.05, "gate_quantile": 0.72},
+            abstention_policy="abstain_to_manual_review_on_blindspot_or_ambiguous",
+            fallback_policy="route_to_review",
+            minimum_meaningful_effect=0.0,
+        ),
+        inference=InferenceContract(
+            metric_version="typed_for_fnr_and_leakage_canary_v1",
+            units="proportion",
+            direction=MetricDirection.LOWER_IS_BETTER,
+            weights="equal_structure",
+            aggregation="held_out_incident_triage",
+            resampling_unit="incident",
+            seed=20261213,
+            interval_method="exact_leakage_invariance_plus_typed_denominators",
+            test_family="directional",
+            multiplicity_policy="none",
+            minimum_independent_units=1,
+        ),
+        validity=ValidityContract(
+            required_checks=("g1_inputs_rights_and_schema", "g4_leakage_label_canary"),
+            allowed_exceptions={},
+            required_evidence_level=EvidenceLevel.L3_MODEL_REPLAY,
+            study_status=StudyStatus.EXPLORATORY,
+        ),
+        candidate_features={
+            "pipeline_variant": variant,
+            "feature_cols": list(FIXTURE_FEATURE_COLS),
+            "gate_quantile": 0.72,
+        },
+    )
+
+    canary_passed = canary.status == CheckStatus.PASS
+    leakage_status = canary.status
+    checks = [
+        CheckResult(
+            check_id="g1_inputs_rights_and_schema",
+            family=CheckFamily.G1_INPUTS,
+            status=CheckStatus.PASS,
+            reason="Synthetic Apache-2.0 fixture verified with zero workstation paths.",
+        ),
+        CheckResult(
+            check_id="g2_physics_spread_symmetry",
+            family=CheckFamily.G2_PHYSICS,
+            status=CheckStatus.NOT_APPLICABLE,
+            reason="Conformal triage calibration operates on tabular structure scores rather than physical spread grids.",
+        ),
+        CheckResult(
+            check_id="g4_leakage_label_canary",
+            family=CheckFamily.G4_LEAKAGE,
+            status=leakage_status,
+            reason=canary.summary,
+            details={
+                "code": canary.code,
+                "n_decision_changes": canary.n_decisions_changed,
+                "max_score_abs_diff": canary.held_out_scores_max_abs_diff,
+                "first_affected_stage": canary.first_affected_stage,
+            },
+        ),
+    ]
+
+    run_id = f"e5-triage-mini-{variant}"
+    req_map = {ch.check_id: ch.status for ch in checks if ch.severity.value == "REQUIRED"}
+    # Note: single held-out synthetic incident tests invariance & typed denominators rather than
+    # multi-incident superiority, so with clean canary PASS and single incident it yields
+    # INCONCLUSIVE (0.0 effect, [0.0, 0.0] interval against identical clean control) while
+    # faulty triggers INVALID_EVALUATION!
+    claim = build_claim_record(
+        claim_id="e5.triage_mini.leakage_invariance",
+        run_id=run_id,
+        study_id="E5",
+        contract_digest=contract.sha256(),
+        evidence_level=EvidenceLevel.L3_MODEL_REPLAY,
+        study_status=StudyStatus.EXPLORATORY,
+        availability_mode=AvailabilityMode.ARCHIVE_VERIFIED,
+        candidate_name=variant,
+        baseline_name="clean_nested_lofo_control",
+        metric_name="auto_clear_for_and_decision_invariance",
+        metric_units="proportion",
+        required_checks=req_map,
+        has_observed_truth=True,
+        oriented_effect=0.0,
+        ci_low=0.0,
+        ci_high=0.0,
+        primary_rule="directional",
+        decision_threshold=0.0,
+        n_independent_units=len(incident_groups),
+        min_independent_units=1,
+        extra_limitations=(
+            "Synthetic redistributable fixture demonstrates leakage detection mechanics only; it does not substitute for historical California incident replay.",
+            "A passing leakage canary alone cannot certify calibration coverage or exclude all unmodeled leakage paths.",
+        ),
+    )
+
+    discrepancies: list[DiscrepancyRecord] = []
+    if faulty:
+        discrepancies.append(
+            DiscrepancyRecord(
+                discrepancy_id="e5-faulty-peer-leakage",
+                claim_id=claim.claim_id,
+                historical_reference="Flat LOFO peer calibration appeared to hold held-out scores fixed.",
+                recomputed_value=f"Flipping held-out labels changed {canary.n_decisions_changed} held-out decisions via peer threshold shift.",
+                first_divergent_stage=str(canary.first_affected_stage or "peer_crossfit_scores"),
+                status="explained",
+                notes="Resolved by excluding the outer held-out incident prior to inner peer cross-fitting.",
+            )
+        )
+
+    claims_doc = build_claims_document(
+        run_id=run_id,
+        study_id="E5",
+        contract_digest=contract.sha256(),
+        evidence_level=EvidenceLevel.L3_MODEL_REPLAY,
+        claims=[claim],
+        discrepancies=discrepancies,
+    )
+
+    structures_bytes = df.to_csv(index=False).encode("utf-8")
+    structures_sha = hashlib.sha256(structures_bytes).hexdigest()
+
+    metrics_payload: dict[str, Any] = {
+        "triage_metrics": triage_metrics.model_dump(mode="json"),
+        "leakage_canary": {
+            "passed": canary_passed,
+            "failure_code": canary.code,
+            "n_decision_changes": canary.n_decisions_changed,
+            "max_score_abs_diff": canary.held_out_scores_max_abs_diff,
+            "first_affected_stage": canary.first_affected_stage,
+        },
+        "coverage_summary": (
+            f"n={triage_metrics.n_total}, auto_clear={triage_metrics.n_auto_clear}, "
+            f"auto_flag={triage_metrics.n_auto_flag}, abstain={triage_metrics.n_abstained}"
+        ),
+    }
+
+    return create_firebundle(
+        out_path,
+        contract=contract,
+        run_id=run_id,
+        comparison_id="E5.mosquito.conformal_leakage_canary",
+        adapter_id="triage_mini_faulty" if faulty else "triage_mini_clean",
+        adapter_stages=("fit", "calibrate", "predict", "decide"),
+        omitted_stages=("upstream_base_imagery",),
+        evidence_level=EvidenceLevel.L3_MODEL_REPLAY,
+        folds={
+            "protocol": "outer_incident_holdout",
+            "held_out_incident": held_out,
+            "incident_groups": list(incident_groups),
+            "n_total_rows": len(df),
+            "n_held_out_rows": len(aligned),
+        },
+        metrics=metrics_payload,
+        checks=checks,
+        claims_doc=claims_doc,
+        aligned_rows=aligned,
+        cached_inputs={"structures.csv": structures_bytes},
+        seeds={"fixture": 20261213, "bootstrap": 20261213},
+        tolerances={"score_atol": 1e-6, "metric_atol": 1e-6},
+        input_digests={"cached_inputs/structures.csv": structures_sha},
+        missing_artifacts={
+            "upstream_base_imagery": "Synthetic fixture supplies fixed base scores (p_opt, p_uni) to keep demo bundle under 200 KB and offline."
+        },
+        eval_set_look_count=eval_set_look_count,
+        is_intentional_challenge=faulty,
+        challenge_expected_outcome=ClaimState.INVALID_EVALUATION.value if faulty else None,
+        created_utc="2026-12-13T00:00:00+00:00",
+    )

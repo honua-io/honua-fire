@@ -11,8 +11,10 @@ dist/
 build/
 *.egg-info/
 
-# Local evaluation ledgers and transient artifacts (keep runs/inventory.json trackable if desired, ignore scratch outputs)
+# Local evaluation ledgers and transient artifacts (keep runs/inventory.json trackable, ignore ephemeral reruns)
 .honua_fire_ledger.jsonl
+runs/ca_rerun/
+*.replay_receipt.json
 *.firebundle.tmp
 *.tmp
 .DS_Store

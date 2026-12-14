@@ -1,13 +1,56 @@
-"""Minimal M0 CLI entrypoint wiring `honua-fire inventory` (expanded in M2)."""
+"""Plan v4 Section 5 CLI for honua-fire with distinct machine-readable exit codes."""
 
 from __future__ import annotations
 
+import importlib
 import json
+import os
+import sys
+from enum import IntEnum
 from pathlib import Path
+from typing import Any
 
 import click
 
+from honua_fire.bundles import (
+    build_triage_mini_demo_bundle,
+    compare_firebundles,
+    read_firebundle_metadata,
+    replay_firebundle,
+    verify_firebundle,
+)
+from honua_fire.contracts import (
+    ClaimState,
+    ContractMismatchError,
+    EvaluationContract,
+    EvidenceLevel,
+)
 from honua_fire.inventory import build_california_inventory, resolve_archive_root, write_inventory
+from honua_fire.ledger import EvaluationLedger, LedgerEntry
+from honua_fire.reports import summarize_suite
+from honua_fire.security.netguard import NetworkPolicyError, SecurityError, assert_offline_mode
+
+
+class ExitCode(IntEnum):
+    """Machine-readable CLI exit codes (Plan v4 Section 5)."""
+
+    OK = 0
+    RUNTIME_ERROR = 1
+    BLOCKED_EVALUATION = 2
+    COMPARISON_MISMATCH = 3
+    INTEGRITY_FAILURE = 4
+    REPLAY_DIVERGENCE = 5
+
+
+def _emit(payload: dict[str, Any], *, as_json: bool, human_text: str) -> None:
+    if as_json:
+        click.echo(json.dumps(payload, sort_keys=True))
+    else:
+        click.echo(human_text)
+
+
+def _exit_with(code: ExitCode) -> None:
+    sys.exit(int(code))
 
 
 @click.group(name="honua-fire")
@@ -39,20 +82,20 @@ def main() -> None:
     show_default=True,
     help="Output JSON manifest path.",
 )
-@click.option(
-    "--json",
-    "as_json",
-    is_flag=True,
-    default=False,
-    help="Emit compact summary JSON to stdout.",
-)
+@click.option("--json", "as_json", is_flag=True, default=False, help="Emit JSON output.")
 def inventory_cmd(root_dir: Path | None, suite: str, out_path: Path, as_json: bool) -> None:
     """Scan local archive offline, compute digests/ceilings/gaps, and write inventory JSON."""
-    resolved_root = resolve_archive_root(root_dir)
-    manifest = build_california_inventory(resolved_root, suite=suite.lower())
-    written = write_inventory(manifest, out_path)
-    summary = {
+    try:
+        resolved_root = resolve_archive_root(root_dir)
+        manifest = build_california_inventory(resolved_root, suite=suite.lower())
+        written = write_inventory(manifest, out_path)
+    except Exception as exc:
+        _emit({"status": "error", "error": str(exc)}, as_json=as_json, human_text=f"Error: {exc}")
+        _exit_with(ExitCode.RUNTIME_ERROR)
+
+    payload = {
         "status": "ok",
+        "exit_code": int(ExitCode.OK),
         "suite": manifest["suite"],
         "out": str(written),
         "study_count": len(manifest["studies"]),
@@ -60,14 +103,601 @@ def inventory_cmd(root_dir: Path | None, suite: str, out_path: Path, as_json: bo
         "total_missing_inputs": manifest["summary"]["total_missing_inputs"],
         "evidence_ceilings": manifest["summary"]["evidence_ceilings"],
     }
-    if as_json:
-        click.echo(json.dumps(summary, sort_keys=True))
-    else:
-        click.echo(
-            f"Wrote {written} ({summary['study_count']} studies, "
-            f"{summary['total_files_scanned']} files, "
-            f"{summary['total_missing_inputs']} missing inputs)"
+    _emit(
+        payload,
+        as_json=as_json,
+        human_text=(
+            f"Wrote {written} ({payload['study_count']} studies, "
+            f"{payload['total_files_scanned']} files, "
+            f"{payload['total_missing_inputs']} missing inputs)"
+        ),
+    )
+
+
+@main.command("challenge")
+@click.option(
+    "--suite",
+    type=click.Choice(["california"], case_sensitive=False),
+    default="california",
+    show_default=True,
+)
+@click.option("--offline/--online", default=True, show_default=True)
+@click.option(
+    "--out",
+    "out_dir",
+    type=click.Path(file_okay=False, path_type=Path),
+    default=Path("runs/challenges"),
+    show_default=True,
+)
+@click.option(
+    "--ledger",
+    "ledger_path",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Optional external evaluation ledger path (must lie outside Git).",
+)
+@click.option("--json", "as_json", is_flag=True, default=False, help="Emit JSON output.")
+def challenge_cmd(
+    suite: str,
+    offline: bool,
+    out_dir: Path,
+    ledger_path: Path | None,
+    as_json: bool,
+) -> None:
+    """Run paired clean + faulty challenge controls offline; pass only if faults fail and controls pass."""
+    try:
+        assert_offline_mode(offline=not offline, operation="online challenge execution")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        ledger = EvaluationLedger(ledger_path) if ledger_path else EvaluationLedger()
+
+        # Challenge 1: E5 Mosquito synthetic paired clean vs faulty leakage canary.
+        clean_bundle = build_triage_mini_demo_bundle(out_dir / "e5_clean_control.firebundle", faulty=False)
+        faulty_bundle = build_triage_mini_demo_bundle(out_dir / "e5_faulty_challenge.firebundle", faulty=True)
+
+        clean_ver = verify_firebundle(clean_bundle)
+        faulty_ver = verify_firebundle(faulty_bundle)
+        clean_meta = read_firebundle_metadata(clean_bundle)
+        faulty_meta = read_firebundle_metadata(faulty_bundle)
+
+        clean_canary = clean_meta["metrics"]["leakage_canary"]
+        faulty_canary = faulty_meta["metrics"]["leakage_canary"]
+
+        e5_challenge_passed = bool(
+            clean_ver.ok
+            and faulty_ver.ok
+            and clean_canary["passed"] is True
+            and clean_canary["n_decision_changes"] == 0
+            and faulty_canary["passed"] is False
+            and faulty_canary["failure_code"] == "LABEL_LEAKAGE_DETECTED"
+            and faulty_canary["n_decision_changes"] > 0
+            and faulty_canary["max_score_abs_diff"] == 0.0
+            and list(faulty_ver.claim_states.values()) == [ClaimState.INVALID_EVALUATION.value]
         )
+
+        # Challenge 2: Contract mismatch refusal (mutated comparator/cutoff must be refused).
+        left_contract = EvaluationContract.model_validate(clean_meta["contract"])
+        mutated_dict = clean_meta["contract"].copy()
+        mutated_dict["decision"] = dict(mutated_dict["decision"], comparator_id="swapped_comparator")
+        right_contract = EvaluationContract.model_validate(mutated_dict)
+        contract_refusal_passed = False
+        try:
+            left_contract.assert_comparable(right_contract)
+        except ContractMismatchError as mismatch:
+            contract_refusal_passed = "decision.comparator_id" in mismatch.differences
+
+        challenges: list[dict[str, Any]] = [
+            {
+                "challenge_id": "E5.mosquito_leakage_canary_pair",
+                "passed": e5_challenge_passed,
+                "clean_decision_changes": clean_canary["n_decision_changes"],
+                "faulty_failure_code": faulty_canary["failure_code"],
+                "faulty_decision_changes": faulty_canary["n_decision_changes"],
+                "faulty_max_score_diff": faulty_canary["max_score_abs_diff"],
+                "clean_bundle": clean_bundle.name,
+                "faulty_bundle": faulty_bundle.name,
+            },
+            {
+                "challenge_id": "G5.contract_comparator_substitution_refusal",
+                "passed": contract_refusal_passed,
+            },
+        ]
+
+        # Run M3 physics golden & 4-cardinal wind-rotation challenges when installed.
+        try:
+            physics_mod = importlib.import_module("honua_fire.checks.physics_golden")
+            if hasattr(physics_mod, "run_physics_challenge_suite"):
+                phys_res = physics_mod.run_physics_challenge_suite()
+                challenges.append(
+                    {
+                        "challenge_id": "E6.physics_golden_and_rotation_pair",
+                        "passed": bool(getattr(phys_res, "suite_passed", False)),
+                    }
+                )
+        except ModuleNotFoundError:
+            pass
+
+        all_passed = all(c["passed"] for c in challenges)
+        ledger.append(
+            LedgerEntry(
+                run_id="challenge-california",
+                study_id="E5",
+                contract_digest=left_contract.sha256(),
+                candidate_id="paired_challenges",
+                comparator_id="clean_controls",
+                status="challenge_pass" if all_passed else "challenge_fail",
+                claim_state=ClaimState.INVALID_EVALUATION if not all_passed else None,
+                evidence_level=EvidenceLevel.L3_MODEL_REPLAY,
+                notes=f"suite={suite}; passed={sum(c['passed'] for c in challenges)}/{len(challenges)}",
+            )
+        )
+
+        summary_path = out_dir / "challenge_summary.json"
+        summary_payload = {
+            "status": "ok" if all_passed else "blocked",
+            "exit_code": int(ExitCode.OK if all_passed else ExitCode.BLOCKED_EVALUATION),
+            "suite": suite.lower(),
+            "offline": offline,
+            "all_passed": all_passed,
+            "challenges": challenges,
+        }
+        summary_path.write_text(
+            json.dumps(summary_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+    except (SecurityError, ValueError) as exc:
+        _emit({"status": "error", "error": str(exc)}, as_json=as_json, human_text=f"Error: {exc}")
+        _exit_with(ExitCode.RUNTIME_ERROR)
+
+    _emit(
+        summary_payload,
+        as_json=as_json,
+        human_text=(
+            f"Challenge suite ({suite}): {'PASS' if all_passed else 'FAIL'} "
+            f"({sum(c['passed'] for c in challenges)}/{len(challenges)} passed) -> {out_dir}"
+        ),
+    )
+    if not all_passed:
+        _exit_with(ExitCode.BLOCKED_EVALUATION)
+
+
+@main.command("run")
+@click.option(
+    "--suite",
+    type=click.Choice(["california"], case_sensitive=False),
+    default="california",
+    show_default=True,
+)
+@click.option(
+    "--inventory",
+    "inventory_path",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    required=True,
+)
+@click.option(
+    "--root",
+    "root_dir",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    default=None,
+    help="Optional local research_v2 archive root (defaults to $FIRE_ARCHIVE if set).",
+)
+@click.option("--offline/--online", default=True, show_default=True)
+@click.option(
+    "--out",
+    "out_dir",
+    type=click.Path(file_okay=False, path_type=Path),
+    default=Path("runs/ca"),
+    show_default=True,
+)
+@click.option(
+    "--study",
+    type=click.Choice(["all", "E1", "E2", "E3", "E4", "E5", "E6"], case_sensitive=False),
+    default="all",
+    show_default=True,
+)
+@click.option(
+    "--ledger",
+    "ledger_path",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Optional external evaluation ledger path (must lie outside Git).",
+)
+@click.option("--json", "as_json", is_flag=True, default=False, help="Emit JSON output.")
+def run_cmd(
+    suite: str,
+    inventory_path: Path,
+    root_dir: Path | None,
+    offline: bool,
+    out_dir: Path,
+    study: str,
+    ledger_path: Path | None,
+    as_json: bool,
+) -> None:
+    """Run eligible offline studies against a frozen inventory and emit portable .firebundle outputs."""
+    try:
+        assert_offline_mode(offline=not offline, operation="online study execution")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        ledger = EvaluationLedger(ledger_path) if ledger_path else EvaluationLedger()
+        inv = json.loads(inventory_path.read_text(encoding="utf-8"))
+
+        archive_env = os.environ.get("FIRE_ARCHIVE", "").strip()
+        archive_root: Path | None = (
+            root_dir.resolve()
+            if root_dir is not None
+            else (Path(archive_env).expanduser().resolve() if archive_env else None)
+        )
+        selected = {"E1", "E2", "E3", "E4", "E5", "E6"} if study.lower() == "all" else {study.upper()}
+
+        executed: list[dict[str, Any]] = []
+        skipped_or_blocked: list[dict[str, Any]] = []
+
+        # E5: always runnable offline via synthetic demo bundle (+ historical if archive present).
+        if "E5" in selected:
+            e5_bundle = build_triage_mini_demo_bundle(
+                out_dir / "e5_mosquito_clean.firebundle", faulty=False
+            )
+            meta = read_firebundle_metadata(e5_bundle)
+            look = ledger.look_summary(meta["manifest"]["contract_digest"])
+            ledger.append(
+                LedgerEntry(
+                    run_id=meta["manifest"]["run_id"],
+                    study_id="E5",
+                    contract_digest=meta["manifest"]["contract_digest"],
+                    candidate_id="clean_nested_lofo",
+                    comparator_id="clean_nested_lofo_control",
+                    status="success",
+                    claim_state=ClaimState(meta["claims"]["claims"][0]["state"]),
+                    evidence_level=EvidenceLevel(meta["manifest"]["evidence_level"]),
+                    notes=f"prior_looks={look.known_prior_looks}",
+                )
+            )
+            executed.append(
+                {
+                    "study_id": "E5",
+                    "bundle": e5_bundle.name,
+                    "contract_digest": meta["manifest"]["contract_digest"],
+                    "evidence_level": meta["manifest"]["evidence_level"],
+                }
+            )
+
+        # E1-E4 & E6: run study modules when installed and local archive is provided.
+        for sid, mod_name, fn_name in (
+            ("E1", "honua_fire.studies.e1_triage", "run_e1_triage"),
+            ("E2", "honua_fire.studies.e2_dfmc", "run_e2_dfmc"),
+            ("E3", "honua_fire.studies.e3_eaton_palisades", "run_e3_study"),
+            ("E4", "honua_fire.studies.e4_prefire_gap", "run_e4_study"),
+            ("E6", "honua_fire.studies.e6_physics_and_spread", "run_e6_study"),
+        ):
+            if sid not in selected:
+                continue
+            try:
+                mod = importlib.import_module(mod_name)
+                runner_fn = getattr(mod, fn_name, None)
+            except ModuleNotFoundError:
+                runner_fn = None
+
+            if runner_fn is None:
+                skipped_or_blocked.append(
+                    {"study_id": sid, "status": "runner_not_yet_installed"}
+                )
+                continue
+            if archive_root is None or not archive_root.is_dir():
+                skipped_or_blocked.append(
+                    {"study_id": sid, "status": "missing_archive_root"}
+                )
+                continue
+
+            study_report = runner_fn(archive_root)
+            report_file = out_dir / f"{sid.lower()}_study_report.json"
+            if hasattr(study_report, "model_dump"):
+                report_payload = study_report.model_dump(mode="json")
+            else:
+                report_payload = dict(study_report)
+            report_file.write_text(
+                json.dumps(report_payload, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            executed.append({"study_id": sid, "report": report_file.name})
+
+        payload = {
+            "status": "ok",
+            "exit_code": int(ExitCode.OK),
+            "suite": suite.lower(),
+            "offline": offline,
+            "inventory_studies": sorted(inv.get("studies", {}).keys()),
+            "executed": executed,
+            "skipped_or_blocked": skipped_or_blocked,
+        }
+    except Exception as exc:
+        _emit({"status": "error", "error": str(exc)}, as_json=as_json, human_text=f"Error: {exc}")
+        _exit_with(ExitCode.RUNTIME_ERROR)
+
+    _emit(
+        payload,
+        as_json=as_json,
+        human_text=(
+            f"Run ({suite}, offline={offline}): executed={len(executed)}, "
+            f"skipped_or_blocked={len(skipped_or_blocked)} -> {out_dir}"
+        ),
+    )
+
+
+@main.command("verify")
+@click.argument("bundle_path", type=click.Path(dir_okay=False, path_type=Path))
+@click.option("--json", "as_json", is_flag=True, default=False, help="Emit JSON output.")
+def verify_cmd(bundle_path: Path, as_json: bool) -> None:
+    """Verify .firebundle SHA-256 integrity and independently recompute metrics & claims offline."""
+    result = verify_firebundle(bundle_path)
+    if result.ok:
+        code = ExitCode.OK
+    elif result.integrity_status != "INTACT":
+        code = ExitCode.INTEGRITY_FAILURE
+    else:
+        code = ExitCode.REPLAY_DIVERGENCE
+
+    payload = result.model_dump(mode="json")
+    payload["exit_code"] = int(code)
+    _emit(
+        payload,
+        as_json=as_json,
+        human_text=(
+            f"Verify {result.bundle_path_name}: integrity={result.integrity_status}, "
+            f"recomputation={result.recomputation_status}, trust={result.provenance_trust} "
+            f"({result.elapsed_seconds:.3f}s)"
+        ),
+    )
+    if code != ExitCode.OK:
+        _exit_with(code)
+
+
+@main.command("replay")
+@click.argument("bundle_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option(
+    "--mode",
+    type=click.Choice(["cached-inputs", "archived-predictions"], case_sensitive=False),
+    default="cached-inputs",
+    show_default=True,
+)
+@click.option("--offline/--online", default=True, show_default=True)
+@click.option(
+    "--receipt-out",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Output path for the separate immutable replay receipt JSON.",
+)
+@click.option("--actor", type=str, default="author_self_replay", show_default=True)
+@click.option("--external", "is_external", is_flag=True, default=False)
+@click.option("--json", "as_json", is_flag=True, default=False, help="Emit JSON output.")
+def replay_cmd(
+    bundle_path: Path,
+    mode: str,
+    offline: bool,
+    receipt_out: Path | None,
+    actor: str,
+    is_external: bool,
+    as_json: bool,
+) -> None:
+    """Replay a .firebundle via a locally registered adapter without mutating the submitted bundle."""
+    try:
+        receipt = replay_firebundle(
+            bundle_path,
+            mode=mode.lower(),  # type: ignore[arg-type]
+            offline=offline,
+            receipt_out=receipt_out,
+            actor=actor,
+            is_external_actor=is_external,
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        code = ExitCode.INTEGRITY_FAILURE if "tampered" in msg.lower() else ExitCode.RUNTIME_ERROR
+        _emit({"status": "error", "exit_code": int(code), "error": msg}, as_json=as_json, human_text=f"Error: {msg}")
+        _exit_with(code)
+    except (SecurityError, KeyError, FileNotFoundError) as exc:
+        _emit(
+            {"status": "error", "exit_code": int(ExitCode.RUNTIME_ERROR), "error": str(exc)},
+            as_json=as_json,
+            human_text=f"Error: {exc}",
+        )
+        _exit_with(ExitCode.RUNTIME_ERROR)
+
+    code = ExitCode.OK if receipt.matched else ExitCode.REPLAY_DIVERGENCE
+    payload = receipt.model_dump(mode="json")
+    payload["exit_code"] = int(code)
+    _emit(
+        payload,
+        as_json=as_json,
+        human_text=(
+            f"Replay {receipt.original_bundle_name} ({receipt.replay_mode}): "
+            f"matched={receipt.matched}, level={receipt.achieved_evidence_level.value}, "
+            f"bundle_unmutated={receipt.bundle_unmutated}"
+        ),
+    )
+    if code != ExitCode.OK:
+        _exit_with(code)
+
+
+@main.command("compare")
+@click.argument("left_bundle", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.argument("right_bundle", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--json", "as_json", is_flag=True, default=False, help="Emit JSON output.")
+def compare_cmd(left_bundle: Path, right_bundle: Path, as_json: bool) -> None:
+    """Compare two intact .firebundle archives; refuses with field-level diff if contracts differ."""
+    try:
+        cmp_res = compare_firebundles(left_bundle, right_bundle)
+    except ContractMismatchError as exc:
+        payload = {
+            "comparable": False,
+            "exit_code": int(ExitCode.COMPARISON_MISMATCH),
+            "left_digest": exc.left_digest,
+            "right_digest": exc.right_digest,
+            "differences": {k: [v[0], v[1]] for k, v in sorted(exc.differences.items())},
+            "error": str(exc),
+        }
+        _emit(payload, as_json=as_json, human_text=f"Comparison refused: {exc}")
+        _exit_with(ExitCode.COMPARISON_MISMATCH)
+    except ValueError as exc:
+        payload = {"comparable": False, "exit_code": int(ExitCode.INTEGRITY_FAILURE), "error": str(exc)}
+        _emit(payload, as_json=as_json, human_text=f"Integrity failure: {exc}")
+        _exit_with(ExitCode.INTEGRITY_FAILURE)
+
+    payload = cmp_res.model_dump(mode="json")
+    payload["exit_code"] = int(ExitCode.OK)
+    _emit(
+        payload,
+        as_json=as_json,
+        human_text=(
+            f"Comparable (contract={cmp_res.contract_digest[:12]}, "
+            f"aligned={cmp_res.unit_ids_aligned}): "
+            f"{cmp_res.left_run_id} vs {cmp_res.right_run_id}"
+        ),
+    )
+
+
+@main.command("summarize-suite")
+@click.argument("runs_dir", type=click.Path(exists=True, file_okay=False, path_type=Path))
+@click.option(
+    "--inventory",
+    "inventory_path",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    required=True,
+)
+@click.option(
+    "--out",
+    "out_dir",
+    type=click.Path(file_okay=False, path_type=Path),
+    default=Path("runs/report"),
+    show_default=True,
+)
+@click.option("--json", "as_json", is_flag=True, default=False, help="Emit JSON output.")
+def summarize_suite_cmd(
+    runs_dir: Path,
+    inventory_path: Path,
+    out_dir: Path,
+    as_json: bool,
+) -> None:
+    """Join frozen inventory.json with run bundles; reject corrupt bundles from totals and fail."""
+    try:
+        report = summarize_suite(runs_dir, inventory_path, out_dir)
+    except Exception as exc:
+        _emit({"status": "error", "error": str(exc)}, as_json=as_json, human_text=f"Error: {exc}")
+        _exit_with(ExitCode.RUNTIME_ERROR)
+
+    code = (
+        ExitCode.INTEGRITY_FAILURE
+        if report.has_corrupt_or_inconsistent_bundles
+        else ExitCode.OK
+    )
+    payload = report.model_dump(mode="json")
+    payload["exit_code"] = int(code)
+    _emit(
+        payload,
+        as_json=as_json,
+        human_text=(
+            f"Suite summary ({report.suite}): evaluated={report.evaluated_arm_count}/"
+            f"{report.planned_arm_count}, missing={report.missing_arm_count}, "
+            f"corrupt={report.corrupt_or_inconsistent_count} -> {out_dir}"
+        ),
+    )
+    if code != ExitCode.OK:
+        _exit_with(code)
+
+
+@main.command("discover")
+@click.option("--bbox", type=str, required=True, help="WGS84 bbox 'minx,miny,maxx,maxy'.")
+@click.option("--date", "as_of_time", type=str, required=True, help="UTC ISO-8601 date/time.")
+@click.option("--task", type=str, required=True, help="Wildfire evaluation task.")
+@click.option(
+    "--overlay",
+    "overlays",
+    multiple=True,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Optional local GeoJSON or GeoParquet analyst overlay(s).",
+)
+@click.option("--probe-live", is_flag=True, default=False, help="Allow approved HTTPS live probes.")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Emit JSON output.")
+def discover_cmd(
+    bbox: str,
+    as_of_time: str,
+    task: str,
+    overlays: tuple[Path, ...],
+    probe_live: bool,
+    as_json: bool,
+) -> None:
+    """Regional data availability discovery hook (wired to M5 honua_fire.catalog.resolver)."""
+    try:
+        parts = [float(x.strip()) for x in bbox.split(",")]
+        if len(parts) != 4:
+            raise ValueError("--bbox must have exactly 4 comma-separated WGS84 floats.")
+        resolver = importlib.import_module("honua_fire.catalog.resolver")
+        report = resolver.discover_aoi(
+            tuple(parts),
+            as_of_time=as_of_time,
+            task=task,
+            local_layers=list(overlays) if overlays else None,
+            probe_live=probe_live,
+        )
+    except ModuleNotFoundError:
+        payload = {
+            "status": "unavailable",
+            "exit_code": int(ExitCode.BLOCKED_EVALUATION),
+            "error": "M5 catalog discovery module (honua_fire.catalog.resolver) is not installed yet.",
+        }
+        _emit(payload, as_json=as_json, human_text=payload["error"])
+        _exit_with(ExitCode.BLOCKED_EVALUATION)
+    except (NetworkPolicyError, SecurityError, ValueError) as exc:
+        _emit(
+            {"status": "error", "exit_code": int(ExitCode.RUNTIME_ERROR), "error": str(exc)},
+            as_json=as_json,
+            human_text=f"Error: {exc}",
+        )
+        _exit_with(ExitCode.RUNTIME_ERROR)
+
+    payload = report.model_dump(mode="json") if hasattr(report, "model_dump") else dict(report)
+    payload["exit_code"] = int(ExitCode.OK)
+    _emit(payload, as_json=as_json, human_text=f"Discovery completed for task={task} at {as_of_time}.")
+
+
+@main.command("eval-skills")
+@click.option(
+    "--cases",
+    "cases_path",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+)
+@click.option(
+    "--traces",
+    "traces_path",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+)
+@click.option("--json", "as_json", is_flag=True, default=False, help="Emit JSON output.")
+def eval_skills_cmd(
+    cases_path: Path | None,
+    traces_path: Path | None,
+    as_json: bool,
+) -> None:
+    """Run offline agent skill evaluation benchmark via honua_fire.evals.skill_eval."""
+    try:
+        skill_eval = importlib.import_module("honua_fire.evals.skill_eval")
+        cases = skill_eval.load_eval_cases(cases_path)
+        t_path = traces_path or skill_eval.default_golden_traces_path()
+        traces = skill_eval.load_traces_jsonl(t_path)
+        runner = skill_eval.StaticTraceRunner(traces)
+        report = skill_eval.evaluate_suite(cases, runner)
+    except Exception as exc:
+        _emit({"status": "error", "error": str(exc)}, as_json=as_json, human_text=f"Error: {exc}")
+        _exit_with(ExitCode.RUNTIME_ERROR)
+
+    payload = json.loads(report.to_json())
+    pass_rate = payload.get("overall_pass_rate")
+    ok = pass_rate is not None and float(pass_rate) >= 1.0
+    code = ExitCode.OK if ok else ExitCode.BLOCKED_EVALUATION
+    payload["exit_code"] = int(code)
+    _emit(
+        payload,
+        as_json=as_json,
+        human_text=report.to_markdown(),
+    )
+    if code != ExitCode.OK:
+        _exit_with(code)
 
 
 if __name__ == "__main__":
