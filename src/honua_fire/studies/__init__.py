@@ -1,47 +1,20 @@
-"""California wildfire audit study runners (E5 Mosquito calibration canary and companion studies)."""
+"""Compatibility shim delegating to ``honua_fire_ca_archive.studies``."""
 
-from honua_fire.studies.e5_mosquito import (
-    DEFAULT_FIXTURE_DIR,
-    FIXTURE_FEATURE_COLS,
-    WAVE2_FEATURE_COLS,
-    E5ArmOutcome,
-    E5PairedRunResult,
-    apply_conformal_triage,
-    build_wave2_blindspot_features,
-    conformal_quantile,
-    fit_l2_logistic,
-    fit_zero_label_conformal,
-    generate_synthetic_e5_fixture,
-    load_e5_fixture,
-    make_e5_clean_pipeline,
-    make_e5_faulty_pipeline,
-    predict_l2_logistic,
-    render_e5_explanation,
-    run_e5_fixture_demo,
-    run_e5_historical_mosquito,
-    run_e5_paired_study,
-    write_e5_fixture,
+from __future__ import annotations
+
+from honua_fire._compat import install_optional_package_shim
+
+_TARGET = install_optional_package_shim(
+    __name__,
+    "honua_fire_ca_archive.studies",
+    package="honua-fire-ca-archive",
+    purpose="use California historical archive studies",
 )
 
-__all__ = [
-    "DEFAULT_FIXTURE_DIR",
-    "E5ArmOutcome",
-    "E5PairedRunResult",
-    "FIXTURE_FEATURE_COLS",
-    "WAVE2_FEATURE_COLS",
-    "apply_conformal_triage",
-    "build_wave2_blindspot_features",
-    "conformal_quantile",
-    "fit_l2_logistic",
-    "fit_zero_label_conformal",
-    "generate_synthetic_e5_fixture",
-    "load_e5_fixture",
-    "make_e5_clean_pipeline",
-    "make_e5_faulty_pipeline",
-    "predict_l2_logistic",
-    "render_e5_explanation",
-    "run_e5_fixture_demo",
-    "run_e5_historical_mosquito",
-    "run_e5_paired_study",
-    "write_e5_fixture",
-]
+
+def __getattr__(name: str) -> object:
+    return getattr(_TARGET, name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(dir(_TARGET)))

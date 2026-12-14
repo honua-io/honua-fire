@@ -61,7 +61,6 @@ from honua_fire.interfaces.honua_gp import (
     run_core_replay,
     run_core_verify,
 )
-from honua_fire.inventory import build_california_inventory, resolve_archive_root, write_inventory
 from honua_fire.reports import summarize_suite
 from honua_fire.security.netguard import (
     NetworkPolicyError,
@@ -817,6 +816,12 @@ def fire_inventory(
         assert_no_vsi_path(str(root_dir))
         if out_path is not None:
             assert_no_vsi_path(str(out_path))
+
+        from honua_fire.inventory import (
+            build_california_inventory,
+            resolve_archive_root,
+            write_inventory,
+        )
 
         resolved_root = resolve_archive_root(root_dir)
         manifest = build_california_inventory(resolved_root, suite=suite.lower())

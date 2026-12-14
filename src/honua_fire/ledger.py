@@ -5,13 +5,17 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from honua_fire.contracts import ClaimState, EvidenceLevel, canonical_json_dumps
+
+if TYPE_CHECKING:
+    from honua_fire.discovery.exposure import ExposureRecord, ExposureRole
 
 LedgerStatus = Literal["success", "blocked", "failed", "challenge_pass", "challenge_fail"]
 
@@ -138,3 +142,45 @@ class EvaluationLedger:
             unknown_external_history=True,
             history_disclaimer=disclaimer,
         )
+
+    def record_evaluation_and_exposure(
+        self,
+        entry: LedgerEntry,
+        *,
+        bundle_path: Path | str | None = None,
+        exposure_records: Sequence[ExposureRecord] | None = None,
+        exposure_role: ExposureRole = "evaluate_dev",
+        exposure_ledger_path: Path | str | None = None,
+        labels_accessed: bool = True,
+        exposure_notes: str = "",
+    ) -> tuple[LedgerEntry, list[ExposureRecord]]:
+        """Append an evaluation attempt and link cross-contract dataset exposure when configured."""
+        from honua_fire.discovery.exposure import (
+            DatasetExposureLedger,
+            record_bundle_exposure_if_configured,
+        )
+
+        env_target = os.environ.get("HONUA_FIRE_EXPOSURE_LEDGER_PATH", "").strip()
+        resolved_target: Path | str | None = (
+            exposure_ledger_path if exposure_ledger_path is not None else (env_target or None)
+        )
+        exp_ledger = (
+            DatasetExposureLedger(resolved_target) if resolved_target is not None else None
+        )
+
+        recorded_entry = self.append(entry)
+        recorded_exposures: list[Any] = []
+        if exp_ledger is not None:
+            if bundle_path is not None:
+                recorded_exposures.extend(
+                    record_bundle_exposure_if_configured(
+                        bundle_path,
+                        role=exposure_role,
+                        exposure_ledger_path=exp_ledger.path,
+                        labels_accessed=labels_accessed,
+                        notes=exposure_notes or entry.notes,
+                    )
+                )
+            if exposure_records:
+                recorded_exposures.extend(exp_ledger.record_many(exposure_records))
+        return recorded_entry, recorded_exposures

@@ -14,7 +14,9 @@ All outputs carry ``scope='pre_experiment_feasibility_diagnostic'`` and
 from __future__ import annotations
 
 import math
+from collections import Counter
 from collections.abc import Mapping, Sequence
+from fractions import Fraction
 from typing import Literal
 
 import numpy as np
@@ -155,42 +157,86 @@ def aggregate_topk_table_from_rows(
     return pd.DataFrame(records).set_index("incident")
 
 
+def _resolve_scaled_ints(arr: np.ndarray, scale: int | None) -> tuple[list[int], int]:
+    """Scale finite 1D diffs into exact Python integers using an explicit or auto-selected denominator."""
+    if scale is None:
+        fracs: list[Fraction] = []
+        for raw_v in arr:
+            val = float(raw_v)
+            frac = Fraction(val).limit_denominator(10_000)
+            if abs(float(frac) - val) > 1e-9:
+                raise ValueError(
+                    "exact_multinomial_bootstrap_bounds could not find an exact rational scale "
+                    "(denominator <= 10000) within 1e-9."
+                )
+            fracs.append(frac)
+        resolved_scale = math.lcm(*(f.denominator for f in fracs))
+        return [int(f * resolved_scale) for f in fracs], resolved_scale
+
+    if scale < 1:
+        raise ValueError(f"scale must be >= 1, got {scale}.")
+    resolved_scale = int(scale)
+    scaled_ints = [int(round(float(v) * resolved_scale)) for v in arr]
+    for s_val, raw_v in zip(scaled_ints, arr, strict=True):
+        if abs(s_val / resolved_scale - float(raw_v)) > 1e-9:
+            raise ValueError(
+                f"exact_multinomial_bootstrap_bounds requires values representable at 1/{resolved_scale}."
+            )
+    return scaled_ints, resolved_scale
+
+
+def _exact_inv_cdf(items: Sequence[tuple[int, int]], total: int, target: Fraction) -> int:
+    """Return the smallest sum whose exact rational CDF Fraction(acc, total) >= target."""
+    acc = 0
+    rhs = target.numerator * total
+    den = target.denominator
+    for s_val, cnt in items:
+        acc += cnt
+        if acc * den >= rhs:
+            return s_val
+    return items[-1][0]
+
+
 def exact_multinomial_bootstrap_bounds(
     diffs: Sequence[float] | np.ndarray,
     *,
     alpha: float = 0.05,
-    scale: int = 1000,
+    scale: int | None = 1000,
 ) -> tuple[float, float]:
     """Compute exact bootstrap percentile CI over all n^n resamples for discrete diffs.
 
-    Uses exact polynomial convolution of the empirical probability mass function
-    (O(n * support_size)), reproducing exact 24^24 bounds on integer/rational counts.
+    Uses exact arbitrary-precision Python integer DP over the empirical mass function
+    and exact ``Fraction(acc, n**n)`` CDF inversion against ``Fraction(alpha) / 2`` and
+    ``1 - Fraction(alpha) / 2`` so dyadic and non-dyadic near-ties never suffer float drift.
+    Pass ``scale=None`` to auto-select the smallest exact rational denominator (<= 10000).
     """
     arr = np.asarray(diffs, dtype=float)
     if arr.ndim != 1 or len(arr) == 0:
         raise ValueError("diffs must be a non-empty 1D array.")
-    scaled = np.rint(arr * scale).astype(int)
-    if not np.allclose(scaled / scale, arr, atol=1e-9, rtol=0.0):
-        raise ValueError(
-            f"exact_multinomial_bootstrap_bounds requires values representable at 1/{scale}."
-        )
-    min_val = int(scaled.min())
-    shifted = scaled - min_val
-    max_shift = int(shifted.max())
-    pmf = np.zeros(max_shift + 1, dtype=np.float64)
-    for val in shifted:
-        pmf[val] += 1.0 / len(shifted)
-    dist = np.array([1.0], dtype=np.float64)
-    for _ in range(len(shifted)):
-        dist = np.convolve(dist, pmf)
-    cdf = np.cumsum(dist)
-    cdf[-1] = 1.0
-    lo_idx = int(np.searchsorted(cdf, alpha / 2.0, side="left"))
-    hi_idx = int(np.searchsorted(cdf, 1.0 - alpha / 2.0, side="left"))
-    n = float(len(shifted))
-    lo = (lo_idx + n * min_val) / (n * scale)
-    hi = (hi_idx + n * min_val) / (n * scale)
-    return float(lo), float(hi)
+    if not np.isfinite(arr).all():
+        raise ValueError("diffs must contain only finite values.")
+    if not (0.0 < alpha < 1.0):
+        raise ValueError(f"alpha must be in (0, 1), got {alpha!r}.")
+
+    scaled_ints, resolved_scale = _resolve_scaled_ints(arr, scale)
+    n = len(scaled_ints)
+    pmf: Counter[int] = Counter(scaled_ints)
+    dist: Counter[int] = Counter({0: 1})
+    for _ in range(n):
+        nxt: Counter[int] = Counter()
+        for total_sum, cnt in dist.items():
+            for val, mult in pmf.items():
+                nxt[total_sum + val] += cnt * mult
+        dist = nxt
+
+    items = sorted(dist.items())
+    total_outcomes = n**n
+    p_lo = Fraction(alpha) / 2
+    p_hi = 1 - p_lo
+    lo_sum = _exact_inv_cdf(items, total_outcomes, p_lo)
+    hi_sum = _exact_inv_cdf(items, total_outcomes, p_hi)
+    denom = n * resolved_scale
+    return float(Fraction(lo_sum, denom)), float(Fraction(hi_sum, denom))
 
 
 def _select_ceiling_verdict(
@@ -235,7 +281,7 @@ def evaluate_oracle_ceiling(
     seed: int = 20261214,
     min_incidents: int = 5,
     compute_exact_bootstrap: bool = False,
-    exact_scale: int = 1000,
+    exact_scale: int | None = 1000,
 ) -> OracleCeilingResult:
     """Compute hindsight oracle upper bound over a finite model menu before training."""
     arms = tuple(menu_arms)

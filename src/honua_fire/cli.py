@@ -13,9 +13,13 @@ from typing import Any
 
 import click
 
-from honua_fire.bundles import compare_firebundles, replay_firebundle, verify_firebundle
+from honua_fire.bundles import (
+    BundleVerificationResult,
+    compare_firebundles,
+    replay_firebundle,
+    verify_any_bundle,
+)
 from honua_fire.contracts import ContractMismatchError
-from honua_fire.inventory import build_california_inventory, resolve_archive_root, write_inventory
 from honua_fire.reports import summarize_suite
 from honua_fire.security.netguard import NetworkPolicyError, SecurityError
 
@@ -38,6 +42,13 @@ _LEDGER_OPT = click.option(
     type=_FILE_OUT,
     default=None,
     help="Optional external evaluation ledger path (must lie outside Git).",
+)
+_EXPOSURE_LEDGER_OPT = click.option(
+    "--exposure-ledger",
+    "exposure_ledger_path",
+    type=_FILE_OUT,
+    default=None,
+    help="Optional external cross-contract exposure ledger JSONL path (must lie outside Git).",
 )
 
 
@@ -421,6 +432,7 @@ def discover_cmd(
     show_default=True,
 )
 @_LEDGER_OPT
+@_EXPOSURE_LEDGER_OPT
 @_JSON_OPT
 def run_cmd(
     suite: str,
@@ -430,6 +442,7 @@ def run_cmd(
     out_dir: Path,
     study: str,
     ledger_path: Path | None,
+    exposure_ledger_path: Path | None,
     as_json: bool,
 ) -> None:
     """Run eligible offline studies against a frozen inventory and emit portable .firebundle outputs."""
@@ -448,30 +461,56 @@ def run_cmd(
         out_dir=out_dir,
         study=study,
         ledger_path=ledger_path,
+        exposure_ledger_path=exposure_ledger_path,
     )
+
+
+def _verify_exit_code_and_text(result: Any) -> tuple[ExitCode, str]:
+    if isinstance(result, BundleVerificationResult):
+        if result.ok:
+            code = ExitCode.OK
+        elif result.integrity_status != "INTACT":
+            code = ExitCode.INTEGRITY_FAILURE
+        else:
+            code = ExitCode.REPLAY_DIVERGENCE
+        text = (
+            f"Verify {result.bundle_path_name}: integrity={result.integrity_status}, "
+            f"recomputation={result.recomputation_status}, trust={result.provenance_trust} "
+            f"({result.elapsed_seconds:.3f}s)"
+        )
+        return code, text
+    if result.ok:
+        code = ExitCode.OK
+    elif not result.manifest_intact:
+        code = ExitCode.INTEGRITY_FAILURE
+    else:
+        code = ExitCode.REPLAY_DIVERGENCE
+    text = (
+        f"Verify {Path(result.bundle_path).name}: manifest_intact={result.manifest_intact}, "
+        f"actions_exact_match={result.actions_exact_match}, verdict={result.verdict}, "
+        f"fresh_process={result.fresh_process_replayed}"
+    )
+    return code, text
 
 
 @main.command("verify")
 @click.argument("bundle_path", type=_FILE_OUT)
+@click.option(
+    "--fresh-process/--in-process",
+    default=False,
+    show_default=True,
+    help="Replay discovery/native bundles in an isolated subprocess.",
+)
 @_JSON_OPT
-def verify_cmd(bundle_path: Path, as_json: bool) -> None:
-    """Verify .firebundle SHA-256 integrity and independently recompute metrics & claims offline."""
-    result = verify_firebundle(bundle_path)
-    if result.ok:
-        code = ExitCode.OK
-    elif result.integrity_status != "INTACT":
-        code = ExitCode.INTEGRITY_FAILURE
-    else:
-        code = ExitCode.REPLAY_DIVERGENCE
+def verify_cmd(bundle_path: Path, fresh_process: bool, as_json: bool) -> None:
+    """Verify any .firebundle, delayed-report, or native discovery bundle offline."""
+    result = verify_any_bundle(bundle_path, fresh_process=fresh_process)
+    code, human_text = _verify_exit_code_and_text(result)
     _emit_and_exit(
         result.model_dump(mode="json"),
         code=code,
         as_json=as_json,
-        human_text=(
-            f"Verify {result.bundle_path_name}: integrity={result.integrity_status}, "
-            f"recomputation={result.recomputation_status}, trust={result.provenance_trust} "
-            f"({result.elapsed_seconds:.3f}s)"
-        ),
+        human_text=human_text,
     )
 
 
@@ -604,6 +643,12 @@ def challenge_cmd(
 def inventory_cmd(root_dir: Path | None, suite: str, out_path: Path, as_json: bool) -> None:
     """Scan local archive offline, compute digests/ceilings/gaps, and write inventory JSON."""
     try:
+        from honua_fire.inventory import (
+            build_california_inventory,
+            resolve_archive_root,
+            write_inventory,
+        )
+
         manifest = build_california_inventory(resolve_archive_root(root_dir), suite=suite.lower())
         written = write_inventory(manifest, out_path)
     except Exception as exc:
@@ -675,8 +720,15 @@ def _register_study_bundle_cmd(
     @click.option("--out", "out_bundle", type=_FILE_OUT, required=True, help="Output bundle (.zip).")
     @click.option("--fresh-process/--in-process", default=True, show_default=True)
     @click.option("--n-blocks", type=int, default=12, show_default=True)
+    @_EXPOSURE_LEDGER_OPT
     @_JSON_OPT
-    def _cmd(out_bundle: Path, fresh_process: bool, n_blocks: int, as_json: bool) -> None:
+    def _cmd(
+        out_bundle: Path,
+        fresh_process: bool,
+        n_blocks: int,
+        exposure_ledger_path: Path | None,
+        as_json: bool,
+    ) -> None:
         _run_json_helper(
             helper_name,
             as_json=as_json,
@@ -690,6 +742,7 @@ def _register_study_bundle_cmd(
             out_bundle=out_bundle,
             fresh_process=fresh_process,
             n_blocks=n_blocks,
+            exposure_ledger_path=exposure_ledger_path,
         )
 
 

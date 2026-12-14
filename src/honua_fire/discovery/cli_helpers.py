@@ -16,16 +16,6 @@ from honua_fire.bundles import (
     read_firebundle_metadata,
     verify_firebundle,
 )
-from honua_fire.ca_manifest import (
-    build_california_reconciliation_manifest,
-    package_e1_bundles,
-    package_e2_bundles,
-    package_e3_bundles,
-    package_e4_bundles,
-    package_e5_historical_bundle,
-    package_e6_bundles,
-    write_california_reconciliation_manifest,
-)
 from honua_fire.contracts import (
     ClaimState,
     ContractMismatchError,
@@ -42,6 +32,7 @@ from honua_fire.discovery.exposure import (
     CandidateIncidentSpec,
     DatasetExposureLedger,
     ExposureRecord,
+    record_bundle_exposure_if_configured,
 )
 from honua_fire.discovery.failure_analysis import run_automated_failure_analysis
 from honua_fire.discovery.feasibility import (
@@ -130,8 +121,11 @@ def run_discovery_study_cli(
     out_bundle: Path,
     fresh_process: bool,
     n_blocks: int,
+    exposure_ledger_path: Path | None = None,
 ) -> dict[str, Any]:
     """Run, package, and replay-verify the delayed-report heat-decay discovery study."""
+    if exposure_ledger_path is not None:
+        DatasetExposureLedger(exposure_ledger_path)
     inputs = build_delayed_report_demo_inputs(n_blocks_per_panel=n_blocks)
     rule = InteractionDecisionRule(
         study_id="discovery.delayed_report_heat_decay.v1",
@@ -139,10 +133,16 @@ def run_discovery_study_cli(
     )
     bundle_path, verdict = package_delayed_report_bundle(inputs, rule, out_bundle)
     verification = verify_delayed_report_bundle(bundle_path, fresh_process=fresh_process)
+    exposure_records = record_bundle_exposure_if_configured(
+        bundle_path,
+        role="evaluate_dev",
+        exposure_ledger_path=exposure_ledger_path,
+    )
     return {
         "bundle_path": str(bundle_path),
         "verdict": verdict.model_dump(mode="json"),
         "verification": verification.model_dump(mode="json"),
+        "exposure_records_written": len(exposure_records),
     }
 
 
@@ -213,13 +213,23 @@ def run_adaptive_study_cli(
     out_bundle: Path,
     fresh_process: bool,
     n_blocks: int,
+    exposure_ledger_path: Path | None = None,
 ) -> dict[str, Any]:
     """Run the within-fire neighborhood adaptive triage study + full Stage 3 dossier."""
-    return run_within_fire_discovery_dossier(
+    if exposure_ledger_path is not None:
+        DatasetExposureLedger(exposure_ledger_path)
+    payload = run_within_fire_discovery_dossier(
         out_bundle,
         n_blocks_per_panel=n_blocks,
         fresh_process=fresh_process,
     )
+    exposure_records = record_bundle_exposure_if_configured(
+        payload["bundle_path"],
+        role="evaluate_dev",
+        exposure_ledger_path=exposure_ledger_path,
+    )
+    payload["exposure_records_written"] = len(exposure_records)
+    return payload
 
 
 def _run_e5_leakage_challenge(out_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -344,18 +354,18 @@ class _StudySpec:
     study_id: str
     module_name: str
     runner_name: str
-    packager_fn: Any
+    packager_name: str
     report_kwarg: str
     requires_archive: bool
 
 
 _STUDY_SPECS: tuple[_StudySpec, ...] = (
-    _StudySpec("E1", "honua_fire.studies.e1_triage", "run_e1_triage", package_e1_bundles, "e1_report", True),
-    _StudySpec("E2", "honua_fire.studies.e2_dfmc", "run_e2_dfmc", package_e2_bundles, "e2_report", True),
-    _StudySpec("E3", "honua_fire.studies.e3_eaton_palisades", "run_e3_study", package_e3_bundles, "e3_report", True),
-    _StudySpec("E4", "honua_fire.studies.e4_prefire_gap", "run_e4_study", package_e4_bundles, "e4_report", True),
-    _StudySpec("E5", "honua_fire.studies.e5_mosquito", "run_e5_historical_mosquito", package_e5_historical_bundle, "e5_result", True),
-    _StudySpec("E6", "honua_fire.studies.e6_physics_and_spread", "run_e6_study", package_e6_bundles, "e6_report", False),
+    _StudySpec("E1", "honua_fire.studies.e1_triage", "run_e1_triage", "package_e1_bundles", "e1_report", True),
+    _StudySpec("E2", "honua_fire.studies.e2_dfmc", "run_e2_dfmc", "package_e2_bundles", "e2_report", True),
+    _StudySpec("E3", "honua_fire.studies.e3_eaton_palisades", "run_e3_study", "package_e3_bundles", "e3_report", True),
+    _StudySpec("E4", "honua_fire.studies.e4_prefire_gap", "run_e4_study", "package_e4_bundles", "e4_report", True),
+    _StudySpec("E5", "honua_fire.studies.e5_mosquito", "run_e5_historical_mosquito", "package_e5_historical_bundle", "e5_result", True),
+    _StudySpec("E6", "honua_fire.studies.e6_physics_and_spread", "run_e6_study", "package_e6_bundles", "e6_report", False),
 )
 
 
@@ -373,27 +383,36 @@ def _record_bundles_to_ledger(
     ledger: EvaluationLedger,
     bundle_records: list[dict[str, Any]],
     executed: list[dict[str, Any]],
-) -> None:
+    *,
+    exposure_ledger_path: Path | None = None,
+) -> int:
+    exposure_written = 0
     for rec in bundle_records:
-        meta = read_firebundle_metadata(Path(rec["bundle_path"]))
+        bundle_path = Path(rec["bundle_path"])
+        meta = read_firebundle_metadata(bundle_path)
         manifest_m = meta["manifest"]
         contract_m = meta["contract"]
         claims_list = meta["claims"].get("claims", [])
         primary_claim = claims_list[0] if claims_list else {}
         look = ledger.look_summary(manifest_m["contract_digest"])
-        ledger.append(
-            LedgerEntry(
-                run_id=manifest_m["run_id"],
-                study_id=manifest_m["study_id"],
-                contract_digest=manifest_m["contract_digest"],
-                candidate_id=str(primary_claim.get("candidate_name") or manifest_m["comparison_id"]),
-                comparator_id=str(contract_m["decision"]["comparator_id"]),
-                status="success",
-                claim_state=ClaimState(primary_claim["state"]) if primary_claim.get("state") else None,
-                evidence_level=EvidenceLevel(manifest_m["evidence_level"]),
-                notes=f"comparison_id={manifest_m['comparison_id']}; prior_looks={look.known_prior_looks}",
-            )
+        entry = LedgerEntry(
+            run_id=manifest_m["run_id"],
+            study_id=manifest_m["study_id"],
+            contract_digest=manifest_m["contract_digest"],
+            candidate_id=str(primary_claim.get("candidate_name") or manifest_m["comparison_id"]),
+            comparator_id=str(contract_m["decision"]["comparator_id"]),
+            status="success",
+            claim_state=ClaimState(primary_claim["state"]) if primary_claim.get("state") else None,
+            evidence_level=EvidenceLevel(manifest_m["evidence_level"]),
+            notes=f"comparison_id={manifest_m['comparison_id']}; prior_looks={look.known_prior_looks}",
         )
+        _, exp_records = ledger.record_evaluation_and_exposure(
+            entry,
+            bundle_path=bundle_path,
+            exposure_role="evaluate_dev",
+            exposure_ledger_path=exposure_ledger_path,
+        )
+        exposure_written += len(exp_records)
         executed.append(
             {
                 "study_id": rec["study_id"],
@@ -404,6 +423,7 @@ def _record_bundles_to_ledger(
                 "claim_state": rec["claim_state"],
             }
         )
+    return exposure_written
 
 
 def _blocked_entries_for_study(study_id: str, *, has_archive: bool) -> list[dict[str, Any]]:
@@ -454,14 +474,15 @@ def _execute_study(
     ledger: EvaluationLedger,
     executed: list[dict[str, Any]],
     skipped_or_blocked: list[dict[str, Any]],
-) -> None:
+    exposure_ledger_path: Path | None = None,
+) -> int:
     runner_fn = _load_study_runner(spec)
     if runner_fn is None:
         skipped_or_blocked.append({"study_id": spec.study_id, "status": "runner_not_yet_installed"})
-        return
+        return 0
     if spec.requires_archive and not has_archive:
         skipped_or_blocked.append({"study_id": spec.study_id, "status": "missing_archive_root"})
-        return
+        return 0
 
     resolved_root = archive_root if has_archive else None
     study_report = runner_fn(resolved_root)
@@ -481,17 +502,22 @@ def _execute_study(
                 "status": "unresolved_missing_archive",
             }
         )
-        return
+        return 0
 
-    bundles = spec.packager_fn(
+    ca_manifest = importlib.import_module("honua_fire.ca_manifest")
+    packager_fn = getattr(ca_manifest, spec.packager_name)
+    bundles = packager_fn(
         resolved_root,
         out_dir,
         inventory=inv,
         inventory_digest=inv_digest,
         **{spec.report_kwarg: study_report},
     )
-    _record_bundles_to_ledger(ledger, bundles, executed)
+    written = _record_bundles_to_ledger(
+        ledger, bundles, executed, exposure_ledger_path=exposure_ledger_path
+    )
     skipped_or_blocked.extend(_blocked_entries_for_study(spec.study_id, has_archive=has_archive))
+    return written
 
 
 def run_california_suite_cli(
@@ -503,9 +529,12 @@ def run_california_suite_cli(
     out_dir: Path,
     study: str,
     ledger_path: Path | None,
+    exposure_ledger_path: Path | None = None,
 ) -> dict[str, Any]:
     """Run eligible offline studies against a frozen inventory and emit .firebundle outputs."""
     assert_offline_mode(offline=not offline, operation="online study execution")
+    if exposure_ledger_path is not None:
+        DatasetExposureLedger(exposure_ledger_path)
     out_dir.mkdir(parents=True, exist_ok=True)
     ledger = EvaluationLedger(ledger_path) if ledger_path else EvaluationLedger()
     inv = json.loads(inventory_path.read_text(encoding="utf-8"))
@@ -515,9 +544,10 @@ def run_california_suite_cli(
 
     executed: list[dict[str, Any]] = []
     skipped_or_blocked: list[dict[str, Any]] = []
+    exposure_records_written = 0
     for spec in _STUDY_SPECS:
         if spec.study_id in selected:
-            _execute_study(
+            exposure_records_written += _execute_study(
                 spec,
                 archive_root=archive_root,
                 has_archive=has_archive,
@@ -527,7 +557,13 @@ def run_california_suite_cli(
                 ledger=ledger,
                 executed=executed,
                 skipped_or_blocked=skipped_or_blocked,
+                exposure_ledger_path=exposure_ledger_path,
             )
+
+    from honua_fire.ca_manifest import (
+        build_california_reconciliation_manifest,
+        write_california_reconciliation_manifest,
+    )
 
     ca_manifest = build_california_reconciliation_manifest(inv, runs_dir=out_dir)
     manifest_json, manifest_md = write_california_reconciliation_manifest(ca_manifest, out_dir)
@@ -539,6 +575,7 @@ def run_california_suite_cli(
         "inventory_studies": sorted(inv.get("studies", {}).keys()),
         "executed": executed,
         "skipped_or_blocked": skipped_or_blocked,
+        "exposure_records_written": exposure_records_written,
         "manifest_json": manifest_json.name,
         "manifest_md": manifest_md.name,
         "planned_arm_count": ca_manifest.planned_arm_count,

@@ -19,6 +19,13 @@ resolution-markers = [
     "python_full_version < '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32'",
 ]
 
+[manifest]
+members = [
+    "honua-fire",
+    "honua-fire-ca-archive",
+    "honua-fire-evals",
+]
+
 [[package]]
 name = "annotated-types"
 version = "0.8.0"
@@ -301,10 +308,18 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+ca-archive = [
+    { name = "honua-fire-ca-archive" },
+]
 dev = [
+    { name = "honua-fire-ca-archive" },
+    { name = "honua-fire-evals" },
     { name = "pyrothermel" },
     { name = "pytest" },
     { name = "ruff" },
+]
+evals = [
+    { name = "honua-fire-evals" },
 ]
 mcp = [
     { name = "mcp" },
@@ -316,6 +331,10 @@ physics = [
 [package.metadata]
 requires-dist = [
     { name = "click", specifier = ">=8.1" },
+    { name = "honua-fire-ca-archive", marker = "extra == 'ca-archive'", editable = "packages/honua-fire-ca-archive" },
+    { name = "honua-fire-ca-archive", marker = "extra == 'dev'", editable = "packages/honua-fire-ca-archive" },
+    { name = "honua-fire-evals", marker = "extra == 'dev'", editable = "packages/honua-fire-evals" },
+    { name = "honua-fire-evals", marker = "extra == 'evals'", editable = "packages/honua-fire-evals" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=1.2" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "pandas", specifier = ">=2.2" },
@@ -330,7 +349,29 @@ requires-dist = [
     { name = "scikit-learn", specifier = ">=1.5" },
     { name = "scipy", specifier = ">=1.13" },
 ]
-provides-extras = ["physics", "mcp", "dev"]
+provides-extras = ["physics", "mcp", "ca-archive", "evals", "dev"]
+
+[[package]]
+name = "honua-fire-ca-archive"
+version = "0.1.0"
+source = { editable = "packages/honua-fire-ca-archive" }
+dependencies = [
+    { name = "honua-fire" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "honua-fire", editable = "." }]
+
+[[package]]
+name = "honua-fire-evals"
+version = "0.1.0"
+source = { editable = "packages/honua-fire-evals" }
+dependencies = [
+    { name = "honua-fire" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "honua-fire", editable = "." }]
 
 [[package]]
 name = "httpcore2"

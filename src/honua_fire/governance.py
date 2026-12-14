@@ -7,10 +7,11 @@ import importlib.metadata as importlib_metadata
 import re
 from collections.abc import Collection, Iterable, Sequence
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
+from pydantic import BaseModel, ConfigDict, Field
 from scipy import stats
 
 from honua_fire.contracts import AvailabilityMode
@@ -156,47 +157,40 @@ def _contains_forbidden_license(raw: str) -> bool:
     return False
 
 
-def _evaluate_license_expression(raw: str) -> tuple[bool, str]:
-    """Evaluate a single license, multi-line license text, or SPDX AND/OR expression."""
-    stripped = raw.strip()
-    if not stripped:
-        return False, "UNKNOWN"
+def _evaluate_multiline_license(stripped: str) -> tuple[bool, str]:
+    if _contains_forbidden_license(stripped):
+        return False, stripped.splitlines()[0].strip()
+    first_line = stripped.splitlines()[0].strip()
+    ok, norm = _evaluate_license_expression(first_line)
+    if ok:
+        return True, norm
+    lowered_full = stripped.lower()
+    if "permission is hereby granted, free of charge" in lowered_full:
+        return True, "MIT"
+    if "redistribution and use in source and binary forms" in lowered_full:
+        return True, "BSD-3-Clause"
+    if "apache license" in lowered_full and "version 2.0" in lowered_full:
+        return True, "Apache-2.0"
+    return False, first_line
 
-    # Handle multi-line full license texts (e.g. packages embedding LICENSE verbatim in metadata).
-    if "\n" in stripped:
-        if _contains_forbidden_license(stripped):
-            return False, stripped.splitlines()[0].strip()
-        first_line = stripped.splitlines()[0].strip()
-        ok, norm = _evaluate_license_expression(first_line)
-        if ok:
-            return True, norm
-        lowered_full = stripped.lower()
-        if "permission is hereby granted, free of charge" in lowered_full:
-            return True, "MIT"
-        if "redistribution and use in source and binary forms" in lowered_full:
-            return True, "BSD-3-Clause"
-        if "apache license" in lowered_full and "version 2.0" in lowered_full:
-            return True, "Apache-2.0"
-        return False, first_line
 
-    # Strip outer parentheses when balanced.
+def _strip_balanced_outer_parens(expr: str) -> str:
+    stripped = expr
     while stripped.startswith("(") and stripped.endswith(")"):
         depth = 0
         balanced = True
         for idx, ch in enumerate(stripped):
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-                if depth == 0 and idx < len(stripped) - 1:
-                    balanced = False
-                    break
-        if balanced:
-            stripped = stripped[1:-1].strip()
-        else:
+            depth += 1 if ch == "(" else (-1 if ch == ")" else 0)
+            if depth == 0 and idx < len(stripped) - 1:
+                balanced = False
+                break
+        if not balanced:
             break
+        stripped = stripped[1:-1].strip()
+    return stripped
 
-    # Split top-level SPDX OR branches first: any permissive OR branch satisfies dual licensing.
+
+def _evaluate_spdx_compound(stripped: str) -> tuple[bool, str] | None:
     or_parts = _split_top_level(stripped, "OR")
     if len(or_parts) > 1:
         for part in or_parts:
@@ -204,8 +198,6 @@ def _evaluate_license_expression(raw: str) -> tuple[bool, str]:
             if ok:
                 return True, normalized
         return False, stripped
-
-    # Split top-level SPDX AND branches: every AND branch must be permissive.
     and_parts = _split_top_level(stripped, "AND")
     if len(and_parts) > 1:
         normalized_parts: list[str] = []
@@ -215,16 +207,25 @@ def _evaluate_license_expression(raw: str) -> tuple[bool, str]:
                 return False, stripped
             normalized_parts.append(norm)
         return True, " AND ".join(normalized_parts)
+    return None
 
-    # Single token check.
+
+def _evaluate_license_expression(raw: str) -> tuple[bool, str]:
+    """Evaluate a single license, multi-line license text, or SPDX AND/OR expression."""
+    stripped = raw.strip()
+    if not stripped:
+        return False, "UNKNOWN"
+    if "\n" in stripped:
+        return _evaluate_multiline_license(stripped)
+
+    stripped = _strip_balanced_outer_parens(stripped)
+    compound = _evaluate_spdx_compound(stripped)
+    if compound is not None:
+        return compound
     if _contains_forbidden_license(stripped):
         return False, stripped
-
     canonical = _normalize_single_token(stripped)
-    if canonical in PERMISSIVE_OPEN_LICENSES:
-        return True, canonical
-
-    return False, canonical
+    return (canonical in PERMISSIVE_OPEN_LICENSES), canonical
 
 
 def _split_top_level(expr: str, op: str) -> list[str]:
@@ -779,6 +780,133 @@ def audit_software_licenses(
     }
 
 
+ModelWeightLicenseScope = Literal[
+    "permissive_open",
+    "nvidia_community_license",
+    "nvidia_ai_product_agreement",
+    "restricted_noncommercial",
+]
+
+_NVIDIA_EXTERNAL_SCOPES: frozenset[str] = frozenset(
+    {"nvidia_community_license", "nvidia_ai_product_agreement"}
+)
+
+
+class ModelWeightLicenseRecord(BaseModel):
+    """Governance record for external model weights or NIM containers (separate from Apache-2.0 code)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    model_id: str = Field(min_length=1)
+    provider: str = Field(min_length=1)
+    license_name: str = Field(min_length=1)
+    license_scope: ModelWeightLicenseScope
+    weights_distributed_in_package: bool = False
+    notes: str = ""
+
+
+def _audit_single_model_weight_record(
+    rec: ModelWeightLicenseRecord,
+) -> tuple[dict[str, Any], list[str], list[str]]:
+    pkg_violations: list[str] = []
+    pol_violations: list[str] = []
+
+    if rec.license_scope == "permissive_open":
+        if not is_permissive_open_license(rec.license_name):
+            pol_violations.append(
+                f"Model '{rec.model_id}' declares permissive_open scope but license_name "
+                f"{rec.license_name!r} is not an approved permissive open license."
+            )
+            if rec.weights_distributed_in_package:
+                pkg_violations.append(
+                    f"Model '{rec.model_id}' cannot distribute non-permissive weights "
+                    f"({rec.license_name!r}) inside the Apache-2.0 package."
+                )
+    else:
+        if rec.weights_distributed_in_package:
+            pkg_violations.append(
+                f"Model '{rec.model_id}' ({rec.license_scope}, {rec.license_name}) cannot be "
+                "distributed inside the Apache-2.0 honua-fire package."
+            )
+        if rec.license_scope == "restricted_noncommercial":
+            pol_violations.append(
+                f"Model '{rec.model_id}' ({rec.license_name}) has restricted_noncommercial scope; "
+                "prohibited for commercial/operational distribution."
+            )
+
+    row = {
+        **rec.model_dump(mode="json"),
+        "distributed_outside_apache2_package": not rec.weights_distributed_in_package,
+        "package_redistribution_ok": len(pkg_violations) == 0,
+        "policy_ok": len(pkg_violations) == 0 and len(pol_violations) == 0,
+    }
+    return row, pkg_violations, pol_violations
+
+
+def audit_model_weight_licenses(
+    records: Iterable[ModelWeightLicenseRecord],
+    *,
+    strict: bool = False,
+) -> dict[str, Any]:
+    """Audit external model weight and NIM container licenses separately from Apache-2.0 code.
+
+    Tracks NVIDIA Community License weights and NVIDIA AI Product Agreement NIM containers
+    distinctly from Honua's Apache-2.0 Python code and bundled wheel binaries, blocking any
+    non-permissive weights marked as distributed inside the package and flagging restricted
+    noncommercial assets.
+    """
+    counts_by_scope: dict[str, int] = {
+        "permissive_open": 0,
+        "nvidia_community_license": 0,
+        "nvidia_ai_product_agreement": 0,
+        "restricted_noncommercial": 0,
+    }
+    rows: list[dict[str, Any]] = []
+    permissive_models: list[str] = []
+    nvidia_external_models: list[str] = []
+    restricted_models: list[str] = []
+    package_violations: list[str] = []
+    all_violations: list[str] = []
+
+    for rec in records:
+        row, pkg_v, pol_v = _audit_single_model_weight_record(rec)
+        rows.append(row)
+        counts_by_scope[rec.license_scope] += 1
+        package_violations.extend(pkg_v)
+        all_violations.extend(pkg_v)
+        all_violations.extend(pol_v)
+        if rec.license_scope == "permissive_open":
+            permissive_models.append(rec.model_id)
+        elif rec.license_scope in _NVIDIA_EXTERNAL_SCOPES:
+            nvidia_external_models.append(rec.model_id)
+        elif rec.license_scope == "restricted_noncommercial":
+            restricted_models.append(rec.model_id)
+
+    if strict and all_violations:
+        raise LicenseViolationError(
+            "Model weight license audit failed:\n- " + "\n- ".join(all_violations)
+        )
+
+    rows.sort(key=lambda item: str(item["model_id"]).lower())
+    return {
+        "governance_domain": "external_model_weights_and_nim",
+        "separate_from_apache2_code": True,
+        "n_models": len(rows),
+        "ok": len(all_violations) == 0,
+        "package_redistribution_ok": len(package_violations) == 0,
+        "all_permissive_open": all(
+            r["license_scope"] == "permissive_open" and r["policy_ok"] for r in rows
+        ),
+        "counts_by_scope": counts_by_scope,
+        "permissive_open_models": sorted(permissive_models),
+        "nvidia_licensed_external_models": sorted(nvidia_external_models),
+        "restricted_noncommercial_models": sorted(restricted_models),
+        "package_distribution_violations": package_violations,
+        "violations": all_violations,
+        "models": rows,
+    }
+
+
 def _parse_utc_datetime(value: datetime | str, *, label: str) -> datetime:
     if isinstance(value, str):
         text = value.strip()
@@ -883,6 +1011,63 @@ def _longest_constant_run(values: np.ndarray, *, atol: float = 1e-9) -> tuple[in
     return best_len, best_val
 
 
+def _audit_single_station_series(
+    vals: np.ndarray,
+    *,
+    min_stuck_run: int,
+    max_zero_fraction: float,
+    spike_abs_threshold: float | None,
+    spike_delta_threshold: float | None,
+) -> tuple[dict[str, Any], bool, bool]:
+    finite = vals[np.isfinite(vals)]
+    n_valid = int(finite.size)
+    if n_valid == 0:
+        return (
+            {
+                "n_valid": 0,
+                "max_constant_run": 0,
+                "constant_value": None,
+                "zero_fraction": None,
+                "max_abs_value": None,
+                "max_step_delta": None,
+                "flags": ["ALL_MISSING"],
+            },
+            True,
+            False,
+        )
+
+    max_run, const_val = _longest_constant_run(vals)
+    zero_frac = float(np.mean(np.isclose(finite, 0.0, atol=1e-9)))
+    max_abs = float(np.max(np.abs(finite)))
+    max_delta = float(np.max(np.abs(np.diff(finite)))) if finite.size > 1 else 0.0
+
+    flags: list[str] = []
+    if max_run >= min_stuck_run:
+        flags.append(f"STUCK_RUN(len={max_run},val={const_val})")
+    if zero_frac >= max_zero_fraction:
+        flags.append(f"EXCESSIVE_ZEROS(frac={zero_frac:.3f})")
+    is_stuck = bool(flags)
+
+    is_spike = False
+    if spike_abs_threshold is not None and max_abs > spike_abs_threshold:
+        flags.append(f"SPIKE_ABS(max={max_abs:.2f})")
+        is_spike = True
+    if spike_delta_threshold is not None and max_delta > spike_delta_threshold:
+        flags.append(f"SPIKE_DELTA(max={max_delta:.2f})")
+        is_spike = True
+
+    summary = {
+        "n_valid": n_valid,
+        "max_constant_run": max_run,
+        "constant_value": const_val,
+        "zero_fraction": round(zero_frac, 6),
+        "max_abs_value": round(max_abs, 6),
+        "max_step_delta": round(max_delta, 6),
+        "flags": flags,
+    }
+    return summary, is_stuck, is_spike
+
+
 def audit_stuck_sensors(
     df: pd.DataFrame,
     *,
@@ -906,53 +1091,18 @@ def audit_stuck_sensors(
     for station_id, group in df.groupby(station_col, sort=True):
         ordered = group.sort_values(time_col) if (time_col and time_col in group.columns) else group
         vals = pd.to_numeric(ordered[value_col], errors="coerce").to_numpy(dtype=float)
-        finite = vals[np.isfinite(vals)]
-        n_valid = int(finite.size)
-        if n_valid == 0:
-            per_station[str(station_id)] = {
-                "n_valid": 0,
-                "max_constant_run": 0,
-                "constant_value": None,
-                "zero_fraction": None,
-                "max_abs_value": None,
-                "max_step_delta": None,
-                "flags": ["ALL_MISSING"],
-            }
+        summary, is_stuck, is_spike = _audit_single_station_series(
+            vals,
+            min_stuck_run=min_stuck_run,
+            max_zero_fraction=max_zero_fraction,
+            spike_abs_threshold=spike_abs_threshold,
+            spike_delta_threshold=spike_delta_threshold,
+        )
+        per_station[str(station_id)] = summary
+        if is_stuck:
             stuck_stations.append(str(station_id))
-            continue
-
-        max_run, const_val = _longest_constant_run(vals)
-        zero_frac = float(np.mean(np.isclose(finite, 0.0, atol=1e-9)))
-        max_abs = float(np.max(np.abs(finite)))
-        max_delta = float(np.max(np.abs(np.diff(finite)))) if finite.size > 1 else 0.0
-
-        flags: list[str] = []
-        if max_run >= min_stuck_run:
-            flags.append(f"STUCK_RUN(len={max_run},val={const_val})")
-        if zero_frac >= max_zero_fraction:
-            flags.append(f"EXCESSIVE_ZEROS(frac={zero_frac:.3f})")
-        if flags:
-            stuck_stations.append(str(station_id))
-
-        spike_flag = False
-        if spike_abs_threshold is not None and max_abs > spike_abs_threshold:
-            flags.append(f"SPIKE_ABS(max={max_abs:.2f})")
-            spike_flag = True
-        if spike_delta_threshold is not None and max_delta > spike_delta_threshold:
-            flags.append(f"SPIKE_DELTA(max={max_delta:.2f})")
-            spike_flag = True
-        if spike_flag:
+        if is_spike:
             spike_stations.append(str(station_id))
-
-        per_station[str(station_id)] = {
-            "n_valid": n_valid,
-            "max_constant_run": max_run,
-            "constant_value": const_val,
-            "zero_fraction": round(zero_frac, 6),
-            "max_abs_value": round(max_abs, 6),
-            "max_step_delta": round(max_delta, 6),
-            "flags": flags,
-        }
 
     flagged = sorted(set(stuck_stations) | set(spike_stations))
     return {

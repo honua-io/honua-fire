@@ -112,6 +112,66 @@ def test_oracle_ceiling_kills_unpromising_menu_and_checks_exact_bounds() -> None
     # Exact multinomial bootstrap matches analytical constant case and rejects bad scale.
     lo, hi = exact_multinomial_bootstrap_bounds([2.0, 2.0, 2.0, 2.0], scale=1)
     assert (lo, hi) == (2.0, 2.0)
+    with pytest.raises(ValueError, match="representable at 1/1"):
+        exact_multinomial_bootstrap_bounds([0.0, 0.5, 1.0], scale=1)
+
+    # Auto-selected denominator (exact_scale=None) handles fractional tie-split menus cleanly.
+    frac_df = pd.DataFrame(
+        {
+            "arm1": [0.5, 2.0 / 3.0, 0.5, 1.0, 1.0],
+            "arm2": [1.0, 0.0, 0.5, 1.5, 2.0],
+        },
+        index=["A", "B", "C", "D", "E"],
+    )
+    res_frac = evaluate_oracle_ceiling(
+        frac_df,
+        horizon="day+3",
+        menu_arms=("arm1", "arm2"),
+        fixed_baseline_arm="arm1",
+        required_lower_bound=0.1,
+        compute_exact_bootstrap=True,
+        exact_scale=None,
+    )
+    assert res_frac.exact_bootstrap_ci_low is not None
+    assert res_frac.exact_bootstrap_ci_high is not None
+    assert res_frac.exact_bootstrap_ci_low <= res_frac.gain_per_incident <= res_frac.exact_bootstrap_ci_high
+
+
+def test_exact_multinomial_bootstrap_zero_neartie_disagreements() -> None:
+    import itertools
+    from collections import Counter
+    from fractions import Fraction
+
+    def _brute(vals: list[int]) -> tuple[list[tuple[int, int]], int]:
+        n = len(vals)
+        counts: Counter[int] = Counter()
+        for combo in itertools.product(range(n), repeat=n):
+            counts[sum(vals[i] for i in combo)] += 1
+        return sorted(counts.items()), n**n
+
+    def _inv(items: list[tuple[int, int]], total: int, p: Fraction) -> int:
+        acc = 0
+        for s_val, cnt in items:
+            acc += cnt
+            if Fraction(acc, total) >= p:
+                return s_val
+        return items[-1][0]
+
+    for vals in ([0, 1, 3, 7], [0, 2, 2, 5, 11], [-3, 0, 1, 1, 4, 9]):
+        items, total = _brute(vals)
+        n = len(vals)
+        acc = 0
+        for _, cnt in items:
+            acc += cnt
+            alpha_frac = 2 * Fraction(acc, total)
+            if alpha_frac >= 1:
+                break
+            af = float(alpha_frac)
+            b_lo = float(Fraction(_inv(items, total, Fraction(af) / 2), n))
+            b_hi = float(Fraction(_inv(items, total, 1 - Fraction(af) / 2), n))
+            m_lo, m_hi = exact_multinomial_bootstrap_bounds(vals, alpha=af, scale=1)
+            assert m_lo == pytest.approx(b_lo, abs=1e-12)
+            assert m_hi == pytest.approx(b_hi, abs=1e-12)
 
 
 def test_oracle_ceiling_reproduces_astra_day3_aws_metrics_if_present() -> None:

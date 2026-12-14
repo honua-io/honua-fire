@@ -21,7 +21,7 @@ from honua_fire.contracts import (
     canonical_json_dumps,
     sha256_canonical,
 )
-from honua_fire.inventory import assert_no_workstation_paths
+from honua_fire.security.netguard import assert_no_workstation_paths
 
 _BADGE_COLORS: dict[ClaimState, tuple[str, str]] = {
     ClaimState.SUPERIOR: ("#0f5132", "#d1e7dd"),

@@ -14,7 +14,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -46,7 +46,6 @@ from honua_fire.contracts import (
     ValidityContract,
     sha256_canonical,
 )
-from honua_fire.inventory import assert_no_workstation_paths, sha256_file
 from honua_fire.metrics.typed_metrics import (
     PairedClusterBootstrapResult,
     TriageDecisionMetrics,
@@ -57,9 +56,15 @@ from honua_fire.reports import render_checkcard_html
 from honua_fire.security.netguard import (
     SecurityError,
     assert_no_pickle_bytes,
+    assert_no_workstation_paths,
     assert_offline_mode,
     safe_extract_zip,
+    sha256_file,
 )
+
+if TYPE_CHECKING:
+    from honua_fire.discovery.delayed_report import DelayedReportVerificationResult
+    from honua_fire.discovery.native_replay import NativeReplayVerification
 
 REQUIRED_BUNDLE_FILES: frozenset[str] = frozenset(
     {
@@ -1414,6 +1419,45 @@ def verify_firebundle(bundle_path: Path | str) -> BundleVerificationResult:
             errors=tuple(recomp_errors),
             warnings=tuple(recomp_warnings),
         )
+
+
+def _peek_bundle_schema_version(bundle_path: Path) -> str | None:
+    """Safely inspect manifest.json schema_version without extracting archive members."""
+    if not bundle_path.is_file():
+        return None
+    try:
+        with zipfile.ZipFile(bundle_path, mode="r") as zf:
+            if "manifest.json" not in zf.namelist():
+                return None
+            info = zf.getinfo("manifest.json")
+            if info.file_size > 10 * 1024 * 1024:
+                return None
+            raw = zf.read(info)
+            assert_no_pickle_bytes(raw, source_name="manifest.json")
+            data = json.loads(raw.decode("utf-8"))
+    except (zipfile.BadZipFile, OSError, UnicodeDecodeError, json.JSONDecodeError, SecurityError):
+        return None
+    schema = data.get("schema_version") if isinstance(data, dict) else None
+    return schema if isinstance(schema, str) else None
+
+
+def verify_any_bundle(
+    bundle_path: Path | str,
+    *,
+    fresh_process: bool = False,
+) -> BundleVerificationResult | DelayedReportVerificationResult | NativeReplayVerification:
+    """Dispatch verification across .firebundle v1, delayed-report, and native discovery bundles."""
+    src = Path(bundle_path)
+    schema = _peek_bundle_schema_version(src)
+    if schema == "honua.fire.discovery_bundle.v1":
+        from honua_fire.discovery.delayed_report import verify_delayed_report_bundle
+
+        return verify_delayed_report_bundle(src, fresh_process=fresh_process)
+    if schema == "honua.fire.native_discovery_bundle.v1":
+        from honua_fire.discovery.native_replay import verify_and_replay_native_bundle
+
+        return verify_and_replay_native_bundle(src, fresh_process=fresh_process)
+    return verify_firebundle(src)
 
 
 @dataclass(frozen=True)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import socket
@@ -375,6 +376,33 @@ def load_safe_json(path: Path | str) -> Any:
     p = assert_safe_data_file(path)
     with p.open("r", encoding="utf-8") as fp:
         return json.load(fp)
+
+
+_WORKSTATION_PATH_MARKERS: tuple[str, ...] = (
+    "/home/",
+    "/Users/",
+    "/mnt/",
+    "C:\\",
+    "D:\\",
+)
+
+
+def sha256_file(path: Path) -> str:
+    """Compute SHA-256 hex digest of a local file by streaming."""
+    with path.open("rb") as fp:
+        return hashlib.file_digest(fp, "sha256").hexdigest()
+
+
+def assert_no_workstation_paths(payload: Any, *, forbidden_root: str | None = None) -> None:
+    """Verify serialized output contains zero absolute workstation paths."""
+    serialized = json.dumps(payload, sort_keys=True)
+    for marker in _WORKSTATION_PATH_MARKERS:
+        if marker in serialized:
+            raise ValueError(
+                f"Workstation path marker {marker!r} leaked into inventory payload."
+            )
+    if forbidden_root and forbidden_root in serialized:
+        raise ValueError("Absolute archive_root path leaked into inventory payload.")
 
 
 def load_safe_yaml(path: Path | str) -> Any:

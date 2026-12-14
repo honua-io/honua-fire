@@ -282,6 +282,119 @@ def _collect_bundle_event_sites(actions_bytes: bytes) -> dict[tuple[str, str], s
     return event_sites
 
 
+def _verify_firebundle_member_hash(
+    manifest: dict[str, Any],
+    member_name: str,
+    data: bytes,
+    bundle_name: str,
+) -> None:
+    files_list = manifest.get("files")
+    if not isinstance(files_list, list):
+        return
+    for entry in files_list:
+        if isinstance(entry, dict) and entry.get("path") == member_name:
+            expected = entry.get("sha256")
+            if expected and hashlib.sha256(data).hexdigest() != expected:
+                raise ValueError(f"Bundle {bundle_name!r} {member_name} failed SHA-256 verification.")
+            return
+
+
+def _collect_firebundle_incident_units(
+    contract: dict[str, Any],
+    aligned_bytes: bytes | None,
+) -> dict[str, set[str]]:
+    incident_units: dict[str, set[str]] = {}
+    if aligned_bytes is not None:
+        reader = csv.DictReader(io.StringIO(aligned_bytes.decode("utf-8")))
+        fields = set(reader.fieldnames or ())
+        inc_col = next((c for c in ("incident_id", "event_id", "cluster_id") if c in fields), None)
+        unit_col = next((c for c in ("unit_id", "site_id") if c in fields), None)
+        if inc_col is not None:
+            for row in reader:
+                inc_id = str(row.get(inc_col) or "").strip()
+                if not inc_id:
+                    continue
+                units = incident_units.setdefault(inc_id, set())
+                if unit_col is not None:
+                    uid = str(row.get(unit_col) or "").strip()
+                    if uid:
+                        units.add(uid)
+    for section, key in (
+        ("time_and_geography", "incident_groups"),
+        ("population", "eligible_roster"),
+    ):
+        for raw_inc in contract.get(section, {}).get(key) or ():
+            inc_id = str(raw_inc).strip()
+            if inc_id:
+                incident_units.setdefault(inc_id, set())
+    return incident_units
+
+
+def _extract_firebundle_exposure_entries(
+    path: Path,
+    *,
+    role: ExposureRole,
+    labels_accessed: bool,
+    notes: str,
+) -> list[ExposureRecord]:
+    with zipfile.ZipFile(path, mode="r") as zf:
+        names = set(zf.namelist())
+        if "manifest.json" not in names or "contract.json" not in names:
+            raise ValueError(f"Bundle {path.name!r} missing manifest.json or contract.json.")
+        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+        contract_bytes = zf.read("contract.json")
+        _verify_firebundle_member_hash(manifest, "contract.json", contract_bytes, path.name)
+        aligned_bytes = zf.read("aligned_rows.csv") if "aligned_rows.csv" in names else None
+        if aligned_bytes is not None:
+            _verify_firebundle_member_hash(manifest, "aligned_rows.csv", aligned_bytes, path.name)
+
+    study_id = str(manifest.get("study_id") or "").strip()
+    contract_digest = str(manifest.get("contract_digest") or "").strip()
+    if not study_id or not contract_digest:
+        raise ValueError(f"Bundle {path.name!r} manifest missing study_id or contract_digest.")
+    contract = json.loads(contract_bytes.decode("utf-8"))
+    incident_units = _collect_firebundle_incident_units(contract, aligned_bytes)
+    if not incident_units:
+        raise ValueError(f"Bundle {path.name!r} contains no incidents to record.")
+
+    run_id = str(manifest.get("run_id") or "").strip() or f"firebundle:{path.name}"
+    panel_id = str(manifest.get("comparison_id") or "default").strip() or "default"
+    entries: list[ExposureRecord] = []
+    for inc_id, units in sorted(incident_units.items()):
+        sorted_units = sorted(units)
+        unit_digest = (
+            hashlib.sha256(canonical_json_dumps(sorted_units).encode("utf-8")).hexdigest()
+            if sorted_units
+            else None
+        )
+        entries.append(
+            ExposureRecord(
+                study_id=study_id,
+                contract_digest=contract_digest,
+                run_id=run_id,
+                incident_id=inc_id,
+                panel_id=panel_id,
+                role=role,
+                labels_accessed=labels_accessed,
+                n_units=len(sorted_units) if sorted_units else None,
+                unit_ids_digest=unit_digest,
+                notes=notes,
+            )
+        )
+    return entries
+
+
+def _is_firebundle_archive(path: Path) -> bool:
+    with zipfile.ZipFile(path, mode="r") as zf:
+        names = set(zf.namelist())
+        if "manifest.json" not in names:
+            return False
+        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+    if manifest.get("schema_version") == "honua.fire.bundle.manifest.v1":
+        return True
+    return "contract.json" in names and "actions.csv" not in names
+
+
 def _parse_and_verify_ledger_line(
     line: str,
     *,
@@ -359,8 +472,13 @@ class DatasetExposureLedger:
         labels_accessed: bool = True,
         notes: str = "",
     ) -> list[ExposureRecord]:
-        """Record incident exposures automatically from a native or delayed-report zip bundle."""
+        """Record incident exposures automatically from a .firebundle, native, or delayed-report zip."""
         path = Path(bundle_path).resolve()
+        if _is_firebundle_archive(path):
+            entries = _extract_firebundle_exposure_entries(
+                path, role=role, labels_accessed=labels_accessed, notes=notes
+            )
+            return self.record_many(entries)
         manifest, manifest_bytes, actions_bytes, centroids = _read_bundle_exposure_payload(path)
         study_id = str(manifest.get("study_id") or "").strip()
         contract_digest = str(
@@ -533,3 +651,32 @@ class DatasetExposureLedger:
                 f"contracts ({exposed_ids[:10]})."
             )
         return report
+
+
+def record_bundle_exposure_if_configured(
+    bundle_path: Path | str,
+    *,
+    role: ExposureRole = "evaluate_dev",
+    exposure_ledger_path: Path | str | None = None,
+    labels_accessed: bool = True,
+    notes: str = "",
+) -> list[ExposureRecord]:
+    """Record bundle incident exposures when an explicit path or env var is configured.
+
+    Uses ``exposure_ledger_path`` if provided, otherwise ``HONUA_FIRE_EXPOSURE_LEDGER_PATH``.
+    Returns ``[]`` without touching the filesystem when neither is set. Raises ``ValueError``
+    if the configured path lies inside a Git worktree.
+    """
+    target: Path | str | None = exposure_ledger_path
+    if target is None:
+        env_override = os.environ.get("HONUA_FIRE_EXPOSURE_LEDGER_PATH", "").strip()
+        if not env_override:
+            return []
+        target = env_override
+    ledger = DatasetExposureLedger(target)
+    return ledger.record_from_bundle(
+        bundle_path,
+        role=role,
+        labels_accessed=labels_accessed,
+        notes=notes,
+    )
