@@ -11,16 +11,20 @@ outside Git worktrees and always sets ``unknown_external_history=True``.
 
 from __future__ import annotations
 
+import csv
+import hashlib
+import io
 import json
 import math
 import os
 import uuid
+import zipfile
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from honua_fire.contracts import canonical_json_dumps
 from honua_fire.ledger import is_inside_git_worktree
@@ -39,6 +43,14 @@ ExposureStatus = Literal["UNTOUCHED_LOCAL", "SEEN_FEATURES_ONLY", "EXPOSED_LABEL
 
 class ExposureContaminationError(ValueError):
     """Raised when a proposed confirmatory cohort contains label-exposed incidents."""
+
+
+class ExposureLedgerIntegrityError(ValueError):
+    """Raised when the append-only exposure ledger is corrupt or tamper-chain broken."""
+
+
+def _norm_id(value: str | None) -> str:
+    return value.strip().upper() if value else ""
 
 
 def default_exposure_ledger_path() -> Path:
@@ -82,6 +94,13 @@ class ExposureRecord(BaseModel):
     n_units: int | None = Field(default=None, ge=0)
     unit_ids_digest: str | None = None
     notes: str = ""
+    prev_record_sha256: str | None = None
+    record_sha256: str | None = None
+
+
+def _compute_record_sha256(record: ExposureRecord) -> str:
+    payload = record.model_dump(mode="json", exclude={"record_sha256"})
+    return hashlib.sha256(canonical_json_dumps(payload).encode("utf-8")).hexdigest()
 
 
 class CandidateIncidentSpec(BaseModel):
@@ -132,6 +151,7 @@ class CohortExposureReport(BaseModel):
     n_seen_features_only: int = Field(ge=0)
     n_exposed_labels: int = Field(ge=0)
     confirmatory_eligible: bool
+    ledger_exists_and_nonempty: bool = False
     unknown_external_history: Literal[True] = True
     history_disclaimer: str
     incidents: tuple[IncidentExposureSummary, ...] = ()
@@ -143,7 +163,7 @@ def _match_record(
     *,
     proximity_buffer_m: float,
 ) -> IncidentExposureMatch | None:
-    if record.incident_id == candidate.incident_id:
+    if _norm_id(record.incident_id) == _norm_id(candidate.incident_id):
         return IncidentExposureMatch(
             match_reason="incident_id",
             prior_incident_id=record.incident_id,
@@ -153,11 +173,9 @@ def _match_record(
             labels_accessed=record.labels_accessed,
             distance_m=0.0,
         )
-    if (
-        candidate.incident_group_id
-        and record.incident_group_id
-        and candidate.incident_group_id == record.incident_group_id
-    ):
+    cand_group = _norm_id(candidate.incident_group_id)
+    rec_group = _norm_id(record.incident_group_id)
+    if cand_group and rec_group and cand_group == rec_group:
         return IncidentExposureMatch(
             match_reason="incident_group_id",
             prior_incident_id=record.incident_id,
@@ -192,6 +210,110 @@ def _match_record(
     return None
 
 
+def _extract_bundle_centroids(
+    zf: zipfile.ZipFile,
+) -> dict[tuple[str, str], tuple[float, float]]:
+    if "inputs.json" not in zf.namelist():
+        return {}
+    raw_inputs = json.loads(zf.read("inputs.json").decode("utf-8"))
+    if not isinstance(raw_inputs, list):
+        return {}
+    coords: dict[tuple[str, str], tuple[list[float], list[float]]] = {}
+    for row in raw_inputs:
+        lat_lon = _parse_row_lat_lon(row)
+        if lat_lon is None:
+            continue
+        key = (str(row.get("panel_id", "default")), str(row.get("event_id", "")))
+        if key[1]:
+            lats, lons = coords.setdefault(key, ([], []))
+            lats.append(lat_lon[0])
+            lons.append(lat_lon[1])
+    return {
+        key: (sum(lats) / len(lats), sum(lons) / len(lons))
+        for key, (lats, lons) in coords.items()
+        if lats
+    }
+
+
+def _parse_row_lat_lon(row: Any) -> tuple[float, float] | None:
+    if not isinstance(row, dict) or "lat" not in row or "lon" not in row:
+        return None
+    lat, lon = row.get("lat"), row.get("lon")
+    if isinstance(lat, bool) or isinstance(lon, bool):
+        return None
+    if not isinstance(lat, (int, float)) or not isinstance(lon, (int, float)):
+        return None
+    if not (math.isfinite(lat) and math.isfinite(lon)):
+        return None
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+        return None
+    return float(lat), float(lon)
+
+
+def _read_bundle_exposure_payload(
+    path: Path,
+) -> tuple[dict[str, Any], bytes, bytes, dict[tuple[str, str], tuple[float, float]]]:
+    with zipfile.ZipFile(path, mode="r") as zf:
+        names = set(zf.namelist())
+        if "manifest.json" not in names or "actions.csv" not in names:
+            raise ValueError(f"Bundle {path.name!r} missing manifest.json or actions.csv.")
+        manifest_bytes = zf.read("manifest.json")
+        actions_bytes = zf.read("actions.csv")
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
+        expected_hash = manifest.get("files", {}).get("actions.csv")
+        if expected_hash and hashlib.sha256(actions_bytes).hexdigest() != expected_hash:
+            raise ValueError(f"Bundle {path.name!r} actions.csv failed SHA-256 verification.")
+        centroids = _extract_bundle_centroids(zf)
+    return manifest, manifest_bytes, actions_bytes, centroids
+
+
+def _collect_bundle_event_sites(actions_bytes: bytes) -> dict[tuple[str, str], set[str]]:
+    event_sites: dict[tuple[str, str], set[str]] = {}
+    reader = csv.DictReader(io.StringIO(actions_bytes.decode("utf-8")))
+    for row in reader:
+        event_id = str(row.get("event_id") or "").strip()
+        if not event_id:
+            continue
+        panel_id = str(row.get("panel_id") or "default").strip() or "default"
+        site_id = str(row.get("site_id") or "").strip()
+        sites = event_sites.setdefault((panel_id, event_id), set())
+        if site_id:
+            sites.add(site_id)
+    return event_sites
+
+
+def _parse_and_verify_ledger_line(
+    line: str,
+    *,
+    line_num: int,
+    expected_prev_sha256: str | None,
+    has_prior: bool,
+) -> tuple[ExposureRecord, str | None]:
+    try:
+        rec = ExposureRecord.model_validate(json.loads(line))
+    except (json.JSONDecodeError, ValidationError, TypeError) as exc:
+        raise ExposureLedgerIntegrityError(
+            f"Corrupt exposure ledger JSON at line {line_num}: {exc}"
+        ) from exc
+
+    if rec.record_sha256 is not None:
+        actual = _compute_record_sha256(rec)
+        if actual != rec.record_sha256:
+            raise ExposureLedgerIntegrityError(
+                f"Tampered exposure record at line {line_num}: record_sha256 mismatch."
+            )
+    if not has_prior and rec.prev_record_sha256 is not None:
+        raise ExposureLedgerIntegrityError(
+            f"Broken exposure ledger chain at line {line_num}: unexpected prev_record_sha256 on first record."
+        )
+    if has_prior and (rec.prev_record_sha256 is not None or expected_prev_sha256 is not None):
+        if rec.prev_record_sha256 != expected_prev_sha256:
+            raise ExposureLedgerIntegrityError(
+                f"Broken exposure ledger chain at line {line_num}: prev_record_sha256 mismatch."
+            )
+    return rec, rec.record_sha256
+
+
 class DatasetExposureLedger:
     """Append-only JSONL ledger tracking dataset exposure across contract hashes."""
 
@@ -214,16 +336,71 @@ class DatasetExposureLedger:
         self.path = resolved
 
     def record(self, entry: ExposureRecord) -> ExposureRecord:
-        """Append one incident-exposure record without modifying prior lines."""
+        """Append one tamper-evident incident-exposure record without modifying prior lines."""
+        prior = self.read_records()
+        prev_hash = prior[-1].record_sha256 if prior else None
+        chained = entry.model_copy(update={"prev_record_sha256": prev_hash, "record_sha256": None})
+        stamped = chained.model_copy(update={"record_sha256": _compute_record_sha256(chained)})
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        line = canonical_json_dumps(entry.model_dump(mode="json")) + "\n"
+        line = canonical_json_dumps(stamped.model_dump(mode="json")) + "\n"
         with self.path.open("a", encoding="utf-8") as fp:
             fp.write(line)
-        return entry
+        return stamped
 
     def record_many(self, entries: Sequence[ExposureRecord]) -> list[ExposureRecord]:
         """Append multiple exposure records atomically in order."""
         return [self.record(entry) for entry in entries]
+
+    def record_from_bundle(
+        self,
+        bundle_path: Path | str,
+        *,
+        role: ExposureRole,
+        labels_accessed: bool = True,
+        notes: str = "",
+    ) -> list[ExposureRecord]:
+        """Record incident exposures automatically from a native or delayed-report zip bundle."""
+        path = Path(bundle_path).resolve()
+        manifest, manifest_bytes, actions_bytes, centroids = _read_bundle_exposure_payload(path)
+        study_id = str(manifest.get("study_id") or "").strip()
+        contract_digest = str(
+            manifest.get("spec_digest") or manifest.get("rule_digest") or ""
+        ).strip()
+        if not study_id or not contract_digest:
+            raise ValueError(
+                f"Bundle {path.name!r} manifest missing study_id or spec_digest/rule_digest."
+            )
+        event_sites = _collect_bundle_event_sites(actions_bytes)
+        if not event_sites:
+            raise ValueError(f"Bundle {path.name!r} actions.csv contains no events to record.")
+
+        run_id = f"bundle:{path.name}:{hashlib.sha256(manifest_bytes).hexdigest()[:12]}"
+        entries: list[ExposureRecord] = []
+        for (panel_id, event_id), sites in sorted(event_sites.items()):
+            centroid = centroids.get((panel_id, event_id))
+            sorted_sites = sorted(sites)
+            unit_digest = (
+                hashlib.sha256(canonical_json_dumps(sorted_sites).encode("utf-8")).hexdigest()
+                if sorted_sites
+                else None
+            )
+            entries.append(
+                ExposureRecord(
+                    study_id=study_id,
+                    contract_digest=contract_digest,
+                    run_id=run_id,
+                    incident_id=event_id,
+                    panel_id=panel_id,
+                    role=role,
+                    labels_accessed=labels_accessed,
+                    centroid_lat=round(centroid[0], 6) if centroid is not None else None,
+                    centroid_lon=round(centroid[1], 6) if centroid is not None else None,
+                    n_units=len(sorted_sites) if sorted_sites else None,
+                    unit_ids_digest=unit_digest,
+                    notes=notes,
+                )
+            )
+        return self.record_many(entries)
 
     def read_records(
         self,
@@ -231,17 +408,26 @@ class DatasetExposureLedger:
         incident_id: str | None = None,
         contract_digest: str | None = None,
     ) -> list[ExposureRecord]:
-        """Read exposure records in chronological order."""
+        """Read and integrity-verify exposure records in chronological order."""
         if not self.path.is_file():
             return []
         records: list[ExposureRecord] = []
+        norm_filter = _norm_id(incident_id) if incident_id is not None else None
+        prev_sha256: str | None = None
+        seen_any = False
         with self.path.open("r", encoding="utf-8") as fp:
-            for raw in fp:
+            for line_num, raw in enumerate(fp, start=1):
                 line = raw.strip()
                 if not line:
                     continue
-                rec = ExposureRecord.model_validate(json.loads(line))
-                if incident_id is not None and rec.incident_id != incident_id:
+                rec, prev_sha256 = _parse_and_verify_ledger_line(
+                    line,
+                    line_num=line_num,
+                    expected_prev_sha256=prev_sha256,
+                    has_prior=seen_any,
+                )
+                seen_any = True
+                if norm_filter is not None and _norm_id(rec.incident_id) != norm_filter:
                     continue
                 if contract_digest is not None and rec.contract_digest != contract_digest:
                     continue
@@ -254,9 +440,11 @@ class DatasetExposureLedger:
         *,
         proposed_study_id: str,
         proximity_buffer_m: float = 100.0,
+        require_existing_ledger: bool = False,
     ) -> CohortExposureReport:
         """Audit proposed incidents against ALL prior contracts in the ledger."""
         prior = self.read_records()
+        ledger_nonempty = bool(self.path.is_file() and len(prior) > 0)
         summaries: list[IncidentExposureSummary] = []
         untouched = 0
         features_only = 0
@@ -288,11 +476,17 @@ class DatasetExposureLedger:
                 )
             )
 
+        ledger_gate_ok = ledger_nonempty or not require_existing_ledger
+        missing_note = (
+            " Blocked because exposure ledger is missing or empty (require_existing_ledger=True)."
+            if not ledger_gate_ok
+            else ""
+        )
         disclaimer = (
             f"Local exposure ledger audited {len(candidates)} candidate incident(s) "
             f"across {len({r.contract_digest for r in prior})} prior contract(s) with "
             f"proximity_buffer_m={proximity_buffer_m:.1f}: {exposed} label-exposed, "
-            f"{features_only} features-only, {untouched} locally untouched. "
+            f"{features_only} features-only, {untouched} locally untouched.{missing_note} "
             "External unrecorded exposure outside this local ledger remains unknown."
         )
         return CohortExposureReport(
@@ -302,7 +496,8 @@ class DatasetExposureLedger:
             n_untouched_local=untouched,
             n_seen_features_only=features_only,
             n_exposed_labels=exposed,
-            confirmatory_eligible=(exposed == 0 and len(candidates) > 0),
+            confirmatory_eligible=(exposed == 0 and len(candidates) > 0 and ledger_gate_ok),
+            ledger_exists_and_nonempty=ledger_nonempty,
             history_disclaimer=disclaimer,
             incidents=tuple(summaries),
         )
@@ -313,14 +508,22 @@ class DatasetExposureLedger:
         *,
         proposed_study_id: str,
         proximity_buffer_m: float = 100.0,
+        require_existing_ledger: bool = False,
     ) -> CohortExposureReport:
         """Fail closed if any candidate incident or neighbor had prior label exposure."""
         report = self.audit_candidate_cohort(
             candidates,
             proposed_study_id=proposed_study_id,
             proximity_buffer_m=proximity_buffer_m,
+            require_existing_ledger=require_existing_ledger,
         )
         if not report.confirmatory_eligible:
+            if require_existing_ledger and not report.ledger_exists_and_nonempty:
+                raise ExposureContaminationError(
+                    f"Confirmatory cohort for {proposed_study_id!r} blocked: "
+                    f"exposure ledger {self.path.name!r} is missing or empty "
+                    "(require_existing_ledger=True)."
+                )
             exposed_ids = [
                 item.incident_id for item in report.incidents if item.status == "EXPOSED_LABELS"
             ]

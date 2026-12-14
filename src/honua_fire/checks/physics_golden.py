@@ -2,26 +2,24 @@
 
 Implements Plan v4 Section 3 (E6 Reference cases) and Section 6 (Physical and sensor controls):
 - Independently sourced USDA Forest Service Anderson (1982, GTR INT-122) reference fuel-model
-  table values for **six selected INT-122 cases (exploratory regression check)** at 5 mi/h
+  table values for six selected INT-122 cases (exploratory regression check) at 5 mi/h
   midflame wind, 8% dead fuel moisture, 100% live fuel moisture, 0% slope, with explicit
-  ``pint`` units, custom moisture percentages, and per-case tolerances frozen in an
-  ``EvaluationContract`` before scoring, cross-checked against USFS Behave C++ via
-  ``pyrothermel`` (MIT). A model NEVER serves as its own reference.
-- Transparent held-out fuel-model scope diagnostic (FM7, Anderson 1982 INT-122 p. 10)
-  published honestly even when it exceeds the 6-case exploratory tolerances.
-- Independent absolute Finney (1998, RMRS-RP-4 Eq. 13) length-to-breadth reference checks
-  evaluated in m/s before 4-cardinal (0, 90, 180, 270 deg) wind-rotation symmetry checks.
-- Paired clean and injected-fault challenges proving two orthogonal failure modes:
-  1. Injected speed-unit error (passing m/s directly as mi/h): passes rotational symmetry
-     yet FAILS Behave golden-value checks (~58–77% ROS error, >3x–10x outside tolerance).
-  2. Injected north-south upwind stencil error: passes point Behave golden-value checks
-     yet FAILS 4-cardinal wind-rotation symmetry.
+  ``pint`` units and per-case tolerances frozen in an ``EvaluationContract`` before scoring,
+  cross-checked against USFS Behave C++ via ``pyrothermel`` (MIT).
+- Transparent held-out fuel-model scope diagnostic (FM7, Anderson 1982 INT-122 p. 10).
+- Independent absolute Finney (1998, RMRS-RP-4 Eq. 13) length-to-breadth checks in m/s
+  before 4-cardinal (0, 90, 180, 270 deg) wind-rotation symmetry checks.
+- Paired clean and injected-fault challenges proving orthogonal fault detection:
+  1. Injected speed-unit error (m/s passed as mi/h): passes symmetry, FAILS golden values.
+  2. Injected north-south upwind stencil error: passes golden values, FAILS symmetry.
 """
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Callable
+from importlib import resources
 from typing import Any, Literal
 
 import numpy as np
@@ -51,20 +49,53 @@ UREG = pint.UnitRegistry()
 
 PhysicsFaultMode = Literal["none", "wind_speed_unit_mph", "ns_upwind_stencil"]
 
-
-ANDERSON_1982_MOISTURE_PCT: tuple[float, float, float, float, float] = (
-    8.0,
-    8.0,
-    8.0,
-    100.0,
-    100.0,
-)
-
-# Distinct Scott & Burgan (D2L2) moisture preset used exclusively by the 2D GR2 rotation
-# symmetry benchmark (kept strictly separate from the INT-122 8%/100% surface benchmark).
+ANDERSON_1982_MOISTURE_PCT: tuple[float, float, float, float, float] = (8.0, 8.0, 8.0, 100.0, 100.0)
 ROTATION_MOISTURE_PRESET: tuple[int, int] = (2, 2)
-
 E6_REFERENCE_SELECTION_RATIONALE = "six_selected_int122_cases_exploratory_regression"
+
+
+def _classify_moisture_mode(
+    *,
+    dead_moisture_class: int | None,
+    live_moisture_class: int | None,
+    custom_vals: tuple[float | None, ...],
+    context: str | None = None,
+) -> Literal["preset", "custom", "none"]:
+    """Validate moisture preset vs explicit percentage inputs and return active mode."""
+    has_preset = dead_moisture_class is not None or live_moisture_class is not None
+    has_custom = any(v is not None for v in custom_vals)
+    prefix = f"{context} cannot" if context else "Cannot"
+    if has_preset and has_custom:
+        raise ValueError(
+            f"{prefix} mix moisture preset classes with explicit *_pct moisture percentages."
+        )
+    if has_preset and (dead_moisture_class is None or live_moisture_class is None):
+        raise ValueError(
+            f"{context or 'Moisture scenario'} must set both dead_moisture_class and live_moisture_class."
+        )
+    if has_custom and any(v is None for v in custom_vals):
+        raise ValueError(
+            f"{context or 'Moisture scenario'} must set all five explicit *_pct moisture percentages."
+        )
+    if has_custom:
+        return "custom"
+    if has_preset:
+        return "preset"
+    return "none"
+
+
+def _assert_mapping_close(
+    mapping: dict[str, Any],
+    key: str,
+    expected: float,
+    message: str,
+    *,
+    abs_tol: float = 1e-7,
+) -> None:
+    if key in mapping and not math.isclose(
+        float(mapping[key]), expected, rel_tol=0.0, abs_tol=abs_tol
+    ):
+        raise ValueError(message)
 
 
 class GoldenReferenceCase(BaseModel):
@@ -92,37 +123,24 @@ class GoldenReferenceCase(BaseModel):
 
     @model_validator(mode="after")
     def _validate_moisture_and_tolerances(self) -> GoldenReferenceCase:
-        has_preset = (
-            self.dead_moisture_class is not None or self.live_moisture_class is not None
+        mode = _classify_moisture_mode(
+            dead_moisture_class=self.dead_moisture_class,
+            live_moisture_class=self.live_moisture_class,
+            custom_vals=(
+                self.dead_1h_pct,
+                self.dead_10h_pct,
+                self.dead_100h_pct,
+                self.live_herb_pct,
+                self.live_woody_pct,
+            ),
+            context=f"Reference '{self.case_id}'",
         )
-        custom_vals = (
-            self.dead_1h_pct,
-            self.dead_10h_pct,
-            self.dead_100h_pct,
-            self.live_herb_pct,
-            self.live_woody_pct,
-        )
-        has_custom = any(v is not None for v in custom_vals)
-        if has_preset and has_custom:
-            raise ValueError(
-                f"Reference '{self.case_id}' cannot mix moisture preset classes with explicit *_pct percentages."
-            )
-        if not has_preset and not has_custom:
+        if mode == "none":
             raise ValueError(
                 f"Reference '{self.case_id}' must specify either a moisture preset or all five *_pct percentages."
             )
-        if has_preset and (self.dead_moisture_class is None or self.live_moisture_class is None):
-            raise ValueError(
-                f"Reference '{self.case_id}' must set both dead_moisture_class and live_moisture_class."
-            )
-        if has_custom and any(v is None for v in custom_vals):
-            raise ValueError(
-                f"Reference '{self.case_id}' must set all five explicit *_pct moisture percentages."
-            )
         if self.ros_rel_tol <= 0.0 or self.flame_length_rel_tol <= 0.0:
-            raise ValueError(
-                f"Reference '{self.case_id}' tolerances must be strictly positive."
-            )
+            raise ValueError(f"Reference '{self.case_id}' tolerances must be strictly positive.")
         return self
 
     @property
@@ -179,14 +197,13 @@ class GoldenReferenceCase(BaseModel):
         """Reconstruct and validate a GoldenReferenceCase from its canonical contract payload."""
         if not isinstance(raw, dict):
             raise ValueError("GoldenReferenceCase contract spec must be a mapping.")
-        cond = raw.get("conditions")
-        exp = raw.get("expected")
-        tol = raw.get("tolerances")
-        if not isinstance(cond, dict) or not isinstance(exp, dict) or not isinstance(tol, dict):
+        cond, exp, tol = raw.get("conditions"), raw.get("expected"), raw.get("tolerances")
+        if not all(isinstance(part, dict) for part in (cond, exp, tol)):
             raise ValueError(
                 f"GoldenReferenceCase contract spec '{raw.get('case_id', '<unknown>')}' "
                 "must contain 'conditions', 'expected', and 'tolerances' mappings."
             )
+        assert isinstance(cond, dict) and isinstance(exp, dict) and isinstance(tol, dict)
         case = cls(
             case_id=str(raw["case_id"]),
             source_citation=str(raw["source_citation"]),
@@ -206,181 +223,25 @@ class GoldenReferenceCase(BaseModel):
             flame_length_rel_tol=float(tol["flame_length_rel_tol"]),
             tolerance_note=str(raw.get("tolerance_note", "")),
         )
-        if "midflame_wind_mps" in cond and not math.isclose(
-            float(cond["midflame_wind_mps"]),
+        _assert_mapping_close(
+            cond,
+            "midflame_wind_mps",
             round(case.midflame_wind_mps, 8),
-            rel_tol=0.0,
-            abs_tol=1e-7,
-        ):
-            raise ValueError(
-                f"Contract spec '{case.case_id}' has inconsistent midflame_wind_mps."
-            )
-        if "ros_mps" in exp and not math.isclose(
-            float(exp["ros_mps"]),
+            f"Contract spec '{case.case_id}' has inconsistent midflame_wind_mps.",
+        )
+        _assert_mapping_close(
+            exp,
+            "ros_mps",
             round(case.expected_ros_mps, 8),
-            rel_tol=0.0,
-            abs_tol=1e-7,
-        ):
-            raise ValueError(f"Contract spec '{case.case_id}' has inconsistent expected.ros_mps.")
-        if "flame_length_m" in exp and not math.isclose(
-            float(exp["flame_length_m"]),
+            f"Contract spec '{case.case_id}' has inconsistent expected.ros_mps.",
+        )
+        _assert_mapping_close(
+            exp,
+            "flame_length_m",
             round(case.expected_flame_length_m, 8),
-            rel_tol=0.0,
-            abs_tol=1e-7,
-        ):
-            raise ValueError(
-                f"Contract spec '{case.case_id}' has inconsistent expected.flame_length_m."
-            )
+            f"Contract spec '{case.case_id}' has inconsistent expected.flame_length_m.",
+        )
         return case
-
-
-# Six selected INT-122 cases (exploratory regression check) from Anderson (1982),
-# "Aids to Determining Fuel Models for Estimating Fire Behavior", USDA FS General
-# Technical Report INT-122 (pp. 4-13), evaluated at the published benchmark conditions:
-# 5 mi/h effective midflame wind, 8% dead fuel moisture (1h/10h/100h), 100% live fuel
-# moisture (herbaceous/woody), and 0% flat slope.
-#
-# Tolerance note: INT-122 establishes the historical printed targets (rounded to integers
-# or 1 decimal place from 1976 Albini fire-behavior nomograms / FORTRAN runs), NOT the
-# project's acceptance limits. The per-case tolerances (6-22% ROS, 6-8% flame length) and
-# 15% aggregate margin are exploratory regression tolerances chosen to accommodate
-# 1976-vs-modern Behave C++ formulation differences while still catching mph-vs-m/s
-# wind-speed unit errors (~58-77% ROS error, 3x-12x outside every per-case tolerance).
-BEHAVE_GOLDEN_REFERENCES: tuple[GoldenReferenceCase, ...] = (
-    GoldenReferenceCase(
-        case_id="anderson1982_fm1_int122",
-        source_citation="Anderson (1982, USDA FS GTR INT-122, p. 4) Model 1 (Short grass) @ 5 mph, 8% dead, 100% live, 0% slope",
-        fuel_model="1",
-        dead_1h_pct=8.0,
-        dead_10h_pct=8.0,
-        dead_100h_pct=8.0,
-        live_herb_pct=100.0,
-        live_woody_pct=100.0,
-        midflame_wind_mph=5.0,
-        slope_deg=0.0,
-        expected_ros_ch_per_h=78.0,
-        expected_flame_length_ft=4.0,
-        ros_rel_tol=0.06,
-        flame_length_rel_tol=0.06,
-        tolerance_note="INT-122 integer table (78 ch/h, 4 ft) vs Behave C++ (81.08 ch/h, 4.14 ft; ~4% diff); mph bug gives ~77% error.",
-    ),
-    GoldenReferenceCase(
-        case_id="anderson1982_fm2_int122",
-        source_citation="Anderson (1982, USDA FS GTR INT-122, p. 5) Model 2 (Timber grass) @ 5 mph, 8% dead, 100% live, 0% slope",
-        fuel_model="2",
-        dead_1h_pct=8.0,
-        dead_10h_pct=8.0,
-        dead_100h_pct=8.0,
-        live_herb_pct=100.0,
-        live_woody_pct=100.0,
-        midflame_wind_mph=5.0,
-        slope_deg=0.0,
-        expected_ros_ch_per_h=35.0,
-        expected_flame_length_ft=6.0,
-        ros_rel_tol=0.10,
-        flame_length_rel_tol=0.06,
-        tolerance_note="INT-122 integer table (35 ch/h, 6 ft) vs Behave C++ (32.50 ch/h, 5.94 ft; ~7.1% ROS diff from live-herb weighting); mph bug gives ~74% error.",
-    ),
-    GoldenReferenceCase(
-        case_id="anderson1982_fm4_int122",
-        source_citation="Anderson (1982, USDA FS GTR INT-122, p. 7) Model 4 (Chaparral) @ 5 mph, 8% dead, 100% live, 0% slope",
-        fuel_model="4",
-        dead_1h_pct=8.0,
-        dead_10h_pct=8.0,
-        dead_100h_pct=8.0,
-        live_herb_pct=100.0,
-        live_woody_pct=100.0,
-        midflame_wind_mph=5.0,
-        slope_deg=0.0,
-        expected_ros_ch_per_h=75.0,
-        expected_flame_length_ft=19.0,
-        ros_rel_tol=0.06,
-        flame_length_rel_tol=0.06,
-        tolerance_note="INT-122 integer table (75 ch/h, 19 ft) vs Behave C++ (71.41 ch/h, 18.67 ft; ~4.8% ROS diff); mph bug gives ~66% error.",
-    ),
-    GoldenReferenceCase(
-        case_id="anderson1982_fm5_int122",
-        source_citation="Anderson (1982, USDA FS GTR INT-122, p. 8) Model 5 (Brush) @ 5 mph, 8% dead, 100% live, 0% slope",
-        fuel_model="5",
-        dead_1h_pct=8.0,
-        dead_10h_pct=8.0,
-        dead_100h_pct=8.0,
-        live_herb_pct=100.0,
-        live_woody_pct=100.0,
-        midflame_wind_mph=5.0,
-        slope_deg=0.0,
-        expected_ros_ch_per_h=18.0,
-        expected_flame_length_ft=4.0,
-        ros_rel_tol=0.22,
-        flame_length_rel_tol=0.08,
-        tolerance_note="INT-122 integer table (18 ch/h, 4 ft) vs Behave C++ (14.49 ch/h, 3.80 ft; ~19.5% ROS diff due to high live-woody/dead-1h ratio under 1976 vs modern live-extinction weighting); mph bug gives ~71% error (>3x tolerance).",
-    ),
-    GoldenReferenceCase(
-        case_id="anderson1982_fm8_int122",
-        source_citation="Anderson (1982, USDA FS GTR INT-122, p. 11) Model 8 (Closed timber litter) @ 5 mph, 8% dead, 100% live, 0% slope",
-        fuel_model="8",
-        dead_1h_pct=8.0,
-        dead_10h_pct=8.0,
-        dead_100h_pct=8.0,
-        live_herb_pct=100.0,
-        live_woody_pct=100.0,
-        midflame_wind_mph=5.0,
-        slope_deg=0.0,
-        expected_ros_ch_per_h=1.6,
-        expected_flame_length_ft=1.0,
-        ros_rel_tol=0.12,
-        flame_length_rel_tol=0.06,
-        tolerance_note="INT-122 1-decimal table (1.6 ch/h, 1.0 ft; +/-3.1% quantization alone) vs Behave C++ (1.75 ch/h, 0.99 ft; ~9.5% ROS diff); mph bug gives ~58% error (~5x tolerance).",
-    ),
-    GoldenReferenceCase(
-        case_id="anderson1982_fm10_int122",
-        source_citation="Anderson (1982, USDA FS GTR INT-122, p. 13) Model 10 (Timber litter/understory) @ 5 mph, 8% dead, 100% live, 0% slope",
-        fuel_model="10",
-        dead_1h_pct=8.0,
-        dead_10h_pct=8.0,
-        dead_100h_pct=8.0,
-        live_herb_pct=100.0,
-        live_woody_pct=100.0,
-        midflame_wind_mph=5.0,
-        slope_deg=0.0,
-        expected_ros_ch_per_h=7.9,
-        expected_flame_length_ft=4.8,
-        ros_rel_tol=0.06,
-        flame_length_rel_tol=0.06,
-        tolerance_note="INT-122 1-decimal table (7.9 ch/h, 4.8 ft) vs Behave C++ (7.86 ch/h, 4.83 ft; <1% diff); mph bug gives ~62% error (>10x tolerance).",
-    ),
-)
-
-# Transparent held-out fuel-model scope diagnostic (Anderson 1982, INT-122 p. 10, shrub group).
-# Evaluated under identical benchmark conditions (5 mi/h, 8% dead, 100% live, 0% slope) and
-# published honestly even though pyrothermel diverges by +30.61% ROS / +11.63% flame length,
-# exceeding the widest selected 6-case tolerances (22% ROS / 8% flame length).
-BEHAVE_HELD_OUT_DIAGNOSTIC_REFERENCES: tuple[GoldenReferenceCase, ...] = (
-    GoldenReferenceCase(
-        case_id="anderson1982_fm7_int122_held_out",
-        source_citation=(
-            "Anderson (1982, USDA FS GTR INT-122, p. 10) Model 7 (Southern rough) "
-            "@ 5 mph, 8% dead, 100% live, 0% slope [held-out diagnostic]"
-        ),
-        fuel_model="7",
-        dead_1h_pct=8.0,
-        dead_10h_pct=8.0,
-        dead_100h_pct=8.0,
-        live_herb_pct=100.0,
-        live_woody_pct=100.0,
-        midflame_wind_mph=5.0,
-        slope_deg=0.0,
-        expected_ros_ch_per_h=20.0,
-        expected_flame_length_ft=5.0,
-        ros_rel_tol=0.22,
-        flame_length_rel_tol=0.08,
-        tolerance_note=(
-            "Held-out INT-122 shrub-group diagnostic: INT-122 p. 10 reports 20 ch/h, 5 ft vs "
-            "Behave C++ 26.12 ch/h, 5.58 ft (+30.61% ROS / +11.63% FL), exceeding the widest "
-            "6-case exploratory tolerances (22% ROS / 8% FL)."
-        ),
-    ),
-)
 
 
 class FinneyLBReferenceCase(BaseModel):
@@ -417,45 +278,37 @@ class FinneyLBReferenceCase(BaseModel):
         )
 
 
-# Independent absolute evaluations of Finney (1998, RMRS-RP-4 Eq. 13, p. 7):
-#   LB(U) = clip(0.936 * exp(0.2566 * U) + 0.461 * exp(-0.1548 * U) - 0.397, 1.0, 8.0)
-# where U is effective midflame windspeed in m/s (NOT mi/h).
-FINNEY_EQ13_LB_REFERENCES: tuple[FinneyLBReferenceCase, ...] = (
-    FinneyLBReferenceCase(
-        case_id="finney_eq13_calm_0mps",
-        midflame_wind_mps=0.0,
-        expected_lb=1.0,
-        abs_tol=1e-9,
-        note="Calm wind U = 0 m/s produces circular fire LB = 1.0.",
-    ),
-    FinneyLBReferenceCase(
-        case_id="finney_eq13_5mph_2p2352mps",
-        midflame_wind_mps=2.2352,
-        expected_lb=1.590151,
-        abs_tol=1e-5,
-        note="Flat-grid test wind U = 2.2352 m/s (5 mi/h) yields LB = 1.59015 (not 3.19217 from mph bug).",
-    ),
-    FinneyLBReferenceCase(
-        case_id="finney_eq13_5p0mps",
-        midflame_wind_mps=5.0,
-        expected_lb=3.192166,
-        abs_tol=1e-5,
-        note="Moderate wind U = 5.0 m/s yields LB = 3.19217.",
-    ),
-    FinneyLBReferenceCase(
-        case_id="finney_eq13_10p0mps_cap",
-        midflame_wind_mps=10.0,
-        expected_lb=8.0,
-        abs_tol=1e-9,
-        note="High wind U = 10.0 m/s hits the stability cap LB = 8.0.",
-    ),
-)
+def _load_static_reference_tables() -> tuple[
+    tuple[GoldenReferenceCase, ...],
+    tuple[GoldenReferenceCase, ...],
+    tuple[FinneyLBReferenceCase, ...],
+]:
+    """Load pinned Anderson (1982) GTR INT-122 and Finney (1998) Eq. 13 reference tables."""
+    payload = json.loads(
+        resources.files("honua_fire.checks")
+        .joinpath("anderson1982_golden_cases.json")
+        .read_text(encoding="utf-8")
+    )
+    golden = tuple(GoldenReferenceCase.model_validate(c) for c in payload["behave_golden_references"])
+    held_out = tuple(
+        GoldenReferenceCase.model_validate(c)
+        for c in payload["behave_held_out_diagnostic_references"]
+    )
+    finney_lb = tuple(
+        FinneyLBReferenceCase.model_validate(c) for c in payload["finney_eq13_lb_references"]
+    )
+    return golden, held_out, finney_lb
+
+
+(
+    BEHAVE_GOLDEN_REFERENCES,
+    BEHAVE_HELD_OUT_DIAGNOSTIC_REFERENCES,
+    FINNEY_EQ13_LB_REFERENCES,
+) = _load_static_reference_tables()
 
 
 def _resolve_fuel_model(code: str) -> pyrothermel.FuelModel:
-    if code.isdigit():
-        return pyrothermel.FuelModel.from_existing(int(code))
-    return pyrothermel.FuelModel.from_existing(code)
+    return pyrothermel.FuelModel.from_existing(int(code) if code.isdigit() else code)
 
 
 def _resolve_moisture_scenario(
@@ -468,45 +321,21 @@ def _resolve_moisture_scenario(
     live_herb_pct: float | None,
     live_woody_pct: float | None,
 ) -> pyrothermel.MoistureScenario:
-    """Resolve moisture scenario cleanly: either a preset OR complete explicit percentages.
-
-    Rejects mixed preset + explicit percentage inputs (RH-13) and partial specifications.
-    When neither preset nor explicit percentages are provided (omitted or all None), uses the
-    single documented Anderson (1982) INT-122 default (8/8/8/100/100%).
-    """
-    has_preset = (dead_moisture_class is not None) or (live_moisture_class is not None)
+    """Resolve moisture scenario: preset, complete explicit percentages, or INT-122 default."""
     custom_vals = (dead_1h_pct, dead_10h_pct, dead_100h_pct, live_herb_pct, live_woody_pct)
-    has_custom = any(v is not None for v in custom_vals)
-
-    if has_preset and has_custom:
-        raise ValueError(
-            "Cannot mix moisture preset classes (dead_moisture_class/live_moisture_class) "
-            "with explicit *_pct moisture percentages. Provide either a preset OR all five *_pct values."
+    mode = _classify_moisture_mode(
+        dead_moisture_class=dead_moisture_class,
+        live_moisture_class=live_moisture_class,
+        custom_vals=custom_vals,
+    )
+    if mode == "custom":
+        return pyrothermel.MoistureScenario(*(float(v) / 100.0 for v in custom_vals))  # type: ignore[arg-type]
+    if mode == "preset":
+        return pyrothermel.MoistureScenario.from_existing(
+            dead_moisture_class,  # type: ignore[arg-type]
+            live_moisture_class,  # type: ignore[arg-type]
         )
-    if has_custom:
-        if any(v is None for v in custom_vals):
-            raise ValueError(
-                "When specifying custom moisture percentages, all five of "
-                "dead_1h_pct, dead_10h_pct, dead_100h_pct, live_herb_pct, live_woody_pct must be set."
-            )
-        return pyrothermel.MoistureScenario(
-            float(dead_1h_pct) / 100.0,  # type: ignore[arg-type]
-            float(dead_10h_pct) / 100.0,  # type: ignore[arg-type]
-            float(dead_100h_pct) / 100.0,  # type: ignore[arg-type]
-            float(live_herb_pct) / 100.0,  # type: ignore[arg-type]
-            float(live_woody_pct) / 100.0,  # type: ignore[arg-type]
-        )
-    if has_preset:
-        if dead_moisture_class is None or live_moisture_class is None:
-            raise ValueError(
-                "Provide both dead_moisture_class and live_moisture_class when using a moisture preset."
-            )
-        return pyrothermel.MoistureScenario.from_existing(dead_moisture_class, live_moisture_class)
-
-    # Single consistent default for both omitted args and explicit (None, None):
-    # Anderson (1982) INT-122 standard 8% dead / 100% live moisture scenario.
-    d1, d10, d100, lh, lw = ANDERSON_1982_MOISTURE_PCT
-    return pyrothermel.MoistureScenario(d1 / 100.0, d10 / 100.0, d100 / 100.0, lh / 100.0, lw / 100.0)
+    return pyrothermel.MoistureScenario(*(v / 100.0 for v in ANDERSON_1982_MOISTURE_PCT))
 
 
 def evaluate_behave_surface_point(
@@ -523,18 +352,7 @@ def evaluate_behave_surface_point(
     slope_deg: float = 0.0,
     fault: PhysicsFaultMode = "none",
 ) -> dict[str, float]:
-    """Compute surface fire ROS (m/s) and flame length (m) using USFS Behave via pyrothermel.
-
-    Accepts either a validated Scott & Burgan moisture preset (``dead_moisture_class`` +
-    ``live_moisture_class``) OR complete explicit moisture percentages (``dead_1h_pct``,
-    ``dead_10h_pct``, ``dead_100h_pct``, ``live_herb_pct``, ``live_woody_pct``). Mixing
-    presets with explicit percentages raises ``ValueError``. When all moisture arguments are
-    omitted or ``None``, consistently uses the Anderson (1982) INT-122 8%/100% scenario.
-
-    Uses ``pint`` for explicit SI <-> USFS unit conversions.
-    When ``fault='wind_speed_unit_mph'``, injects the classic unit bug of passing raw
-    m/s numbers directly into a mi/h wind input (without converting 1 m/s = 2.23694 mi/h).
-    """
+    """Compute surface fire ROS (m/s) and flame length (m) using USFS Behave via pyrothermel."""
     fm = _resolve_fuel_model(fuel_model)
     ms = _resolve_moisture_scenario(
         dead_moisture_class=dead_moisture_class,
@@ -547,49 +365,29 @@ def evaluate_behave_surface_point(
     )
 
     if fault == "wind_speed_unit_mph":
-        # Injected bug: feeds raw m/s magnitude directly into us_standard mi/h input!
         wind_mph_buggy = float(midflame_wind_mps)
-        run = pyrothermel.PyrothermelRun(
-            fm,
-            ms,
-            wind_speed=wind_mph_buggy,
-            slope=slope_deg,
-            units_preset="us_standard",
-        )
-        out = run.run_surface_fire_in_direction_of_max_spread()
-        ros_mps = float((out["spread_rate"] * UREG("chain / hour")).to("m / s").magnitude)
-        fl_m = float((out["flame_length"] * UREG("ft")).to("m").magnitude)
+        out = pyrothermel.PyrothermelRun(
+            fm, ms, wind_speed=wind_mph_buggy, slope=slope_deg, units_preset="us_standard"
+        ).run_surface_fire_in_direction_of_max_spread()
         return {
-            "ros_mps": ros_mps,
-            "flame_length_m": fl_m,
+            "ros_mps": float((out["spread_rate"] * UREG("chain / hour")).to("m / s").magnitude),
+            "flame_length_m": float((out["flame_length"] * UREG("ft")).to("m").magnitude),
             "wind_input_mph_effective": wind_mph_buggy,
         }
 
-    # Clean path: explicit pint unit conversion from m/s -> km/h for pyrothermel metric preset
     wind_kmh = float((midflame_wind_mps * UREG("m / s")).to("km / hour").magnitude)
-    run = pyrothermel.PyrothermelRun(
-        fm,
-        ms,
-        wind_speed=wind_kmh,
-        slope=slope_deg,
-        units_preset="metric",
-    )
-    out = run.run_surface_fire_in_direction_of_max_spread()
-    ros_mps = float((out["spread_rate"] * UREG("km / hour")).to("m / s").magnitude)
-    fl_m = float(out["flame_length"])
+    out = pyrothermel.PyrothermelRun(
+        fm, ms, wind_speed=wind_kmh, slope=slope_deg, units_preset="metric"
+    ).run_surface_fire_in_direction_of_max_spread()
     return {
-        "ros_mps": ros_mps,
-        "flame_length_m": fl_m,
+        "ros_mps": float((out["spread_rate"] * UREG("km / hour")).to("m / s").magnitude),
+        "flame_length_m": float(out["flame_length"]),
         "wind_input_kmh": wind_kmh,
     }
 
 
 def anderson_length_to_breadth(midflame_wind_mps: float) -> float:
-    """Finney (1998, RMRS-RP-4 Eq. 13, p. 7) elliptical fire length-to-breadth ratio LB(U_mps).
-
-    Finney Eq. 13 takes effective midflame windspeed ``U`` in **m/s** (not mi/h),
-    capped at 8.0 for numerical stability.
-    """
+    """Finney (1998, RMRS-RP-4 Eq. 13, p. 7) elliptical fire length-to-breadth ratio LB(U_mps)."""
     u_mps = float(midflame_wind_mps)
     if u_mps < 0.0:
         raise ValueError(f"midflame_wind_mps must be non-negative, got {u_mps}.")
@@ -649,7 +447,7 @@ def check_finney_length_to_breadth(
     lb_fn: Callable[[float], float] = anderson_length_to_breadth,
 ) -> FinneyLengthToBreadthCheckResult:
     """Verify Finney (1998, RMRS-RP-4 Eq. 13) absolute L/B values in m/s before symmetry checks."""
-    if len(references) == 0:
+    if not references:
         return FinneyLengthToBreadthCheckResult(
             status=CheckStatus.FAIL,
             n_cases=0,
@@ -677,9 +475,8 @@ def check_finney_length_to_breadth(
             )
         )
     n_passed = sum(1 for c in outcomes if c.passed)
-    all_passed = n_passed == len(outcomes)
     return FinneyLengthToBreadthCheckResult(
-        status=CheckStatus.PASS if all_passed else CheckStatus.FAIL,
+        status=CheckStatus.PASS if n_passed == len(outcomes) else CheckStatus.FAIL,
         n_cases=len(outcomes),
         n_passed=n_passed,
         max_abs_error=max_err,
@@ -703,20 +500,7 @@ def simulate_symmetric_spread_2d(
     duration_s: float = 360.0,
     fault: PhysicsFaultMode = "none",
 ) -> dict[str, np.ndarray | float]:
-    """Deterministic 2D upwind advection-propagation spread on a symmetric flat grid.
-
-    Uses the explicit Scott & Burgan rotation moisture preset (default D2L2) rather than
-    implicit moisture defaults, and evaluates Finney (1998) Eq. 13 directly in m/s.
-
-    Grid convention:
-    - Axis 0 (row ``i``) increases southward (row 0 = north, row N-1 = south).
-    - Axis 1 (col ``j``) increases eastward (col 0 = west, col N-1 = east).
-    - ``wind_direction_deg`` is the direction the wind blows TOWARD (0=North, 90=East,
-      180=South, 270=West).
-    - Under ``fault='ns_upwind_stencil'``, reverses the north-south (row) upwind
-      derivative sign (a classic GDAL bottom-up / row-index sign bug) while leaving
-      point head-fire ROS unchanged.
-    """
+    """Deterministic 2D upwind advection-propagation spread on a symmetric flat grid."""
     if grid_size % 2 == 0:
         raise ValueError("grid_size must be odd for exact center symmetry.")
 
@@ -734,31 +518,24 @@ def simulate_symmetric_spread_2d(
         else float((midflame_wind_mps * UREG("mi / hour")).to("m / s").magnitude)
     )
     lb = anderson_length_to_breadth(eff_wind_mps)
-    # Decompose elliptical spread into isotropic backing/flank speed + windward drift
     ecc = float(np.sqrt(max(1.0 - 1.0 / (lb * lb), 0.0)))
     ros_iso = ros_head * (1.0 - 0.5 * ecc)
     ros_adv = ros_head - ros_iso
 
-    # Direction vector in (row_south, col_east) coordinates:
-    # 0 deg (North) -> (-1, 0), 90 deg (East) -> (0, +1), 180 deg (South) -> (+1, 0), 270 deg (West) -> (0, -1)
     rad = np.deg2rad(wind_direction_deg)
     v_row = float(-np.cos(rad) * ros_adv)
     v_col = float(np.sin(rad) * ros_adv)
+    v_row_eff = -v_row if fault == "ns_upwind_stencil" else v_row
 
-    # Signed-distance level-set phi (phi <= 0 inside burned area)
     center = grid_size // 2
     yy, xx = np.mgrid[0:grid_size, 0:grid_size]
-    dist_m = np.hypot((yy - center) * cell_size_m, (xx - center) * cell_size_m)
-    init_radius_m = 2.5 * cell_size_m
-    phi = dist_m - init_radius_m
+    phi = np.hypot((yy - center) * cell_size_m, (xx - center) * cell_size_m) - 2.5 * cell_size_m
 
-    max_speed = max(ros_head, 1e-4)
-    dt = 0.25 * cell_size_m / max_speed
-    n_steps = max(1, int(np.ceil(duration_s / dt)))
+    dt_est = 0.25 * cell_size_m / max(ros_head, 1e-4)
+    n_steps = max(1, int(np.ceil(duration_s / dt_est)))
     dt = duration_s / n_steps
 
     for _ in range(n_steps):
-        # Forward and backward differences with zero-gradient Neumann boundaries
         d_row_bwd = np.zeros_like(phi)
         d_row_fwd = np.zeros_like(phi)
         d_col_bwd = np.zeros_like(phi)
@@ -769,31 +546,14 @@ def simulate_symmetric_spread_2d(
         d_col_bwd[:, 1:] = (phi[:, 1:] - phi[:, :-1]) / cell_size_m
         d_col_fwd[:, :-1] = (phi[:, 1:] - phi[:, :-1]) / cell_size_m
 
-        # Godunov upwind gradient magnitude for isotropic expansion (-ros_iso * |grad phi|)
-        grad_sq = (
+        grad_mag = np.sqrt(
             np.maximum(d_row_bwd, 0.0) ** 2
             + np.minimum(d_row_fwd, 0.0) ** 2
             + np.maximum(d_col_bwd, 0.0) ** 2
             + np.minimum(d_col_fwd, 0.0) ** 2
         )
-        grad_mag = np.sqrt(grad_sq)
-
-        # Upwind advection for windward drift (v_row * dphi/drow + v_col * dphi/dcol)
-        if fault == "ns_upwind_stencil":
-            # Injected N-S stencil sign bug: flips v_row direction on the N-S axis!
-            v_row_eff = -v_row
-        else:
-            v_row_eff = v_row
-
-        adv_row = (
-            np.maximum(v_row_eff, 0.0) * d_row_bwd
-            + np.minimum(v_row_eff, 0.0) * d_row_fwd
-        )
-        adv_col = (
-            np.maximum(v_col, 0.0) * d_col_bwd
-            + np.minimum(v_col, 0.0) * d_col_fwd
-        )
-
+        adv_row = np.maximum(v_row_eff, 0.0) * d_row_bwd + np.minimum(v_row_eff, 0.0) * d_row_fwd
+        adv_col = np.maximum(v_col, 0.0) * d_col_bwd + np.minimum(v_col, 0.0) * d_col_fwd
         phi = phi - dt * (ros_iso * grad_mag + adv_row + adv_col)
 
     burned = phi <= 0.0
@@ -869,11 +629,8 @@ def check_behave_golden_values(
     evaluator: Callable[..., dict[str, float]] = evaluate_behave_surface_point,
     fault: PhysicsFaultMode = "none",
 ) -> GoldenPhysicsCheckResult:
-    """Validate candidate surface-fire physics against selected INT-122 reference cases.
-
-    Fails closed on an empty reference set (0/0 never passes).
-    """
-    if len(references) == 0:
+    """Validate candidate surface-fire physics against selected INT-122 reference cases."""
+    if not references:
         return GoldenPhysicsCheckResult(
             status=CheckStatus.FAIL,
             fault_mode=fault,
@@ -909,9 +666,7 @@ def check_behave_golden_values(
         obs_fl = float(obs["flame_length_m"])
         ros_signed = (obs_ros - ref.expected_ros_mps) / max(ref.expected_ros_mps, 1e-12)
         fl_signed = (obs_fl - ref.expected_flame_length_m) / max(ref.expected_flame_length_m, 1e-12)
-        ros_err = abs(ros_signed)
-        fl_err = abs(fl_signed)
-        passed = (ros_err <= ref.ros_rel_tol) and (fl_err <= ref.flame_length_rel_tol)
+        ros_err, fl_err = abs(ros_signed), abs(fl_signed)
         max_ros_err = max(max_ros_err, ros_err)
         max_fl_err = max(max_fl_err, fl_err)
         outcomes.append(
@@ -929,27 +684,24 @@ def check_behave_golden_values(
                 flame_length_rel_error=fl_err,
                 flame_length_signed_rel_error=fl_signed,
                 flame_length_rel_tol=ref.flame_length_rel_tol,
-                passed=passed,
+                passed=(ros_err <= ref.ros_rel_tol) and (fl_err <= ref.flame_length_rel_tol),
             )
         )
 
     n_passed = sum(1 for c in outcomes if c.passed)
-    all_passed = n_passed == len(outcomes)
-    status = CheckStatus.PASS if all_passed else CheckStatus.FAIL
-    summary = (
-        f"Behave golden-value check ({fault}; six selected INT-122 cases exploratory regression): "
-        f"{n_passed}/{len(outcomes)} passed "
-        f"(max ROS rel err={100.0 * max_ros_err:.2f}%, max FL rel err={100.0 * max_fl_err:.2f}%)."
-    )
     return GoldenPhysicsCheckResult(
-        status=status,
+        status=CheckStatus.PASS if n_passed == len(outcomes) else CheckStatus.FAIL,
         fault_mode=fault,
         n_cases=len(outcomes),
         n_passed=n_passed,
         max_ros_rel_error=max_ros_err,
         max_flame_length_rel_error=max_fl_err,
         cases=outcomes,
-        summary=summary,
+        summary=(
+            f"Behave golden-value check ({fault}; six selected INT-122 cases exploratory regression): "
+            f"{n_passed}/{len(outcomes)} passed "
+            f"(max ROS rel err={100.0 * max_ros_err:.2f}%, max FL rel err={100.0 * max_fl_err:.2f}%)."
+        ),
     )
 
 
@@ -960,7 +712,7 @@ def check_behave_held_out_diagnostics(
     fault: PhysicsFaultMode = "none",
 ) -> GoldenPhysicsCheckResult:
     """Evaluate held-out INT-122 fuel-model diagnostics (e.g. FM7) and publish honestly even on failure."""
-    if len(references) == 0:
+    if not references:
         return GoldenPhysicsCheckResult(
             status=CheckStatus.NOT_APPLICABLE,
             fault_mode=fault,
@@ -990,8 +742,7 @@ def check_behave_held_out_diagnostics(
 def _active_golden_references() -> tuple[GoldenReferenceCase, ...]:
     """Return active default golden references (honoring kwdefault patches in verification probes)."""
     kwdefaults = check_behave_golden_values.__kwdefaults__ or {}
-    refs = kwdefaults.get("references", BEHAVE_GOLDEN_REFERENCES)
-    return tuple(refs)
+    return tuple(kwdefaults.get("references", BEHAVE_GOLDEN_REFERENCES))
 
 
 class E6RotationSpec(BaseModel):
@@ -1014,26 +765,20 @@ class E6RotationSpec(BaseModel):
 
     @model_validator(mode="after")
     def _validate_rotation_spec(self) -> E6RotationSpec:
-        if self.midflame_wind_mps < 0.0:
-            raise ValueError("rotation.midflame_wind_mps must be non-negative.")
-        if self.grid_size < 3 or self.grid_size % 2 == 0:
-            raise ValueError("rotation.grid_size must be an odd integer >= 3.")
-        if self.cell_size_m <= 0.0:
-            raise ValueError("rotation.cell_size_m must be strictly positive.")
-        if self.duration_s <= 0.0:
-            raise ValueError("rotation.duration_s must be strictly positive.")
-        if self.phi_atol < 0.0:
-            raise ValueError("rotation.phi_atol must be non-negative.")
-        if not (0.0 < self.min_rotation_iou <= 1.0):
-            raise ValueError("rotation.min_rotation_iou must be in (0, 1].")
-        if tuple(self.angles_deg) != (0, 90, 180, 270):
-            raise ValueError("rotation.angles_deg must be (0, 90, 180, 270) for 4-cardinal symmetry.")
-        if self.finney_eq13_wind_unit != "m/s":
-            raise ValueError(
-                f"rotation.finney_eq13_wind_unit must be 'm/s', got {self.finney_eq13_wind_unit!r}."
-            )
-        if len(self.finney_lb_references) == 0:
-            raise ValueError("rotation.finney_lb_references cannot be empty.")
+        checks: tuple[tuple[bool, str], ...] = (
+            (self.midflame_wind_mps < 0.0, "rotation.midflame_wind_mps must be non-negative."),
+            (self.grid_size < 3 or self.grid_size % 2 == 0, "rotation.grid_size must be an odd integer >= 3."),
+            (self.cell_size_m <= 0.0, "rotation.cell_size_m must be strictly positive."),
+            (self.duration_s <= 0.0, "rotation.duration_s must be strictly positive."),
+            (self.phi_atol < 0.0, "rotation.phi_atol must be non-negative."),
+            (not (0.0 < self.min_rotation_iou <= 1.0), "rotation.min_rotation_iou must be in (0, 1]."),
+            (tuple(self.angles_deg) != (0, 90, 180, 270), "rotation.angles_deg must be (0, 90, 180, 270) for 4-cardinal symmetry."),
+            (self.finney_eq13_wind_unit != "m/s", f"rotation.finney_eq13_wind_unit must be 'm/s', got {self.finney_eq13_wind_unit!r}."),
+            (not self.finney_lb_references, "rotation.finney_lb_references cannot be empty."),
+        )
+        for failed, msg in checks:
+            if failed:
+                raise ValueError(msg)
         return self
 
     def to_contract_spec(self) -> dict[str, Any]:
@@ -1064,7 +809,7 @@ class E6RotationSpec(BaseModel):
         if not isinstance(moisture, dict):
             raise ValueError("E6 contract rotation specification missing 'moisture_preset' mapping.")
         raw_lb = raw.get("finney_lb_references")
-        if not isinstance(raw_lb, list) or len(raw_lb) == 0:
+        if not isinstance(raw_lb, list) or not raw_lb:
             raise ValueError(
                 "E6 contract rotation specification missing non-empty 'finney_lb_references'."
             )
@@ -1103,17 +848,17 @@ class E6PhysicsSpec(BaseModel):
 
     @model_validator(mode="after")
     def _validate_spec(self) -> E6PhysicsSpec:
-        if len(self.references) == 0:
-            raise ValueError("Cannot build E6 reference contract from an empty reference list.")
-        if self.equivalence_margin <= 0.0:
-            raise ValueError("equivalence_margin must be strictly positive.")
-        if self.n_bootstrap < 1:
-            raise ValueError("n_bootstrap must be >= 1.")
-        if self.min_independent_units < 1:
-            raise ValueError("min_independent_units must be >= 1.")
         case_ids = [ref.case_id for ref in self.references]
-        if len(set(case_ids)) != len(case_ids):
-            raise ValueError("E6PhysicsSpec.references must have unique case_id values.")
+        checks: tuple[tuple[bool, str], ...] = (
+            (not self.references, "Cannot build E6 reference contract from an empty reference list."),
+            (self.equivalence_margin <= 0.0, "equivalence_margin must be strictly positive."),
+            (self.n_bootstrap < 1, "n_bootstrap must be >= 1."),
+            (self.min_independent_units < 1, "min_independent_units must be >= 1."),
+            (len(set(case_ids)) != len(case_ids), "E6PhysicsSpec.references must have unique case_id values."),
+        )
+        for failed, msg in checks:
+            if failed:
+                raise ValueError(msg)
         return self
 
     def to_truth_payload(self) -> dict[str, Any]:
@@ -1245,9 +990,8 @@ class E6PhysicsSpec(BaseModel):
         thresholds = contract.decision.thresholds
         if not isinstance(thresholds, dict):
             raise ValueError("E6 reference contract missing decision.thresholds mapping.")
-
         raw_cases = thresholds.get("case_specifications")
-        if not isinstance(raw_cases, list) or len(raw_cases) == 0:
+        if not isinstance(raw_cases, list) or not raw_cases:
             raise ValueError(
                 "E6 reference contract missing non-empty decision.thresholds['case_specifications']."
             )
@@ -1260,14 +1004,6 @@ class E6PhysicsSpec(BaseModel):
         if not isinstance(raw_rotation, dict):
             raise ValueError("E6 reference contract missing decision.thresholds['rotation'].")
 
-        references = tuple(GoldenReferenceCase.from_contract_spec(item) for item in raw_cases)
-        held_out_refs = tuple(
-            GoldenReferenceCase.from_contract_spec(item) for item in raw_held_out
-        )
-        rotation = E6RotationSpec.from_contract_spec(raw_rotation)
-        selection_rationale = str(
-            thresholds.get("selection_rationale") or contract.population.coverage_policy
-        )
         eq_margin_raw = (
             contract.inference.equivalence_margin
             if contract.inference.equivalence_margin is not None
@@ -1275,12 +1011,17 @@ class E6PhysicsSpec(BaseModel):
         )
         if eq_margin_raw is None:
             raise ValueError("E6 reference contract missing equivalence_margin.")
+
         spec = cls(
-            references=references,
-            held_out_references=held_out_refs,
-            rotation=rotation,
+            references=tuple(GoldenReferenceCase.from_contract_spec(c) for c in raw_cases),
+            held_out_references=tuple(
+                GoldenReferenceCase.from_contract_spec(c) for c in raw_held_out
+            ),
+            rotation=E6RotationSpec.from_contract_spec(raw_rotation),
             comparator_id=str(contract.decision.comparator_id),
-            selection_rationale=selection_rationale,
+            selection_rationale=str(
+                thresholds.get("selection_rationale") or contract.population.coverage_policy
+            ),
             equivalence_margin=float(eq_margin_raw),
             n_bootstrap=int(thresholds["n_bootstrap"]),
             seed=int(contract.inference.seed),
@@ -1294,18 +1035,6 @@ def _validate_contract_matches_spec(contract: EvaluationContract, spec: E6Physic
     """Verify internal consistency between an EvaluationContract and its decoded E6PhysicsSpec."""
     thresholds = contract.decision.thresholds
     expected_ids = tuple(ref.case_id for ref in spec.references)
-    if tuple(contract.population.ordered_unit_ids) != expected_ids:
-        raise ValueError(
-            "E6 reference contract population.ordered_unit_ids does not match case_specifications."
-        )
-    if contract.population.truth_hash != spec.truth_hash():
-        raise ValueError(
-            "E6 reference contract population.truth_hash does not match canonical E6PhysicsSpec digest."
-        )
-    if contract.population.coverage_policy != spec.selection_rationale:
-        raise ValueError(
-            "E6 reference contract population.coverage_policy conflicts with selection_rationale."
-        )
     expected_tols = {
         ref.case_id: {
             "ros_rel_tol": ref.ros_rel_tol,
@@ -1313,32 +1042,46 @@ def _validate_contract_matches_spec(contract: EvaluationContract, spec: E6Physic
         }
         for ref in spec.references
     }
-    if thresholds.get("per_case_tolerances") != expected_tols:
-        raise ValueError(
-            "E6 reference contract decision.thresholds['per_case_tolerances'] conflicts with case_specifications."
-        )
-    if "mean_ros_equivalence_margin" in thresholds and not math.isclose(
-        float(thresholds["mean_ros_equivalence_margin"]),
+    checks: tuple[tuple[bool, str], ...] = (
+        (
+            tuple(contract.population.ordered_unit_ids) != expected_ids,
+            "E6 reference contract population.ordered_unit_ids does not match case_specifications.",
+        ),
+        (
+            contract.population.truth_hash != spec.truth_hash(),
+            "E6 reference contract population.truth_hash does not match canonical E6PhysicsSpec digest.",
+        ),
+        (
+            contract.population.coverage_policy != spec.selection_rationale,
+            "E6 reference contract population.coverage_policy conflicts with selection_rationale.",
+        ),
+        (
+            thresholds.get("per_case_tolerances") != expected_tols,
+            "E6 reference contract decision.thresholds['per_case_tolerances'] conflicts with case_specifications.",
+        ),
+        (
+            int(contract.inference.n_bootstrap) != spec.n_bootstrap,
+            "E6 reference contract inference.n_bootstrap conflicts with decision.thresholds['n_bootstrap'].",
+        ),
+    )
+    for failed, msg in checks:
+        if failed:
+            raise ValueError(msg)
+
+    _assert_mapping_close(
+        thresholds,
+        "mean_ros_equivalence_margin",
         spec.equivalence_margin,
-        rel_tol=0.0,
+        "E6 reference contract mean_ros_equivalence_margin conflicts with inference.equivalence_margin.",
         abs_tol=1e-12,
-    ):
-        raise ValueError(
-            "E6 reference contract mean_ros_equivalence_margin conflicts with inference.equivalence_margin."
-        )
-    if "min_rotation_iou" in thresholds and not math.isclose(
-        float(thresholds["min_rotation_iou"]),
+    )
+    _assert_mapping_close(
+        thresholds,
+        "min_rotation_iou",
         spec.rotation.min_rotation_iou,
-        rel_tol=0.0,
+        "E6 reference contract min_rotation_iou conflicts with rotation.min_rotation_iou.",
         abs_tol=1e-12,
-    ):
-        raise ValueError(
-            "E6 reference contract min_rotation_iou conflicts with rotation.min_rotation_iou."
-        )
-    if int(contract.inference.n_bootstrap) != spec.n_bootstrap:
-        raise ValueError(
-            "E6 reference contract inference.n_bootstrap conflicts with decision.thresholds['n_bootstrap']."
-        )
+    )
 
 
 def extract_e6_physics_spec(contract: EvaluationContract) -> E6PhysicsSpec:
@@ -1350,76 +1093,109 @@ def _assert_no_e6_spec_conflicts(
     spec: E6PhysicsSpec,
     *,
     source_label: str,
-    references: tuple[GoldenReferenceCase, ...] | None = None,
-    comparator_id: str | None = None,
-    selection_rationale: str | None = None,
-    equivalence_margin: float | None = None,
-    n_bootstrap: int | None = None,
-    seed: int | None = None,
-    min_independent_units: int | None = None,
-    rotation_fuel_model: str | None = None,
-    rotation_midflame_wind_mps: float | None = None,
-    rotation_moisture_preset: tuple[int, int] | None = None,
-    rotation_grid_size: int | None = None,
-    rotation_cell_size_m: float | None = None,
-    rotation_duration_s: float | None = None,
-    rotation_phi_atol: float | None = None,
-    rotation_min_iou: float | None = None,
-    held_out_references: tuple[GoldenReferenceCase, ...] | None = None,
-    finney_lb_references: tuple[FinneyLBReferenceCase, ...] | None = None,
+    overrides: dict[str, Any],
 ) -> None:
     """Raise ValueError immediately if any explicit override conflicts with the frozen E6PhysicsSpec."""
     conflicts: list[str] = []
-    seq_checks: tuple[tuple[str, Any, Any], ...] = (
-        ("references", references, spec.references),
-        ("held_out_references", held_out_references, spec.held_out_references),
-        ("finney_lb_references", finney_lb_references, spec.rotation.finney_lb_references),
-    )
-    for label, provided, expected in seq_checks:
+    seq_expected: dict[str, tuple[Any, ...]] = {
+        "references": spec.references,
+        "held_out_references": spec.held_out_references,
+        "finney_lb_references": spec.rotation.finney_lb_references,
+    }
+    for key, expected in seq_expected.items():
+        provided = overrides.get(key)
         if provided is not None and [x.to_contract_spec() for x in tuple(provided)] != [
             x.to_contract_spec() for x in expected
         ]:
-            conflicts.append(label)
+            conflicts.append(key)
 
-    exact_checks: tuple[tuple[str, Any, Any], ...] = (
-        ("comparator_id", comparator_id, spec.comparator_id),
-        ("selection_rationale", selection_rationale, spec.selection_rationale),
-        ("n_bootstrap", n_bootstrap, spec.n_bootstrap),
-        ("seed", seed, spec.seed),
-        ("min_independent_units", min_independent_units, spec.min_independent_units),
-        ("rotation_fuel_model", rotation_fuel_model, spec.rotation.fuel_model),
-        (
-            "rotation_moisture_preset",
-            tuple(rotation_moisture_preset) if rotation_moisture_preset is not None else None,
-            (spec.rotation.dead_moisture_class, spec.rotation.live_moisture_class),
+    exact_expected: dict[str, Any] = {
+        "comparator_id": spec.comparator_id,
+        "selection_rationale": spec.selection_rationale,
+        "n_bootstrap": spec.n_bootstrap,
+        "seed": spec.seed,
+        "min_independent_units": spec.min_independent_units,
+        "rotation_fuel_model": spec.rotation.fuel_model,
+        "rotation_moisture_preset": (
+            spec.rotation.dead_moisture_class,
+            spec.rotation.live_moisture_class,
         ),
-        ("rotation_grid_size", rotation_grid_size, spec.rotation.grid_size),
-    )
-    for label, provided, expected in exact_checks:
-        if provided is not None and provided != expected:
-            conflicts.append(f"{label} ({provided!r} != {expected!r})")
+        "rotation_grid_size": spec.rotation.grid_size,
+    }
+    for key, expected in exact_expected.items():
+        provided = overrides.get(key)
+        if provided is None:
+            continue
+        norm = tuple(provided) if key == "rotation_moisture_preset" else provided
+        if norm != expected:
+            conflicts.append(f"{key} ({norm!r} != {expected!r})")
 
-    float_checks: tuple[tuple[str, float | None, float, float], ...] = (
-        ("equivalence_margin", equivalence_margin, spec.equivalence_margin, 1e-12),
-        (
-            "rotation_midflame_wind_mps",
-            rotation_midflame_wind_mps,
-            spec.rotation.midflame_wind_mps,
-            1e-12,
-        ),
-        ("rotation_cell_size_m", rotation_cell_size_m, spec.rotation.cell_size_m, 1e-12),
-        ("rotation_duration_s", rotation_duration_s, spec.rotation.duration_s, 1e-12),
-        ("rotation_phi_atol", rotation_phi_atol, spec.rotation.phi_atol, 1e-15),
-        ("rotation_min_iou", rotation_min_iou, spec.rotation.min_rotation_iou, 1e-12),
-    )
-    for label, provided, expected, tol in float_checks:
+    float_expected: dict[str, tuple[float, float]] = {
+        "equivalence_margin": (spec.equivalence_margin, 1e-12),
+        "rotation_midflame_wind_mps": (spec.rotation.midflame_wind_mps, 1e-12),
+        "rotation_cell_size_m": (spec.rotation.cell_size_m, 1e-12),
+        "rotation_duration_s": (spec.rotation.duration_s, 1e-12),
+        "rotation_phi_atol": (spec.rotation.phi_atol, 1e-15),
+        "rotation_min_iou": (spec.rotation.min_rotation_iou, 1e-12),
+    }
+    for key, (expected, tol) in float_expected.items():
+        provided = overrides.get(key)
         if provided is not None and not math.isclose(provided, expected, rel_tol=0.0, abs_tol=tol):
-            conflicts.append(f"{label} ({provided} != {expected})")
+            conflicts.append(f"{key} ({provided} != {expected})")
 
     if conflicts:
         raise ValueError(
             f"Explicit E6 physics argument(s) conflict with {source_label}: {', '.join(conflicts)}."
         )
+
+
+def _build_e6_spec_from_overrides(overrides: dict[str, Any]) -> E6PhysicsSpec:
+    """Construct a typed E6PhysicsSpec from optional override values."""
+    preset = (
+        ROTATION_MOISTURE_PRESET
+        if overrides.get("rotation_moisture_preset") is None
+        else tuple(overrides["rotation_moisture_preset"])
+    )
+    rot_kwargs: dict[str, Any] = {
+        "dead_moisture_class": preset[0],
+        "live_moisture_class": preset[1],
+    }
+    rot_key_map = (
+        ("rotation_fuel_model", "fuel_model"),
+        ("rotation_midflame_wind_mps", "midflame_wind_mps"),
+        ("rotation_grid_size", "grid_size"),
+        ("rotation_cell_size_m", "cell_size_m"),
+        ("rotation_duration_s", "duration_s"),
+        ("rotation_phi_atol", "phi_atol"),
+        ("rotation_min_iou", "min_rotation_iou"),
+    )
+    for src, dst in rot_key_map:
+        if overrides.get(src) is not None:
+            rot_kwargs[dst] = overrides[src]
+    if overrides.get("finney_lb_references") is not None:
+        rot_kwargs["finney_lb_references"] = tuple(overrides["finney_lb_references"])
+
+    spec_kwargs: dict[str, Any] = {
+        "references": (
+            _active_golden_references()
+            if overrides.get("references") is None
+            else tuple(overrides["references"])
+        ),
+        "rotation": E6RotationSpec(**rot_kwargs),
+    }
+    if overrides.get("held_out_references") is not None:
+        spec_kwargs["held_out_references"] = tuple(overrides["held_out_references"])
+    for key in (
+        "comparator_id",
+        "selection_rationale",
+        "equivalence_margin",
+        "n_bootstrap",
+        "seed",
+        "min_independent_units",
+    ):
+        if overrides.get(key) is not None:
+            spec_kwargs[key] = overrides[key]
+    return E6PhysicsSpec(**spec_kwargs)
 
 
 def build_e6_reference_contract(
@@ -1444,85 +1220,31 @@ def build_e6_reference_contract(
     finney_lb_references: tuple[FinneyLBReferenceCase, ...] | None = None,
     candidate_features: dict[str, Any] | None = None,
 ) -> EvaluationContract:
-    """Freeze the complete E6 reference benchmark specification BEFORE scoring.
-
-    Constructs (or validates) a single typed ``E6PhysicsSpec`` and embeds it directly into
-    an immutable ``EvaluationContract`` so mutating ANY scoring input changes
-    ``contract.sha256()`` AND the runner executes directly from that same decoded spec.
-    """
+    """Freeze the complete E6 reference benchmark specification BEFORE scoring."""
+    overrides = {
+        "references": references,
+        "comparator_id": comparator_id,
+        "selection_rationale": selection_rationale,
+        "equivalence_margin": equivalence_margin,
+        "n_bootstrap": n_bootstrap,
+        "seed": seed,
+        "min_independent_units": min_independent_units,
+        "rotation_fuel_model": rotation_fuel_model,
+        "rotation_midflame_wind_mps": rotation_midflame_wind_mps,
+        "rotation_moisture_preset": rotation_moisture_preset,
+        "rotation_grid_size": rotation_grid_size,
+        "rotation_cell_size_m": rotation_cell_size_m,
+        "rotation_duration_s": rotation_duration_s,
+        "rotation_phi_atol": rotation_phi_atol,
+        "rotation_min_iou": rotation_min_iou,
+        "held_out_references": held_out_references,
+        "finney_lb_references": finney_lb_references,
+    }
     if spec is not None:
-        _assert_no_e6_spec_conflicts(
-            spec,
-            source_label="provided E6PhysicsSpec",
-            references=references,
-            comparator_id=comparator_id,
-            selection_rationale=selection_rationale,
-            equivalence_margin=equivalence_margin,
-            n_bootstrap=n_bootstrap,
-            seed=seed,
-            min_independent_units=min_independent_units,
-            rotation_fuel_model=rotation_fuel_model,
-            rotation_midflame_wind_mps=rotation_midflame_wind_mps,
-            rotation_moisture_preset=rotation_moisture_preset,
-            rotation_grid_size=rotation_grid_size,
-            rotation_cell_size_m=rotation_cell_size_m,
-            rotation_duration_s=rotation_duration_s,
-            rotation_phi_atol=rotation_phi_atol,
-            rotation_min_iou=rotation_min_iou,
-            held_out_references=held_out_references,
-            finney_lb_references=finney_lb_references,
-        )
+        _assert_no_e6_spec_conflicts(spec, source_label="provided E6PhysicsSpec", overrides=overrides)
         active_spec = spec
     else:
-        preset = (
-            ROTATION_MOISTURE_PRESET
-            if rotation_moisture_preset is None
-            else tuple(rotation_moisture_preset)
-        )
-        rotation_spec = E6RotationSpec(
-            fuel_model="GR2" if rotation_fuel_model is None else rotation_fuel_model,
-            midflame_wind_mps=(
-                2.2352 if rotation_midflame_wind_mps is None else rotation_midflame_wind_mps
-            ),
-            dead_moisture_class=preset[0],
-            live_moisture_class=preset[1],
-            grid_size=51 if rotation_grid_size is None else rotation_grid_size,
-            cell_size_m=20.0 if rotation_cell_size_m is None else rotation_cell_size_m,
-            duration_s=360.0 if rotation_duration_s is None else rotation_duration_s,
-            phi_atol=1e-6 if rotation_phi_atol is None else rotation_phi_atol,
-            min_rotation_iou=1.0 if rotation_min_iou is None else rotation_min_iou,
-            finney_lb_references=(
-                FINNEY_EQ13_LB_REFERENCES
-                if finney_lb_references is None
-                else tuple(finney_lb_references)
-            ),
-        )
-        active_spec = E6PhysicsSpec(
-            references=(
-                _active_golden_references() if references is None else tuple(references)
-            ),
-            held_out_references=(
-                BEHAVE_HELD_OUT_DIAGNOSTIC_REFERENCES
-                if held_out_references is None
-                else tuple(held_out_references)
-            ),
-            rotation=rotation_spec,
-            comparator_id=(
-                "pinned_behave_reference_values" if comparator_id is None else comparator_id
-            ),
-            selection_rationale=(
-                E6_REFERENCE_SELECTION_RATIONALE
-                if selection_rationale is None
-                else selection_rationale
-            ),
-            equivalence_margin=0.15 if equivalence_margin is None else equivalence_margin,
-            n_bootstrap=1000 if n_bootstrap is None else n_bootstrap,
-            seed=20261213 if seed is None else seed,
-            min_independent_units=(
-                5 if min_independent_units is None else min_independent_units
-            ),
-        )
-
+        active_spec = _build_e6_spec_from_overrides(overrides)
     return active_spec.to_contract(candidate_features=candidate_features)
 
 
@@ -1588,73 +1310,43 @@ def check_cardinal_wind_rotation_symmetry(
     phi_atol: float = 1e-6,
     min_rotation_iou: float = 1.0,
 ) -> WindRotationSymmetryResult:
-    """Test 0, 90, 180, and 270 deg wind rotations on a symmetric grid.
-
-    Rotating wind direction clockwise by ``k * 90`` degrees (North -> East -> South -> West)
-    must rotate the output grid clockwise by ``k * 90`` degrees. Back-rotating by
-    ``np.rot90(arr, k=k)`` (counter-clockwise ``k`` quarter-turns) must recover the 0 deg
-    mask with ``IoU >= min_rotation_iou`` (default ``1.0``) and ``max |phi_rot - phi_0| <= phi_atol``.
-    """
-    ref_out = simulate_symmetric_spread_2d(
-        wind_direction_deg=0.0,
-        midflame_wind_mps=midflame_wind_mps,
-        fuel_model=fuel_model,
-        dead_moisture_class=dead_moisture_class,
-        live_moisture_class=live_moisture_class,
-        grid_size=grid_size,
-        cell_size_m=cell_size_m,
-        duration_s=duration_s,
-        fault=fault,
-    )
+    """Test 0, 90, 180, and 270 deg wind rotations on a symmetric grid."""
+    sim_kwargs: dict[str, Any] = {
+        "midflame_wind_mps": midflame_wind_mps,
+        "fuel_model": fuel_model,
+        "dead_moisture_class": dead_moisture_class,
+        "live_moisture_class": live_moisture_class,
+        "grid_size": grid_size,
+        "cell_size_m": cell_size_m,
+        "duration_s": duration_s,
+        "fault": fault,
+    }
+    ref_out = simulate_symmetric_spread_2d(wind_direction_deg=0.0, **sim_kwargs)
     ref_mask = np.asarray(ref_out["burned_mask"], dtype=bool)
     ref_phi = np.asarray(ref_out["phi"], dtype=np.float64)
 
     comparisons: list[RotationAngleComparison] = []
-    min_iou = 1.0
-    max_diff = 0.0
-
+    min_iou, max_diff = 1.0, 0.0
     for k, angle in ((1, 90), (2, 180), (3, 270)):
-        out = simulate_symmetric_spread_2d(
-            wind_direction_deg=float(angle),
-            midflame_wind_mps=midflame_wind_mps,
-            fuel_model=fuel_model,
-            dead_moisture_class=dead_moisture_class,
-            live_moisture_class=live_moisture_class,
-            grid_size=grid_size,
-            cell_size_m=cell_size_m,
-            duration_s=duration_s,
-            fault=fault,
-        )
-        # Wind rotated CW by k*90 deg => back-rotate CCW by k*90 deg using np.rot90(..., k=k)
+        out = simulate_symmetric_spread_2d(wind_direction_deg=float(angle), **sim_kwargs)
         rot_mask = np.rot90(np.asarray(out["burned_mask"], dtype=bool), k=k)
         rot_phi = np.rot90(np.asarray(out["phi"], dtype=np.float64), k=k)
-
-        inter = int(np.sum(ref_mask & rot_mask))
         union = int(np.sum(ref_mask | rot_mask))
-        iou = float(inter / union) if union > 0 else 1.0
+        iou = float(int(np.sum(ref_mask & rot_mask)) / union) if union > 0 else 1.0
         phi_diff = float(np.max(np.abs(ref_phi - rot_phi)))
-        passed = (iou >= min_rotation_iou) and (phi_diff <= phi_atol)
-
-        min_iou = min(min_iou, iou)
-        max_diff = max(max_diff, phi_diff)
+        min_iou, max_diff = min(min_iou, iou), max(max_diff, phi_diff)
         comparisons.append(
             RotationAngleComparison(
                 angle_deg=angle,
                 mask_iou=iou,
                 max_phi_abs_diff=phi_diff,
-                passed=passed,
+                passed=(iou >= min_rotation_iou) and (phi_diff <= phi_atol),
             )
         )
 
     all_passed = all(c.passed for c in comparisons)
-    status = CheckStatus.PASS if all_passed else CheckStatus.FAIL
-    summary = (
-        f"4-cardinal wind-rotation symmetry ({fault}): "
-        f"{'PASS' if all_passed else 'FAIL'} (min IoU={min_iou:.4f}, "
-        f"max |delta phi|={max_diff:.3e} m)."
-    )
     return WindRotationSymmetryResult(
-        status=status,
+        status=CheckStatus.PASS if all_passed else CheckStatus.FAIL,
         fault_mode=fault,
         fuel_model=fuel_model,
         midflame_wind_mps=midflame_wind_mps,
@@ -1668,7 +1360,11 @@ def check_cardinal_wind_rotation_symmetry(
         min_mask_iou=min_iou,
         max_phi_abs_diff=max_diff,
         comparisons=comparisons,
-        summary=summary,
+        summary=(
+            f"4-cardinal wind-rotation symmetry ({fault}): "
+            f"{'PASS' if all_passed else 'FAIL'} (min IoU={min_iou:.4f}, "
+            f"max |delta phi|={max_diff:.3e} m)."
+        ),
     )
 
 
@@ -1701,45 +1397,49 @@ class PhysicsChallengeSuiteResult(BaseModel):
     caveats: list[str] = Field(default_factory=list)
 
 
+def _compare_object_fields(
+    prefix: str,
+    obs: Any,
+    exp: Any,
+    *,
+    exact_fields: tuple[str, ...] = (),
+    close_fields: tuple[tuple[str, float], ...] = (),
+) -> list[str]:
+    mismatches: list[str] = []
+    for field in exact_fields:
+        ov, ev = getattr(obs, field), getattr(exp, field)
+        if ov != ev:
+            mismatches.append(f"{prefix}.{field} ({ov!r} != {ev!r})")
+    for field, tol in close_fields:
+        ov, ev = getattr(obs, field), getattr(exp, field)
+        if not math.isclose(ov, ev, rel_tol=0.0, abs_tol=tol):
+            mismatches.append(f"{prefix}.{field} ({ov} != {ev})")
+    return mismatches
+
+
 def _check_golden_cases_match_spec(
     label: str,
     observed: GoldenPhysicsCheckResult,
     expected_refs: tuple[GoldenReferenceCase, ...],
 ) -> list[str]:
-    mismatches: list[str] = []
     if observed.n_cases != len(expected_refs) or len(observed.cases) != len(expected_refs):
         return [f"{label}.n_cases ({observed.n_cases} != {len(expected_refs)})"]
+    mismatches: list[str] = []
     for obs_case, exp_ref in zip(observed.cases, expected_refs, strict=True):
-        if obs_case.case_id != exp_ref.case_id:
-            mismatches.append(f"{label}.case_id ({obs_case.case_id!r} != {exp_ref.case_id!r})")
-        if obs_case.fuel_model != exp_ref.fuel_model:
-            mismatches.append(
-                f"{label}[{exp_ref.case_id}].fuel_model ({obs_case.fuel_model!r} != {exp_ref.fuel_model!r})"
+        mismatches.extend(
+            _compare_object_fields(
+                f"{label}[{exp_ref.case_id}]",
+                obs_case,
+                exp_ref,
+                exact_fields=("case_id", "fuel_model"),
+                close_fields=(
+                    ("ros_rel_tol", 1e-12),
+                    ("flame_length_rel_tol", 1e-12),
+                    ("expected_ros_mps", 1e-9),
+                    ("expected_flame_length_m", 1e-9),
+                ),
             )
-        if not math.isclose(obs_case.ros_rel_tol, exp_ref.ros_rel_tol, rel_tol=0.0, abs_tol=1e-12):
-            mismatches.append(
-                f"{label}[{exp_ref.case_id}].ros_rel_tol ({obs_case.ros_rel_tol} != {exp_ref.ros_rel_tol})"
-            )
-        if not math.isclose(
-            obs_case.flame_length_rel_tol,
-            exp_ref.flame_length_rel_tol,
-            rel_tol=0.0,
-            abs_tol=1e-12,
-        ):
-            mismatches.append(
-                f"{label}[{exp_ref.case_id}].flame_length_rel_tol ({obs_case.flame_length_rel_tol} != {exp_ref.flame_length_rel_tol})"
-            )
-        if not math.isclose(
-            obs_case.expected_ros_mps, exp_ref.expected_ros_mps, rel_tol=0.0, abs_tol=1e-9
-        ):
-            mismatches.append(f"{label}[{exp_ref.case_id}].expected_ros_mps")
-        if not math.isclose(
-            obs_case.expected_flame_length_m,
-            exp_ref.expected_flame_length_m,
-            rel_tol=0.0,
-            abs_tol=1e-9,
-        ):
-            mismatches.append(f"{label}[{exp_ref.case_id}].expected_flame_length_m")
+        )
     return mismatches
 
 
@@ -1748,52 +1448,42 @@ def _check_rotation_matches_spec(
     observed: WindRotationSymmetryResult,
     expected: E6RotationSpec,
 ) -> list[str]:
-    mismatches: list[str] = []
-    if observed.fuel_model != expected.fuel_model:
-        mismatches.append(f"{label}.fuel_model ({observed.fuel_model!r} != {expected.fuel_model!r})")
-    if not math.isclose(
-        observed.midflame_wind_mps, expected.midflame_wind_mps, rel_tol=0.0, abs_tol=1e-12
-    ):
-        mismatches.append(
-            f"{label}.midflame_wind_mps ({observed.midflame_wind_mps} != {expected.midflame_wind_mps})"
-        )
-    if observed.dead_moisture_class != expected.dead_moisture_class:
-        mismatches.append(f"{label}.dead_moisture_class")
-    if observed.live_moisture_class != expected.live_moisture_class:
-        mismatches.append(f"{label}.live_moisture_class")
-    if observed.grid_size != expected.grid_size:
-        mismatches.append(f"{label}.grid_size ({observed.grid_size} != {expected.grid_size})")
-    if not math.isclose(observed.cell_size_m, expected.cell_size_m, rel_tol=0.0, abs_tol=1e-12):
-        mismatches.append(f"{label}.cell_size_m")
-    if not math.isclose(observed.duration_s, expected.duration_s, rel_tol=0.0, abs_tol=1e-12):
-        mismatches.append(f"{label}.duration_s")
-    if not math.isclose(observed.phi_atol, expected.phi_atol, rel_tol=0.0, abs_tol=1e-15):
-        mismatches.append(f"{label}.phi_atol")
-    if not math.isclose(
-        observed.min_rotation_iou, expected.min_rotation_iou, rel_tol=0.0, abs_tol=1e-12
-    ):
-        mismatches.append(f"{label}.min_rotation_iou")
-    return mismatches
+    return _compare_object_fields(
+        label,
+        observed,
+        expected,
+        exact_fields=("fuel_model", "dead_moisture_class", "live_moisture_class", "grid_size"),
+        close_fields=(
+            ("midflame_wind_mps", 1e-12),
+            ("cell_size_m", 1e-12),
+            ("duration_s", 1e-12),
+            ("phi_atol", 1e-15),
+            ("min_rotation_iou", 1e-12),
+        ),
+    )
 
 
 def _check_finney_lb_matches_spec(
     observed: FinneyLengthToBreadthCheckResult,
     expected_refs: tuple[FinneyLBReferenceCase, ...],
 ) -> list[str]:
-    mismatches: list[str] = []
     if observed.n_cases != len(expected_refs) or len(observed.cases) != len(expected_refs):
         return [f"finney_lb.n_cases ({observed.n_cases} != {len(expected_refs)})"]
+    mismatches: list[str] = []
     for obs_case, exp_ref in zip(observed.cases, expected_refs, strict=True):
-        if obs_case.case_id != exp_ref.case_id:
-            mismatches.append(f"finney_lb.case_id ({obs_case.case_id!r} != {exp_ref.case_id!r})")
-        if not math.isclose(
-            obs_case.midflame_wind_mps, exp_ref.midflame_wind_mps, rel_tol=0.0, abs_tol=1e-12
-        ):
-            mismatches.append(f"finney_lb[{exp_ref.case_id}].midflame_wind_mps")
-        if not math.isclose(obs_case.expected_lb, exp_ref.expected_lb, rel_tol=0.0, abs_tol=1e-12):
-            mismatches.append(f"finney_lb[{exp_ref.case_id}].expected_lb")
-        if not math.isclose(obs_case.abs_tol, exp_ref.abs_tol, rel_tol=0.0, abs_tol=1e-15):
-            mismatches.append(f"finney_lb[{exp_ref.case_id}].abs_tol")
+        mismatches.extend(
+            _compare_object_fields(
+                f"finney_lb[{exp_ref.case_id}]",
+                obs_case,
+                exp_ref,
+                exact_fields=("case_id",),
+                close_fields=(
+                    ("midflame_wind_mps", 1e-12),
+                    ("expected_lb", 1e-12),
+                    ("abs_tol", 1e-15),
+                ),
+            )
+        )
     return mismatches
 
 
@@ -1815,13 +1505,10 @@ def verify_e6_suite_matches_contract(
             )
         if suite.reference_contract.sha256() != expected_digest:
             mismatches.append("reference_contract.sha256()")
-
-    if check_contract_digest:
         if suite.physics_spec.canonical_scoring_dict() != expected_spec.canonical_scoring_dict():
             mismatches.append("physics_spec")
-    else:
-        if suite.physics_spec.to_truth_payload() != expected_spec.to_truth_payload():
-            mismatches.append("physics_spec.truth_payload")
+    elif suite.physics_spec.to_truth_payload() != expected_spec.to_truth_payload():
+        mismatches.append("physics_spec.truth_payload")
 
     mismatches.extend(
         _check_finney_lb_matches_spec(
@@ -1834,20 +1521,14 @@ def verify_e6_suite_matches_contract(
         ("fault_ns_upwind_stencil", suite.fault_ns_upwind_stencil),
     ):
         mismatches.extend(
-            _check_golden_cases_match_spec(
-                f"{arm_label}.golden", arm.golden, expected_spec.references
-            )
+            _check_golden_cases_match_spec(f"{arm_label}.golden", arm.golden, expected_spec.references)
         )
         mismatches.extend(
-            _check_rotation_matches_spec(
-                f"{arm_label}.rotation", arm.rotation, expected_spec.rotation
-            )
+            _check_rotation_matches_spec(f"{arm_label}.rotation", arm.rotation, expected_spec.rotation)
         )
     mismatches.extend(
         _check_golden_cases_match_spec(
-            "held_out_diagnostics",
-            suite.held_out_diagnostics,
-            expected_spec.held_out_references,
+            "held_out_diagnostics", suite.held_out_diagnostics, expected_spec.held_out_references
         )
     )
 
@@ -1863,17 +1544,7 @@ def _resolve_e6_spec_and_contract(
     *,
     spec: E6PhysicsSpec | None,
     contract: EvaluationContract | None,
-    references: tuple[GoldenReferenceCase, ...] | None,
-    rotation_fuel_model: str | None,
-    rotation_midflame_wind_mps: float | None,
-    rotation_moisture_preset: tuple[int, int] | None,
-    rotation_grid_size: int | None,
-    rotation_cell_size_m: float | None,
-    rotation_duration_s: float | None,
-    rotation_phi_atol: float | None,
-    rotation_min_iou: float | None,
-    held_out_references: tuple[GoldenReferenceCase, ...] | None,
-    finney_lb_references: tuple[FinneyLBReferenceCase, ...] | None,
+    overrides: dict[str, Any],
 ) -> tuple[E6PhysicsSpec, EvaluationContract]:
     """Resolve one typed E6PhysicsSpec and EvaluationContract, rejecting any conflicting overrides."""
     if contract is not None:
@@ -1885,35 +1556,45 @@ def _resolve_e6_spec_and_contract(
         _assert_no_e6_spec_conflicts(
             contract_spec,
             source_label="provided reference EvaluationContract",
-            references=references,
-            rotation_fuel_model=rotation_fuel_model,
-            rotation_midflame_wind_mps=rotation_midflame_wind_mps,
-            rotation_moisture_preset=rotation_moisture_preset,
-            rotation_grid_size=rotation_grid_size,
-            rotation_cell_size_m=rotation_cell_size_m,
-            rotation_duration_s=rotation_duration_s,
-            rotation_phi_atol=rotation_phi_atol,
-            rotation_min_iou=rotation_min_iou,
-            held_out_references=held_out_references,
-            finney_lb_references=finney_lb_references,
+            overrides=overrides,
         )
         return contract_spec, contract
 
-    frozen_contract = build_e6_reference_contract(
-        references=references,
-        spec=spec,
-        rotation_fuel_model=rotation_fuel_model,
-        rotation_midflame_wind_mps=rotation_midflame_wind_mps,
-        rotation_moisture_preset=rotation_moisture_preset,
-        rotation_grid_size=rotation_grid_size,
-        rotation_cell_size_m=rotation_cell_size_m,
-        rotation_duration_s=rotation_duration_s,
-        rotation_phi_atol=rotation_phi_atol,
-        rotation_min_iou=rotation_min_iou,
-        held_out_references=held_out_references,
-        finney_lb_references=finney_lb_references,
-    )
+    frozen_contract = build_e6_reference_contract(spec=spec, **overrides)
     return E6PhysicsSpec.from_contract(frozen_contract), frozen_contract
+
+
+def _run_challenge_arm(
+    arm_name: str,
+    fault: PhysicsFaultMode,
+    active_spec: E6PhysicsSpec,
+) -> PhysicsChallengeArm:
+    rot_spec = active_spec.rotation
+    g = check_behave_golden_values(references=active_spec.references, fault=fault)
+    r = check_cardinal_wind_rotation_symmetry(
+        fuel_model=rot_spec.fuel_model,
+        midflame_wind_mps=rot_spec.midflame_wind_mps,
+        dead_moisture_class=rot_spec.dead_moisture_class,
+        live_moisture_class=rot_spec.live_moisture_class,
+        grid_size=rot_spec.grid_size,
+        cell_size_m=rot_spec.cell_size_m,
+        duration_s=rot_spec.duration_s,
+        fault=fault,
+        phi_atol=rot_spec.phi_atol,
+        min_rotation_iou=rot_spec.min_rotation_iou,
+    )
+    overall = (
+        CheckStatus.PASS
+        if (g.status == CheckStatus.PASS and r.status == CheckStatus.PASS)
+        else CheckStatus.FAIL
+    )
+    return PhysicsChallengeArm(
+        arm_name=arm_name,
+        fault_mode=fault,
+        golden=g,
+        rotation=r,
+        overall_status=overall,
+    )
 
 
 def run_physics_challenge_suite(
@@ -1933,61 +1614,28 @@ def run_physics_challenge_suite(
     finney_lb_references: tuple[FinneyLBReferenceCase, ...] | None = None,
 ) -> PhysicsChallengeSuiteResult:
     """Resolve one typed E6PhysicsSpec from contract (or freeze it first), then run all checks from it."""
+    overrides = {
+        "references": references,
+        "rotation_fuel_model": rotation_fuel_model,
+        "rotation_midflame_wind_mps": rotation_midflame_wind_mps,
+        "rotation_moisture_preset": rotation_moisture_preset,
+        "rotation_grid_size": rotation_grid_size,
+        "rotation_cell_size_m": rotation_cell_size_m,
+        "rotation_duration_s": rotation_duration_s,
+        "rotation_phi_atol": rotation_phi_atol,
+        "rotation_min_iou": rotation_min_iou,
+        "held_out_references": held_out_references,
+        "finney_lb_references": finney_lb_references,
+    }
     active_spec, frozen_contract = _resolve_e6_spec_and_contract(
-        spec=spec,
-        contract=contract,
-        references=references,
-        rotation_fuel_model=rotation_fuel_model,
-        rotation_midflame_wind_mps=rotation_midflame_wind_mps,
-        rotation_moisture_preset=rotation_moisture_preset,
-        rotation_grid_size=rotation_grid_size,
-        rotation_cell_size_m=rotation_cell_size_m,
-        rotation_duration_s=rotation_duration_s,
-        rotation_phi_atol=rotation_phi_atol,
-        rotation_min_iou=rotation_min_iou,
-        held_out_references=held_out_references,
-        finney_lb_references=finney_lb_references,
+        spec=spec, contract=contract, overrides=overrides
     )
-    rot_spec = active_spec.rotation
-    finney_lb = check_finney_length_to_breadth(references=rot_spec.finney_lb_references)
-
-    def _run_arm(arm_name: str, fault: PhysicsFaultMode) -> PhysicsChallengeArm:
-        g = check_behave_golden_values(references=active_spec.references, fault=fault)
-        r = check_cardinal_wind_rotation_symmetry(
-            fuel_model=rot_spec.fuel_model,
-            midflame_wind_mps=rot_spec.midflame_wind_mps,
-            dead_moisture_class=rot_spec.dead_moisture_class,
-            live_moisture_class=rot_spec.live_moisture_class,
-            grid_size=rot_spec.grid_size,
-            cell_size_m=rot_spec.cell_size_m,
-            duration_s=rot_spec.duration_s,
-            fault=fault,
-            phi_atol=rot_spec.phi_atol,
-            min_rotation_iou=rot_spec.min_rotation_iou,
-        )
-        overall = (
-            CheckStatus.PASS
-            if (g.status == CheckStatus.PASS and r.status == CheckStatus.PASS)
-            else CheckStatus.FAIL
-        )
-        return PhysicsChallengeArm(
-            arm_name=arm_name,
-            fault_mode=fault,
-            golden=g,
-            rotation=r,
-            overall_status=overall,
-        )
-
-    clean = _run_arm("clean_rothermel_behave", "none")
-    mph_fault = _run_arm("injected_fault_speed_unit_mph", "wind_speed_unit_mph")
-    stencil_fault = _run_arm("injected_fault_ns_upwind_stencil", "ns_upwind_stencil")
+    finney_lb = check_finney_length_to_breadth(references=active_spec.rotation.finney_lb_references)
+    clean = _run_challenge_arm("clean_rothermel_behave", "none", active_spec)
+    mph_fault = _run_challenge_arm("injected_fault_speed_unit_mph", "wind_speed_unit_mph", active_spec)
+    stencil_fault = _run_challenge_arm("injected_fault_ns_upwind_stencil", "ns_upwind_stencil", active_spec)
     held_out = check_behave_held_out_diagnostics(references=active_spec.held_out_references)
 
-    # Orthogonal detection proof:
-    # - independent Finney Eq. 13 m/s L/B check passes
-    # - clean passes BOTH golden and rotation
-    # - mph speed-unit error passes rotation symmetry YET fails Behave golden values
-    # - N-S upwind stencil error passes Behave golden values YET fails rotation symmetry
     suite_passed = bool(
         finney_lb.status == CheckStatus.PASS
         and clean.overall_status == CheckStatus.PASS

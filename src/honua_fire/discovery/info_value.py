@@ -17,6 +17,8 @@ import numpy as np
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field
 
+from honua_fire.metrics.typed_metrics import paired_cluster_mean_ci
+
 LeverCategory = Literal["model_upgrade", "sensor_addition", "latency_reduction", "feedback_quality"]
 SensorValueVerdict = Literal[
     "SENSOR_VALUE_SUPPORTED",
@@ -103,20 +105,6 @@ class DynamicWeatherControlResult(BaseModel):
     rationale: str
 
 
-def _paired_bootstrap(
-    diffs: np.ndarray,
-    *,
-    n_bootstrap: int = 5_000,
-    seed: int = 20261214,
-    alpha: float = 0.05,
-) -> tuple[float, float, float]:
-    mean_v = float(np.mean(diffs))
-    rng = np.random.default_rng(seed)
-    idx = rng.integers(0, len(diffs), size=(n_bootstrap, len(diffs)))
-    boot = diffs[idx].mean(axis=1)
-    return mean_v, float(np.quantile(boot, alpha / 2.0)), float(np.quantile(boot, 1.0 - alpha / 2.0))
-
-
 def evaluate_lever_gain(
     *,
     lever_name: str,
@@ -137,7 +125,10 @@ def evaluate_lever_gain(
     if cand.shape != base.shape or cand.ndim != 1 or len(cand) < 2:
         raise ValueError("candidate_by_cluster and baseline_by_cluster must be 1D with >=2 items.")
     diffs = (cand - base) if higher_is_better else (base - cand)
-    mean_v, lo, hi = _paired_bootstrap(diffs, n_bootstrap=n_bootstrap, seed=seed, alpha=alpha)
+    ci = paired_cluster_mean_ci(
+        diffs, n_bootstrap=n_bootstrap, seed=seed, alpha=alpha, method="percentile"
+    )
+    mean_v, lo, hi = ci.mean, ci.ci_low, ci.ci_high
     boundary = math.nextafter(target_margin, math.inf) if target_margin else 0.0
     return PairedLeverEstimate(
         lever_name=lever_name,
@@ -185,13 +176,19 @@ def evaluate_sensor_ablation(
             rationale=f"Only {len(ws)} clusters (< minimum {min_clusters}).",
         )
 
-    m_no, lo_no, hi_no = _paired_bootstrap(ws - wo, n_bootstrap=n_bootstrap, seed=seed)
+    ci_no = paired_cluster_mean_ci(
+        ws - wo, n_bootstrap=n_bootstrap, seed=seed, alpha=0.05, method="percentile"
+    )
+    m_no, lo_no, hi_no = ci_no.mean, ci_no.ci_low, ci_no.ci_high
     m_pl = lo_pl = hi_pl = None
     if placebo_by_cluster is not None:
         pl = np.asarray(placebo_by_cluster, dtype=float)
         if pl.shape != ws.shape:
             raise ValueError("placebo_by_cluster must match cluster length.")
-        m_pl, lo_pl, hi_pl = _paired_bootstrap(ws - pl, n_bootstrap=n_bootstrap, seed=seed)
+        ci_pl = paired_cluster_mean_ci(
+            ws - pl, n_bootstrap=n_bootstrap, seed=seed, alpha=0.05, method="percentile"
+        )
+        m_pl, lo_pl, hi_pl = ci_pl.mean, ci_pl.ci_low, ci_pl.ci_high
 
     boundary = math.nextafter(target_margin, math.inf) if target_margin else 0.0
     clears_no = lo_no > boundary
@@ -317,8 +314,14 @@ def evaluate_dynamic_vs_frozen_weather_control(
             rationale=f"Only {n_st} unseen stations (< minimum {min_stations}).",
         )
 
-    gb_m, gb_lo, gb_hi = _paired_bootstrap(arr[:, 0] - arr[:, 1], n_bootstrap=n_bootstrap, seed=seed)
-    gf_m, gf_lo, gf_hi = _paired_bootstrap(arr[:, 2] - arr[:, 1], n_bootstrap=n_bootstrap, seed=seed)
+    ci_gb = paired_cluster_mean_ci(
+        arr[:, 0] - arr[:, 1], n_bootstrap=n_bootstrap, seed=seed, alpha=0.05, method="percentile"
+    )
+    gb_m, gb_lo, gb_hi = ci_gb.mean, ci_gb.ci_low, ci_gb.ci_high
+    ci_gf = paired_cluster_mean_ci(
+        arr[:, 2] - arr[:, 1], n_bootstrap=n_bootstrap, seed=seed, alpha=0.05, method="percentile"
+    )
+    gf_m, gf_lo, gf_hi = ci_gf.mean, ci_gf.ci_low, ci_gf.ci_high
 
     if gb_lo <= 0.0:
         verdict: WeatherDynamicVerdict = "NO_GAIN_OVER_CALIBRATED_BASELINE"

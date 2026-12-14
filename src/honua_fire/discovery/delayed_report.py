@@ -17,11 +17,9 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import io
 import json
 import math
-import subprocess
-import sys
-import zipfile
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -32,6 +30,13 @@ import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field
 
 from honua_fire.contracts import canonical_json_dumps, sha256_canonical
+from honua_fire.discovery.native_replay import (
+    read_and_verify_zip_bundle,
+    run_subprocess_verifier,
+    write_verified_zip_bundle,
+)
+from honua_fire.discovery.within_fire_adaptive import normalize_geospatial_roster
+from honua_fire.metrics.typed_metrics import paired_cluster_mean_ci
 
 InteractionSign = Literal["negative", "positive"]
 FeedbackProvenance = Literal["simulated_delayed_reports", "observed_field_reports"]
@@ -248,7 +253,7 @@ def _simulate_event_arm(
     use_reports = arm.endswith("_delayed")
     n_sites = len(event_df)
     total_budget = min(rule.budget_slots, n_sites)
-    per_batch = max(1, total_budget // rule.n_batches)
+    base_per_batch, remainder = divmod(total_budget, rule.n_batches)
 
     xs = event_df["x"].to_numpy(dtype=float)
     ys = event_df["y"].to_numpy(dtype=float)
@@ -269,7 +274,8 @@ def _simulate_event_arm(
     slot_idx = 0
 
     for batch_idx in range(rule.n_batches):
-        if slot_idx >= total_budget:
+        batch_quota = base_per_batch + (1 if batch_idx < remainder else 0)
+        if slot_idx >= total_budget or batch_quota <= 0:
             break
         remaining = np.flatnonzero(~selected_mask)
         avail = (
@@ -278,7 +284,7 @@ def _simulate_event_arm(
             else []
         )
         scores = _score_remaining_sites(xs, ys, priors, remaining, avail, use_heat=use_heat)
-        take = min(per_batch, total_budget - slot_idx, len(remaining))
+        take = min(batch_quota, total_budget - slot_idx, len(remaining))
         # Stable deterministic tie-break by site_id.
         order = sorted(
             range(len(remaining)),
@@ -332,7 +338,13 @@ def simulate_delayed_report_actions(
     rule: InteractionDecisionRule,
 ) -> pd.DataFrame:
     """Run all four arms deterministically across every event in ``inputs``."""
-    df = pd.DataFrame(inputs)
+    if rule.feedback_provenance == "observed_field_reports":
+        raise ValueError(
+            "simulate_delayed_report_actions cannot run with "
+            "feedback_provenance='observed_field_reports': the simulator only generates "
+            "'simulated_delayed_reports'."
+        )
+    df = normalize_geospatial_roster(pd.DataFrame(inputs))
     all_actions: list[dict[str, Any]] = []
     for (_, _, _), ev_df in df.groupby(["panel_id", "block_id", "event_id"], sort=True):
         ev_sorted = ev_df.sort_values("site_id").reset_index(drop=True)
@@ -341,32 +353,7 @@ def simulate_delayed_report_actions(
     return pd.DataFrame(all_actions)
 
 
-def _paired_block_bootstrap(
-    values: np.ndarray,
-    *,
-    n_bootstrap: int,
-    seed: int,
-    alpha: float,
-) -> tuple[float, float, float]:
-    mean_val = float(np.mean(values))
-    rng = np.random.default_rng(seed)
-    idx = rng.integers(0, len(values), size=(n_bootstrap, len(values)))
-    boot = values[idx].mean(axis=1)
-    return mean_val, float(np.quantile(boot, alpha / 2.0)), float(np.quantile(boot, 1.0 - alpha / 2.0))
-
-
-def _leave_one_block_range(values: np.ndarray) -> tuple[float, float]:
-    total = float(np.sum(values))
-    n = len(values)
-    loo = [(total - float(v)) / float(n - 1) for v in values]
-    return float(min(loo)), float(max(loo))
-
-
-def _sign_excludes_zero(lo: float, hi: float, expected: InteractionSign) -> bool:
-    return hi < 0.0 if expected == "negative" else lo > 0.0
-
-
-def _sign_matches_range(lo: float, hi: float, expected: InteractionSign) -> bool:
+def _range_matches_sign(lo: float, hi: float, expected: InteractionSign) -> bool:
     return hi < 0.0 if expected == "negative" else lo > 0.0
 
 
@@ -386,19 +373,20 @@ def _evaluate_panel(
     del_diff = (blk["both_delayed"] - blk["neither_delayed"]).to_numpy(dtype=float)
     inter = del_diff - no_rep_diff
 
-    nr_m, nr_lo, nr_hi = _paired_block_bootstrap(
+    nr_ci = paired_cluster_mean_ci(
         no_rep_diff, n_bootstrap=rule.n_bootstrap, seed=rule.seed, alpha=rule.alpha
     )
-    dl_m, dl_lo, dl_hi = _paired_block_bootstrap(
+    dl_ci = paired_cluster_mean_ci(
         del_diff, n_bootstrap=rule.n_bootstrap, seed=rule.seed, alpha=rule.alpha
     )
-    in_m, in_lo, in_hi = _paired_block_bootstrap(
+    in_ci = paired_cluster_mean_ci(
         inter, n_bootstrap=rule.n_bootstrap, seed=rule.seed, alpha=rule.alpha
     )
-    loo_min, loo_max = _leave_one_block_range(inter)
-    loo_ok = _sign_matches_range(loo_min, loo_max, rule.expected_sign)
-    standalone_ok = nr_lo > math.nextafter(rule.standalone_sensor_min_lower_bound, math.inf)
-    sign_ok = _sign_excludes_zero(in_lo, in_hi, rule.expected_sign)
+    loo_ok = _range_matches_sign(in_ci.loo_min, in_ci.loo_max, rule.expected_sign)
+    standalone_ok = nr_ci.ci_low > math.nextafter(
+        rule.standalone_sensor_min_lower_bound, math.inf
+    )
+    sign_ok = _range_matches_sign(in_ci.ci_low, in_ci.ci_high, rule.expected_sign)
     enough_blocks = len(blk) >= rule.min_blocks_per_panel
     passed = (
         enough_blocks
@@ -410,22 +398,49 @@ def _evaluate_panel(
         panel_id=panel_id,
         n_events=len(ev_prec),
         n_blocks=len(blk),
-        no_report_heat_gain_pp=round(nr_m, 4),
-        no_report_ci_low_pp=round(nr_lo, 4),
-        no_report_ci_high_pp=round(nr_hi, 4),
-        delayed_report_heat_gain_pp=round(dl_m, 4),
-        delayed_report_ci_low_pp=round(dl_lo, 4),
-        delayed_report_ci_high_pp=round(dl_hi, 4),
-        interaction_pp=round(in_m, 4),
-        interaction_ci_low_pp=round(in_lo, 4),
-        interaction_ci_high_pp=round(in_hi, 4),
-        leave_one_block_min_pp=round(loo_min, 4),
-        leave_one_block_max_pp=round(loo_max, 4),
+        no_report_heat_gain_pp=round(nr_ci.mean, 4),
+        no_report_ci_low_pp=round(nr_ci.ci_low, 4),
+        no_report_ci_high_pp=round(nr_ci.ci_high, 4),
+        delayed_report_heat_gain_pp=round(dl_ci.mean, 4),
+        delayed_report_ci_low_pp=round(dl_ci.ci_low, 4),
+        delayed_report_ci_high_pp=round(dl_ci.ci_high, 4),
+        interaction_pp=round(in_ci.mean, 4),
+        interaction_ci_low_pp=round(in_ci.ci_low, 4),
+        interaction_ci_high_pp=round(in_ci.ci_high, 4),
+        leave_one_block_min_pp=round(in_ci.loo_min, 4),
+        leave_one_block_max_pp=round(in_ci.loo_max, 4),
         all_block_deletions_same_sign=loo_ok,
         standalone_sensor_gate_passed=standalone_ok,
         interaction_excludes_zero_in_expected_sign=sign_ok,
         panel_passed=passed,
     )
+
+
+def _validate_event_ledger_group(
+    panel_id: str,
+    event_id: str,
+    grp: pd.DataFrame,
+    rule: InteractionDecisionRule,
+    violations: list[str],
+) -> None:
+    present_arms = set(grp["arm"].unique())
+    if present_arms != set(REQUIRED_ARMS):
+        violations.append(f"missing_arms:{panel_id}:{event_id}")
+        return
+    if (grp.groupby("site_id", sort=False)["sealed_outcome"].nunique() > 1).any():
+        violations.append(f"inconsistent_sealed_outcome_across_arms:{panel_id}:{event_id}")
+    if grp.groupby("arm", sort=False).size().nunique() > 1:
+        violations.append(f"unmatched_arm_budget:{panel_id}:{event_id}")
+    for arm, arm_df in grp.groupby("arm", sort=True):
+        batches = sorted(int(b) for b in arm_df["batch_idx"].unique())
+        expected_batches = min(rule.n_batches, len(arm_df))
+        if batches != list(range(expected_batches)):
+            violations.append(f"missing_batches:{panel_id}:{event_id}:{arm}")
+        if arm.endswith("_no_reports"):
+            if (arm_df["reports_consumed_count"].astype(int) != 0).any():
+                violations.append(f"no_reports_arm_consumed_reports:{panel_id}:{event_id}:{arm}")
+        elif arm.endswith("_delayed"):
+            _check_delayed_feedback_timing(arm_df, rule, panel_id, event_id, arm, violations)
 
 
 def validate_action_ledger(
@@ -448,16 +463,7 @@ def validate_action_ledger(
         violations.append("duplicate_site_inspection_detected")
 
     for (panel_id, event_id), grp in actions.groupby(["panel_id", "event_id"], sort=True):
-        present_arms = set(grp["arm"].unique())
-        if present_arms != set(REQUIRED_ARMS):
-            violations.append(f"missing_arms:{panel_id}:{event_id}")
-            continue
-        for arm, arm_df in grp.groupby("arm", sort=True):
-            batches = sorted(int(b) for b in arm_df["batch_idx"].unique())
-            if batches != list(range(rule.n_batches)):
-                violations.append(f"missing_batches:{panel_id}:{event_id}:{arm}")
-            if arm.endswith("_delayed"):
-                _check_delayed_feedback_timing(arm_df, rule, panel_id, event_id, arm, violations)
+        _validate_event_ledger_group(str(panel_id), str(event_id), grp, rule, violations)
     return violations
 
 
@@ -469,16 +475,42 @@ def _check_delayed_feedback_timing(
     arm: str,
     violations: list[str],
 ) -> None:
-    min_required = arm_df["batch_idx"].astype(int) + rule.feedback_delay_batches + 1
-    if (arm_df["report_available_batch"].astype(int) < min_required).any():
+    batch_col = arm_df["batch_idx"].astype(int)
+    avail_batch_col = arm_df["report_available_batch"].astype(int)
+    consumed_col = arm_df["reports_consumed_count"].astype(int)
+    min_required = batch_col + rule.feedback_delay_batches + 1
+    if (avail_batch_col < min_required).any():
         violations.append(f"early_feedback_batch:{panel_id}:{event_id}:{arm}")
-    early_mask = arm_df["batch_idx"].astype(int) <= rule.feedback_delay_batches
-    if (arm_df.loc[early_mask, "reports_consumed_count"].astype(int) > 0).any():
+    early_mask = batch_col <= rule.feedback_delay_batches
+    if (consumed_col.loc[early_mask] > 0).any():
         violations.append(f"early_feedback_consumed:{panel_id}:{event_id}:{arm}")
+    if (consumed_col < 0).any():
+        violations.append(f"negative_reports_consumed:{panel_id}:{event_id}:{arm}")
+    for b_idx in sorted(int(b) for b in batch_col.unique()):
+        max_avail = int(((batch_col < b_idx) & (avail_batch_col <= b_idx)).sum())
+        if (consumed_col.loc[batch_col == b_idx] > max_avail).any():
+            violations.append(f"excess_reports_consumed:{panel_id}:{event_id}:{arm}")
+            break
     dec_ts = pd.to_datetime(arm_df["decision_utc"], utc=True)
     avail_ts = pd.to_datetime(arm_df["report_available_utc"], utc=True)
-    if (avail_ts <= dec_ts).any():
+    if _has_early_availability_timestamp(batch_col, avail_batch_col, dec_ts, avail_ts):
         violations.append(f"early_feedback_timestamp:{panel_id}:{event_id}:{arm}")
+
+
+def _has_early_availability_timestamp(
+    batch_col: pd.Series,
+    avail_batch_col: pd.Series,
+    dec_ts: pd.Series,
+    avail_ts: pd.Series,
+) -> bool:
+    if (avail_ts <= dec_ts).any():
+        return True
+    batch_dec_max = dec_ts.groupby(batch_col).max().to_dict()
+    for avail_b, ts in zip(avail_batch_col.tolist(), avail_ts.tolist(), strict=True):
+        prior_dec = batch_dec_max.get(avail_b - 1)
+        if prior_dec is not None and ts <= prior_dec:
+            return True
+    return False
 
 
 def evaluate_delayed_report_actions(
@@ -545,28 +577,20 @@ def package_delayed_report_bundle(
     """Run and package a self-contained replayable delayed-report discovery bundle (.zip)."""
     actions = simulate_delayed_report_actions(inputs, rule)
     verdict = evaluate_delayed_report_actions(actions, rule)
-    dest = Path(out_path)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-
     members: dict[str, bytes] = {
         "rule.json": canonical_json_dumps(rule.model_dump(mode="json")).encode("utf-8"),
         "inputs.json": canonical_json_dumps(list(inputs)).encode("utf-8"),
         "actions.csv": actions.to_csv(index=False).encode("utf-8"),
         "verdict.json": canonical_json_dumps(verdict.model_dump(mode="json")).encode("utf-8"),
     }
-    manifest = {
+    manifest_extra = {
         "schema_version": "honua.fire.discovery_bundle.v1",
         "study_id": rule.study_id,
         "rule_digest": rule.sha256(),
         "feedback_provenance": rule.feedback_provenance,
         "source_module_sha256": _source_module_sha256(),
-        "files": {name: hashlib.sha256(data).hexdigest() for name, data in sorted(members.items())},
     }
-    members["manifest.json"] = canonical_json_dumps(manifest).encode("utf-8")
-
-    with zipfile.ZipFile(dest, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for name in sorted(members):
-            zf.writestr(name, members[name])
+    dest = write_verified_zip_bundle(out_path, members, manifest_extra)
     return dest, verdict
 
 
@@ -583,17 +607,10 @@ def verify_delayed_report_bundle(
 
 
 def _verify_in_fresh_process(bundle_path: Path) -> DelayedReportVerificationResult:
-    code = (
-        "import json, sys; "
-        "from honua_fire.discovery.delayed_report import _verify_in_current_process; "
-        "res = _verify_in_current_process(sys.argv[1], fresh_process_flag=True); "
-        "print(res.model_dump_json())"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-B", "-c", code, str(bundle_path)],
-        capture_output=True,
-        text=True,
-        check=False,
+    proc = run_subprocess_verifier(
+        "honua_fire.discovery.delayed_report",
+        "_verify_in_current_process",
+        bundle_path,
     )
     if proc.returncode != 0:
         return DelayedReportVerificationResult(
@@ -609,48 +626,56 @@ def _verify_in_fresh_process(bundle_path: Path) -> DelayedReportVerificationResu
     return DelayedReportVerificationResult.model_validate_json(proc.stdout.strip())
 
 
+def _check_bundle_manifest_metadata(
+    manifest: dict[str, Any],
+    rule: InteractionDecisionRule,
+    violations: list[str],
+) -> None:
+    if manifest.get("rule_digest") != rule.sha256():
+        violations.append("rule_digest_mismatch")
+    if manifest.get("feedback_provenance") != rule.feedback_provenance:
+        violations.append("feedback_provenance_mismatch")
+    if manifest.get("source_module_sha256") != _source_module_sha256():
+        violations.append("source_module_sha256_mismatch")
+
+
 def _verify_in_current_process(
     bundle_path: Path | str,
     *,
     fresh_process_flag: bool,
 ) -> DelayedReportVerificationResult:
     path = Path(bundle_path).resolve()
-    violations: list[str] = []
-    with zipfile.ZipFile(path, mode="r") as zf:
-        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
-        file_hashes: dict[str, str] = manifest.get("files", {})
-        for name, expected_hash in sorted(file_hashes.items()):
-            actual_hash = hashlib.sha256(zf.read(name)).hexdigest()
-            if actual_hash != expected_hash:
-                violations.append(f"sha256_mismatch:{name}")
-        rule = InteractionDecisionRule.model_validate(
-            json.loads(zf.read("rule.json").decode("utf-8"))
-        )
-        inputs = json.loads(zf.read("inputs.json").decode("utf-8"))
-        stored_actions = pd.read_csv(zf.open("actions.csv"), keep_default_na=False)
-        stored_verdict = DelayedReportStudyVerdict.model_validate(
-            json.loads(zf.read("verdict.json").decode("utf-8"))
-        )
+    manifest, members, violations = read_and_verify_zip_bundle(
+        path,
+        required_files=("rule.json", "inputs.json", "actions.csv", "verdict.json"),
+    )
+    rule = InteractionDecisionRule.model_validate(json.loads(members["rule.json"].decode("utf-8")))
+    inputs = json.loads(members["inputs.json"].decode("utf-8"))
+    stored_actions = pd.read_csv(io.BytesIO(members["actions.csv"]), keep_default_na=False)
+    stored_verdict = DelayedReportStudyVerdict.model_validate(
+        json.loads(members["verdict.json"].decode("utf-8"))
+    )
 
     manifest_intact = not violations
-    if manifest.get("rule_digest") != rule.sha256():
-        violations.append("rule_digest_mismatch")
+    _check_bundle_manifest_metadata(manifest, rule, violations)
+    violations.extend(validate_action_ledger(stored_actions, rule))
 
-    ledger_violations = validate_action_ledger(stored_actions, rule)
-    violations.extend(ledger_violations)
-
-    replayed_actions = simulate_delayed_report_actions(inputs, rule)
-    stored_csv = stored_actions.to_csv(index=False)
-    replayed_csv = replayed_actions.to_csv(index=False)
-    actions_exact = stored_csv == replayed_csv
-    if not actions_exact:
-        violations.append("replayed_actions_diverged_from_stored_ledger")
+    if rule.feedback_provenance == "observed_field_reports":
+        violations.append("provenance_spoof:simulated_bundle_cannot_claim_observed_field_reports")
+        actions_exact = False
+    else:
+        replayed_actions = simulate_delayed_report_actions(inputs, rule)
+        actions_exact = stored_actions.to_csv(index=False) == replayed_actions.to_csv(index=False)
+        if not actions_exact:
+            violations.append("replayed_actions_diverged_from_stored_ledger")
 
     recomputed_verdict = evaluate_delayed_report_actions(stored_actions, rule)
     if recomputed_verdict.verdict != stored_verdict.verdict:
         violations.append(
             f"verdict_mismatch:stored={stored_verdict.verdict}:recomputed={recomputed_verdict.verdict}"
         )
+    elif recomputed_verdict.model_dump(mode="json") != stored_verdict.model_dump(mode="json"):
+        violations.append("verdict_payload_mismatch")
 
     final_verdict: InteractionVerdict = (
         "INVALID_EVALUATION" if violations else recomputed_verdict.verdict

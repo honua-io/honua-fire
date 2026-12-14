@@ -19,6 +19,7 @@ and identical review budgets:
 from __future__ import annotations
 
 import hashlib
+import math
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -53,6 +54,99 @@ ADAPTIVE_ARMS: tuple[str, ...] = (
     "nearest_neighbor_local",
     "adaptive_neighborhood_partial_pool",
 )
+
+EARTH_RADIUS_M = 6_371_008.8
+
+
+def _extract_finite_float(df: pd.DataFrame, col: str) -> np.ndarray:
+    arr = pd.to_numeric(df[col], errors="raise").to_numpy(dtype=float)
+    if not np.all(np.isfinite(arr)):
+        raise ValueError(f"Coordinate column {col!r} contains non-finite values.")
+    return arr
+
+
+def _unit_normalize_meters(x_m: np.ndarray, y_m: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    x_min, x_max = float(np.min(x_m)), float(np.max(x_m))
+    y_min, y_max = float(np.min(y_m)), float(np.max(y_m))
+    span = max(x_max - x_min, y_max - y_min)
+    if span <= 0.0:
+        half = np.full(len(x_m), 0.5, dtype=float)
+        return half, half.copy()
+    return (x_m - x_min) / span, (y_m - y_min) / span
+
+
+def _project_wgs84_event(lat: np.ndarray, lon: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    if np.any((lat < -90.0) | (lat > 90.0)) or np.any((lon < -180.0) | (lon > 180.0)):
+        raise ValueError(
+            "WGS84 coordinates out of valid bounds (lat in [-90, 90], lon in [-180, 180])."
+        )
+    mean_lat = float(np.mean(lat))
+    mean_lon = float(np.mean(lon))
+    mean_lat_rad = math.radians(mean_lat)
+    dlat_rad = np.deg2rad(lat - mean_lat)
+    dlon_rad = np.deg2rad(lon - mean_lon)
+    x_m = dlon_rad * EARTH_RADIUS_M * math.cos(mean_lat_rad)
+    y_m = dlat_rad * EARTH_RADIUS_M
+    return x_m, y_m
+
+
+def _event_group_indices(df: pd.DataFrame) -> list[np.ndarray]:
+    group_cols = [c for c in ("panel_id", "event_id") if c in df.columns]
+    if not group_cols:
+        return [np.arange(len(df), dtype=int)]
+    return [
+        np.asarray(idx, dtype=int)
+        for idx in df.groupby(group_cols, sort=False, dropna=False).indices.values()
+    ]
+
+
+def normalize_geospatial_roster(df: pd.DataFrame) -> pd.DataFrame:
+    """Normalize WGS84 ``(lat, lon)``, projected meters ``(x_m, y_m)``, or legacy ``(x, y)``.
+
+    - ``(lat, lon)``: projects each event into local tangent-plane meters ``(x_m, y_m)``
+      around the event centroid and computes aspect-preserving unit-scale ``(x, y)``.
+    - ``(x_m, y_m)``: preserves projected meters directly and computes aspect-preserving
+      unit-scale ``(x, y)``.
+    - ``(x, y)``: validates finite coordinates and passes through cleanly.
+    """
+    if df.empty:
+        raise ValueError("Geospatial roster must not be empty.")
+    out = df.copy()
+    cols = set(out.columns)
+
+    if {"lat", "lon"}.issubset(cols):
+        lat = _extract_finite_float(out, "lat")
+        lon = _extract_finite_float(out, "lon")
+        x_m = np.empty(len(out), dtype=float)
+        y_m = np.empty(len(out), dtype=float)
+        xs = np.empty(len(out), dtype=float)
+        ys = np.empty(len(out), dtype=float)
+        for pos in _event_group_indices(out):
+            ex_m, ey_m = _project_wgs84_event(lat[pos], lon[pos])
+            ex, ey = _unit_normalize_meters(ex_m, ey_m)
+            x_m[pos], y_m[pos], xs[pos], ys[pos] = ex_m, ey_m, ex, ey
+        out["x_m"], out["y_m"], out["x"], out["y"] = x_m, y_m, xs, ys
+        return out
+
+    if {"x_m", "y_m"}.issubset(cols):
+        x_m = _extract_finite_float(out, "x_m")
+        y_m = _extract_finite_float(out, "y_m")
+        xs = np.empty(len(out), dtype=float)
+        ys = np.empty(len(out), dtype=float)
+        for pos in _event_group_indices(out):
+            ex, ey = _unit_normalize_meters(x_m[pos], y_m[pos])
+            xs[pos], ys[pos] = ex, ey
+        out["x_m"], out["y_m"], out["x"], out["y"] = x_m, y_m, xs, ys
+        return out
+
+    if {"x", "y"}.issubset(cols):
+        _extract_finite_float(out, "x")
+        _extract_finite_float(out, "y")
+        return out
+
+    raise ValueError(
+        "Geospatial roster must contain ('lat', 'lon'), ('x_m', 'y_m'), or ('x', 'y') columns."
+    )
 
 
 def _sim_noisy_report(event_id: str, site_id: str, outcome: int) -> int:
@@ -184,6 +278,8 @@ def build_within_fire_mixed_regime_inputs(
 
 def _local_spacing_bandwidth(xs: np.ndarray, ys: np.ndarray, k: int = 6) -> np.ndarray:
     """Compute each building's local neighborhood spacing scale (k-NN distance)."""
+    if len(xs) <= 1:
+        return np.full(len(xs), 0.10, dtype=float)
     dx = xs[:, None] - xs[None, :]
     dy = ys[:, None] - ys[None, :]
     dists = np.sqrt(dx * dx + dy * dy)
@@ -247,7 +343,7 @@ def run_within_fire_adaptive_policy(
     spec: NativeExperimentSpec,
 ) -> pd.DataFrame:
     """Registered native runner for the within-fire neighborhood adaptive triage study."""
-    df = pd.DataFrame(inputs)
+    df = normalize_geospatial_roster(pd.DataFrame(inputs))
     all_arms = (spec.candidate_arm, *spec.comparator_arms)
     actions: list[dict[str, Any]] = []
 
@@ -304,14 +400,15 @@ def _simulate_single_adaptive_arm(
 ) -> list[dict[str, Any]]:
     n_sites = len(site_ids)
     total_budget = min(spec.budget_slots, n_sites)
-    per_batch = max(1, total_budget // spec.n_batches)
+    base_per_batch, remainder = divmod(total_budget, spec.n_batches)
     selected = np.zeros(n_sites, dtype=bool)
     scheduled: list[tuple[int, int, int]] = []
     out: list[dict[str, Any]] = []
     slot_idx = 0
 
     for batch_idx in range(spec.n_batches):
-        if slot_idx >= total_budget:
+        batch_quota = base_per_batch + (1 if batch_idx < remainder else 0)
+        if slot_idx >= total_budget or batch_quota <= 0:
             break
         remaining = np.flatnonzero(~selected)
         avail = [(i, v) for avail_b, i, v in scheduled if avail_b <= batch_idx]
@@ -325,7 +422,7 @@ def _simulate_single_adaptive_arm(
             remaining=remaining,
             available_reports=avail,
         )
-        take = min(per_batch, total_budget - slot_idx, len(remaining))
+        take = min(batch_quota, total_budget - slot_idx, len(remaining))
         order = sorted(
             range(len(remaining)),
             key=lambda pos: (-round(float(scores[pos]), 9), site_ids[remaining[pos]]),

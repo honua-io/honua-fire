@@ -6,7 +6,8 @@ import hashlib
 import json
 import math
 import struct
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -21,12 +22,7 @@ from honua_fire.catalog.offline_snapshots import (
     bboxes_intersect,
     match_offline_snapshot,
 )
-from honua_fire.contracts import (
-    AvailabilityMode,
-    ClaimState,
-    EvidenceLevel,
-    sha256_canonical,
-)
+from honua_fire.contracts import AvailabilityMode, ClaimState, EvidenceLevel, sha256_canonical
 from honua_fire.governance import TemporalCutoffError, assert_open_license
 from honua_fire.security.netguard import (
     DEFAULT_ALLOWED_HOSTS,
@@ -99,14 +95,24 @@ _CATEGORY_PRIORITY: dict[str, tuple[str, ...]] = {
 }
 
 _GEOJSON_GEOMETRY_TYPES = frozenset(
+    {"Point", "MultiPoint", "LineString", "MultiLineString", "Polygon", "MultiPolygon", "GeometryCollection"}
+)
+_WKB_TYPE_NAMES: dict[int, str] = {
+    1: "Point",
+    2: "LineString",
+    3: "Polygon",
+    4: "MultiPoint",
+    5: "MultiLineString",
+    6: "MultiPolygon",
+    7: "GeometryCollection",
+}
+_PROJECTED_CRS_MARKERS = (
+    "UTM", "ZONE", "MERCATOR", "ALBERS", "LAMBERT", "STATEPLANE", "PROJECTED", "3857", "326", "327",
+)
+_WGS84_CRS_NAMES = frozenset(
     {
-        "Point",
-        "MultiPoint",
-        "LineString",
-        "MultiLineString",
-        "Polygon",
-        "MultiPolygon",
-        "GeometryCollection",
+        "CRS84", "OGC:CRS84", "EPSG:4326", "WGS84", "WGS 84", "WGS 84 (CRS84)",
+        "URN:OGC:DEF:CRS:OGC:1.3:CRS84", "URN:OGC:DEF:CRS:EPSG::4326", "URN:OGC:DEF:CRS:OGC:2:84",
     }
 )
 
@@ -294,6 +300,23 @@ class RegionalComparison(BaseModel):
     summary_notes: tuple[str, ...]
 
 
+@dataclass
+class _OverlayAccum:
+    """Mutable accumulator for geometry/CRS validation across GeoJSON and GeoParquet overlays."""
+
+    geom_types: set[str] = field(default_factory=set)
+    coords: list[tuple[float, float]] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    def bbox(self) -> tuple[float, float, float, float] | None:
+        if not self.coords:
+            return None
+        lons = [c[0] for c in self.coords]
+        lats = [c[1] for c in self.coords]
+        return (min(lons), min(lats), max(lons), max(lats))
+
+
 def _parse_utc(value: datetime | str, *, label: str) -> datetime:
     if isinstance(value, str):
         text = value.strip()
@@ -318,7 +341,9 @@ def _validate_bbox_wgs84(
     bbox_wgs84: tuple[float, float, float, float] | Sequence[float],
 ) -> tuple[float, float, float, float]:
     if len(bbox_wgs84) != 4:
-        raise ValueError(f"bbox_wgs84 must have 4 coordinates (min_lon, min_lat, max_lon, max_lat), got {len(bbox_wgs84)}.")
+        raise ValueError(
+            f"bbox_wgs84 must have 4 coordinates (min_lon, min_lat, max_lon, max_lat), got {len(bbox_wgs84)}."
+        )
     min_lon, min_lat, max_lon, max_lat = (float(v) for v in bbox_wgs84)
     vals = (min_lon, min_lat, max_lon, max_lat)
     if not all(math.isfinite(v) for v in vals):
@@ -353,17 +378,9 @@ def load_registry(registry_path: Path | str | None = None) -> CatalogRegistry:
         if entry.resource_id in seen_ids:
             raise ValueError(f"Duplicate resource_id in catalog registry: {entry.resource_id!r}")
         seen_ids.add(entry.resource_id)
-
-        # Enforce permissive open-license policy on every single curated resource.
         assert_open_license(entry.license_id, asset_name=entry.resource_id)
-
-        # Verify every configured endpoint_host is a safe public HTTPS host (no SSRF/IMDS/VSI).
         probe_path = entry.probe_path if entry.probe_path.startswith("/") else f"/{entry.probe_path}"
-        validate_url(
-            f"https://{entry.endpoint_host}{probe_path}",
-            allowed_hosts=None,
-            resolve_dns=False,
-        )
+        validate_url(f"https://{entry.endpoint_host}{probe_path}", allowed_hosts=None, resolve_dns=False)
 
     for entry in registry.resources:
         for fb_id in entry.fallback_ids:
@@ -371,21 +388,16 @@ def load_registry(registry_path: Path | str | None = None) -> CatalogRegistry:
                 raise ValueError(
                     f"Resource {entry.resource_id!r} references unknown fallback_id {fb_id!r}."
                 )
-
     return registry
 
 
 def get_approved_catalog_hosts(registry: CatalogRegistry | None = None) -> frozenset[str]:
     """Return the approved HTTPS host allowlist derived from netguard defaults and registry.yaml."""
-    reg = registry if registry is not None else load_registry()
-    return reg.approved_hosts()
+    return (registry if registry is not None else load_registry()).approved_hosts()
 
 
 def validate_live_probe_url(
-    url: str,
-    *,
-    allowed_hosts: Collection[str] | None = None,
-    resolve_dns: bool = False,
+    url: str, *, allowed_hosts: Collection[str] | None = None, resolve_dns: bool = False
 ) -> str:
     """Validate an optional live discovery probe URL strictly through netguard.validate_url."""
     hosts = allowed_hosts if allowed_hosts is not None else get_approved_catalog_hosts()
@@ -400,19 +412,12 @@ def validate_live_probe_url(
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as fp:
-        while True:
-            chunk = fp.read(65536)
-            if not chunk:
-                break
+        for chunk in iter(lambda: fp.read(65536), b""):
             digest.update(chunk)
     return digest.hexdigest()
 
 
-def _validate_overlay_path(
-    layer_path: Path | str,
-    *,
-    allowed_local_root: Path | str | None = None,
-) -> Path:
+def _validate_overlay_path(layer_path: Path | str, *, allowed_local_root: Path | str | None = None) -> Path:
     raw_str = str(layer_path)
     if "\x00" in raw_str:
         raise OverlaySecurityError(f"Local overlay path contains null byte: {raw_str!r}")
@@ -423,7 +428,6 @@ def _validate_overlay_path(
         raise OverlaySecurityError(
             f"Path traversal component ('..') is prohibited in local overlay path: {raw_str!r}"
         )
-
     assert_safe_data_file(p)
     suffix = p.suffix.lower()
     if suffix not in _ALLOWED_OVERLAY_EXTENSIONS:
@@ -431,15 +435,13 @@ def _validate_overlay_path(
             f"Unsupported local overlay format {suffix!r} for {p.name!r}. "
             f"Allowed formats: {sorted(_ALLOWED_OVERLAY_EXTENSIONS)}"
         )
-
     if not p.exists() or not p.is_file():
         raise FileNotFoundError(f"Local overlay file does not exist: {p.name}")
 
     resolved = p.resolve()
     if allowed_local_root is not None:
-        root_resolved = Path(allowed_local_root).resolve()
         try:
-            resolved.relative_to(root_resolved)
+            resolved.relative_to(Path(allowed_local_root).resolve())
         except ValueError as exc:
             raise OverlaySecurityError(
                 f"Local overlay {p.name!r} escapes allowed_local_root directory."
@@ -448,38 +450,12 @@ def _validate_overlay_path(
         raise OverlaySecurityError(
             f"Symlink local overlay {p.name!r} rejected without an explicit allowed_local_root."
         )
-
     return resolved
 
 
 def _is_wgs84_crs_name(text: str) -> bool:
     norm = " ".join(text.strip().upper().split())
-    projected_markers = (
-        "UTM",
-        "ZONE",
-        "MERCATOR",
-        "ALBERS",
-        "LAMBERT",
-        "STATEPLANE",
-        "PROJECTED",
-        "3857",
-        "326",
-        "327",
-    )
-    if any(marker in norm for marker in projected_markers):
-        return False
-    exact_allowed = {
-        "CRS84",
-        "OGC:CRS84",
-        "EPSG:4326",
-        "WGS84",
-        "WGS 84",
-        "WGS 84 (CRS84)",
-        "URN:OGC:DEF:CRS:OGC:1.3:CRS84",
-        "URN:OGC:DEF:CRS:EPSG::4326",
-        "URN:OGC:DEF:CRS:OGC:2:84",
-    }
-    return norm in exact_allowed
+    return not any(m in norm for m in _PROJECTED_CRS_MARKERS) and norm in _WGS84_CRS_NAMES
 
 
 def _is_wgs84_crs_spec(crs_obj: Any) -> bool:
@@ -488,13 +464,11 @@ def _is_wgs84_crs_spec(crs_obj: Any) -> bool:
     if isinstance(crs_obj, str):
         return _is_wgs84_crs_name(crs_obj)
     if isinstance(crs_obj, dict):
-        # Explicit authority/code ID in PROJJSON is authoritative when present.
         crs_id = crs_obj.get("id")
         if isinstance(crs_id, dict) and crs_id.get("authority") and crs_id.get("code") is not None:
             auth = str(crs_id.get("authority", "")).strip().upper()
             code = str(crs_id.get("code", "")).strip().upper()
             return (auth == "EPSG" and code == "4326") or (auth == "OGC" and code == "CRS84")
-        # PROJJSON type check: ProjectedCRS is never geographic WGS84.
         if str(crs_obj.get("type", "")).strip().lower() == "projectedcrs":
             return False
         name = crs_obj.get("name")
@@ -523,242 +497,358 @@ def _describe_crs(crs_obj: Any) -> str:
     return "UNKNOWN_CRS"
 
 
-def _validate_position(pos: Any, *, coords_out: list[tuple[float, float]], errors: list[str]) -> None:
+def _validate_position(pos: Any, acc: _OverlayAccum) -> None:
     if not isinstance(pos, (list, tuple)) or len(pos) < 2:
-        errors.append("Geometry position must be a [lon, lat] sequence of at least 2 numbers.")
+        acc.errors.append("Geometry position must be a [lon, lat] sequence of at least 2 numbers.")
         return
     try:
-        lon = float(pos[0])
-        lat = float(pos[1])
+        lon, lat = float(pos[0]), float(pos[1])
     except (TypeError, ValueError):
-        errors.append(f"Non-numeric geometry coordinate encountered: {pos!r}")
+        acc.errors.append(f"Non-numeric geometry coordinate encountered: {pos!r}")
         return
     if not (math.isfinite(lon) and math.isfinite(lat)):
-        errors.append(f"Non-finite geometry coordinate encountered: {(lon, lat)!r}")
+        acc.errors.append(f"Non-finite geometry coordinate encountered: {(lon, lat)!r}")
         return
     if not (-180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0):
-        errors.append(
+        acc.errors.append(
             f"Coordinate ({lon}, {lat}) is outside WGS84 lon/lat bounds [-180,180]x[-90,90] (possible unprojected CRS)."
         )
         return
-    coords_out.append((lon, lat))
+    acc.coords.append((lon, lat))
 
 
-def _validate_linear_ring(ring: Any, *, coords_out: list[tuple[float, float]], errors: list[str]) -> None:
+def _validate_linear_ring(ring: Any, acc: _OverlayAccum) -> None:
     if not isinstance(ring, list) or len(ring) < 4:
-        errors.append("Polygon linear ring must have at least 4 positions.")
+        acc.errors.append("Polygon linear ring must have at least 4 positions.")
         return
-    ring_start_len = len(coords_out)
+    ring_start = len(acc.coords)
     for pos in ring:
-        _validate_position(pos, coords_out=coords_out, errors=errors)
-    if len(coords_out) - ring_start_len == len(ring):
-        first = coords_out[ring_start_len]
-        last = coords_out[-1]
-        if first != last:
-            errors.append("Polygon linear ring is not closed (first position != last position).")
+        _validate_position(pos, acc)
+    if len(acc.coords) - ring_start == len(ring) and acc.coords[ring_start] != acc.coords[-1]:
+        acc.errors.append("Polygon linear ring is not closed (first position != last position).")
 
 
-def _validate_geojson_geometry(
-    geom: Any,
-    *,
-    geom_types: set[str],
-    coords_out: list[tuple[float, float]],
-    errors: list[str],
-) -> None:
+def _validate_pos_seq(coords: Any, acc: _OverlayAccum, min_len: int, empty_error: str) -> None:
+    if not isinstance(coords, list) or len(coords) < min_len:
+        acc.errors.append(empty_error)
+        return
+    for pos in coords:
+        _validate_position(pos, acc)
+
+
+def _validate_multi_linestring(coords: Any, acc: _OverlayAccum) -> None:
+    if not isinstance(coords, list) or not coords:
+        acc.errors.append("MultiLineString must contain at least one LineString.")
+        return
+    for line in coords:
+        _validate_pos_seq(
+            line, acc, 2, "Each LineString in MultiLineString must contain at least 2 positions."
+        )
+
+
+def _validate_polygon(coords: Any, acc: _OverlayAccum, empty_error: str) -> None:
+    if not isinstance(coords, list) or not coords:
+        acc.errors.append(empty_error)
+        return
+    for ring in coords:
+        _validate_linear_ring(ring, acc)
+
+
+def _validate_multi_polygon(coords: Any, acc: _OverlayAccum) -> None:
+    if not isinstance(coords, list) or not coords:
+        acc.errors.append("MultiPolygon must contain at least one Polygon.")
+        return
+    for poly in coords:
+        _validate_polygon(
+            poly, acc, "Each Polygon in MultiPolygon must contain at least one linear ring."
+        )
+
+
+_GEOJSON_COORD_VALIDATORS: dict[str, Callable[[Any, _OverlayAccum], None]] = {
+    "Point": _validate_position,
+    "MultiPoint": lambda c, acc: _validate_pos_seq(c, acc, 1, "MultiPoint must contain at least one position."),
+    "LineString": lambda c, acc: _validate_pos_seq(c, acc, 2, "LineString must contain at least 2 positions."),
+    "MultiLineString": _validate_multi_linestring,
+    "Polygon": lambda c, acc: _validate_polygon(c, acc, "Polygon must contain at least one linear ring."),
+    "MultiPolygon": _validate_multi_polygon,
+}
+
+
+def _validate_geojson_geometry(geom: Any, acc: _OverlayAccum) -> None:
     if not isinstance(geom, dict):
-        errors.append("Geometry object must be a JSON object.")
+        acc.errors.append("Geometry object must be a JSON object.")
         return
     gtype = geom.get("type")
     if gtype not in _GEOJSON_GEOMETRY_TYPES:
-        errors.append(f"Unsupported or missing GeoJSON geometry type: {gtype!r}")
+        acc.errors.append(f"Unsupported or missing GeoJSON geometry type: {gtype!r}")
         return
-    geom_types.add(gtype)
+    acc.geom_types.add(gtype)
 
     if gtype == "GeometryCollection":
         geoms = geom.get("geometries")
         if not isinstance(geoms, list) or not geoms:
-            errors.append("GeometryCollection must contain a non-empty 'geometries' list.")
+            acc.errors.append("GeometryCollection must contain a non-empty 'geometries' list.")
             return
         for sub in geoms:
-            _validate_geojson_geometry(sub, geom_types=geom_types, coords_out=coords_out, errors=errors)
+            _validate_geojson_geometry(sub, acc)
         return
 
-    coords = geom.get("coordinates")
-    if gtype == "Point":
-        _validate_position(coords, coords_out=coords_out, errors=errors)
-    elif gtype == "MultiPoint":
-        if not isinstance(coords, list) or not coords:
-            errors.append("MultiPoint must contain at least one position.")
-            return
-        for pos in coords:
-            _validate_position(pos, coords_out=coords_out, errors=errors)
-    elif gtype == "LineString":
-        if not isinstance(coords, list) or len(coords) < 2:
-            errors.append("LineString must contain at least 2 positions.")
-            return
-        for pos in coords:
-            _validate_position(pos, coords_out=coords_out, errors=errors)
-    elif gtype == "MultiLineString":
-        if not isinstance(coords, list) or not coords:
-            errors.append("MultiLineString must contain at least one LineString.")
-            return
-        for line in coords:
-            if not isinstance(line, list) or len(line) < 2:
-                errors.append("Each LineString in MultiLineString must contain at least 2 positions.")
-                continue
-            for pos in line:
-                _validate_position(pos, coords_out=coords_out, errors=errors)
-    elif gtype == "Polygon":
-        if not isinstance(coords, list) or not coords:
-            errors.append("Polygon must contain at least one linear ring.")
-            return
-        for ring in coords:
-            _validate_linear_ring(ring, coords_out=coords_out, errors=errors)
-    elif gtype == "MultiPolygon":
-        if not isinstance(coords, list) or not coords:
-            errors.append("MultiPolygon must contain at least one Polygon.")
-            return
-        for poly in coords:
-            if not isinstance(poly, list) or not poly:
-                errors.append("Each Polygon in MultiPolygon must contain at least one linear ring.")
-                continue
-            for ring in poly:
-                _validate_linear_ring(ring, coords_out=coords_out, errors=errors)
+    _GEOJSON_COORD_VALIDATORS[gtype](geom.get("coordinates"), acc)
 
 
-def _coords_to_bbox(coords: list[tuple[float, float]]) -> tuple[float, float, float, float] | None:
-    if not coords:
+def _read_wkb_uint32(buf: bytes, offset: int, endian: str, err: str, acc: _OverlayAccum) -> tuple[int, int] | None:
+    if offset + 4 > len(buf):
+        acc.errors.append(err)
         return None
-    lons = [c[0] for c in coords]
-    lats = [c[1] for c in coords]
-    return (min(lons), min(lats), max(lons), max(lats))
+    return struct.unpack_from(f"{endian}I", buf, offset)[0], offset + 4
 
 
-def _parse_wkb_geometry(
-    raw: bytes,
-    *,
-    geom_types: set[str],
-    coords_out: list[tuple[float, float]],
-    errors: list[str],
-) -> None:
+def _read_wkb_header(buf: bytes, offset: int, acc: _OverlayAccum) -> tuple[str, int, str, int, int] | None:
+    if offset + 5 > len(buf):
+        acc.errors.append("Unexpected end of WKB geometry header.")
+        return None
+    byte_order = buf[offset]
+    if byte_order not in (0, 1):
+        acc.errors.append(f"Invalid WKB byte order flag: {byte_order!r}")
+        return None
+    endian = ">" if byte_order == 0 else "<"
+    raw_type = struct.unpack_from(f"{endian}I", buf, offset + 1)[0]
+    offset += 5 + (4 if (raw_type & 0x20000000) else 0)
+    has_z = bool(raw_type & 0x80000000) or (1000 <= (raw_type & 0xFFFF) < 2000) or (3000 <= (raw_type & 0xFFFF) < 4000)
+    has_m = bool(raw_type & 0x40000000) or (2000 <= (raw_type & 0xFFFF) < 4000)
+    base_type = (raw_type & 0xFF) if (raw_type & 0xE0000000) else (raw_type % 1000)
+    gname = _WKB_TYPE_NAMES.get(base_type)
+    if gname is None:
+        acc.errors.append(f"Unsupported WKB geometry type code: {raw_type}")
+        return None
+    return endian, base_type, gname, (2 + int(has_z) + int(has_m)) * 8, offset
+
+
+def _read_wkb_point(
+    buf: bytes, offset: int, endian: str, stride: int, acc: _OverlayAccum
+) -> tuple[tuple[float, float] | None, int]:
+    if offset + stride > len(buf):
+        acc.errors.append("Truncated WKB coordinate tuple.")
+        return None, len(buf)
+    x, y = struct.unpack_from(f"{endian}dd", buf, offset)
+    next_off = offset + stride
+    if not (math.isfinite(x) and math.isfinite(y)):
+        acc.errors.append(f"Non-finite WKB coordinate: {(x, y)!r}")
+        return None, next_off
+    if not (-180.0 <= x <= 180.0 and -90.0 <= y <= 90.0):
+        acc.errors.append(f"WKB coordinate ({x}, {y}) is outside WGS84 lon/lat bounds [-180,180]x[-90,90].")
+        return None, next_off
+    acc.coords.append((x, y))
+    return (x, y), next_off
+
+
+def _read_wkb_linestring(buf: bytes, offset: int, endian: str, stride: int, acc: _OverlayAccum) -> int:
+    parsed = _read_wkb_uint32(buf, offset, endian, "Truncated WKB LineString count.", acc)
+    if parsed is None:
+        return len(buf)
+    n_pts, offset = parsed
+    if n_pts < 2:
+        acc.errors.append("WKB LineString must have at least 2 points.")
+    for _ in range(n_pts):
+        _, offset = _read_wkb_point(buf, offset, endian, stride, acc)
+    return offset
+
+
+def _read_wkb_ring(buf: bytes, offset: int, endian: str, stride: int, acc: _OverlayAccum) -> int:
+    parsed = _read_wkb_uint32(buf, offset, endian, "Truncated WKB Polygon ring length.", acc)
+    if parsed is None:
+        return len(buf)
+    n_pts, offset = parsed
+    if n_pts < 4:
+        acc.errors.append("WKB Polygon ring must have at least 4 points.")
+    first_pt: tuple[float, float] | None = None
+    last_pt: tuple[float, float] | None = None
+    for idx in range(n_pts):
+        pt, offset = _read_wkb_point(buf, offset, endian, stride, acc)
+        if idx == 0:
+            first_pt = pt
+        last_pt = pt
+    if first_pt is not None and last_pt is not None and first_pt != last_pt:
+        acc.errors.append("WKB Polygon ring is not closed.")
+    return offset
+
+
+def _read_wkb_polygon(buf: bytes, offset: int, endian: str, stride: int, acc: _OverlayAccum) -> int:
+    parsed = _read_wkb_uint32(buf, offset, endian, "Truncated WKB Polygon ring count.", acc)
+    if parsed is None:
+        return len(buf)
+    n_rings, offset = parsed
+    if n_rings < 1:
+        acc.errors.append("WKB Polygon must have at least 1 ring.")
+    for _ in range(n_rings):
+        offset = _read_wkb_ring(buf, offset, endian, stride, acc)
+        if offset >= len(buf):
+            break
+    return offset
+
+
+def _read_wkb_geom(buf: bytes, offset: int, acc: _OverlayAccum) -> int:
+    header = _read_wkb_header(buf, offset, acc)
+    if header is None:
+        return len(buf)
+    endian, base_type, gname, stride, offset = header
+    acc.geom_types.add(gname)
+
+    if base_type == 1:
+        return _read_wkb_point(buf, offset, endian, stride, acc)[1]
+    if base_type == 2:
+        return _read_wkb_linestring(buf, offset, endian, stride, acc)
+    if base_type == 3:
+        return _read_wkb_polygon(buf, offset, endian, stride, acc)
+    if base_type in (4, 5, 6, 7):
+        parsed = _read_wkb_uint32(buf, offset, endian, f"Truncated WKB {gname} child count.", acc)
+        if parsed is None:
+            return len(buf)
+        n_geoms, offset = parsed
+        for _ in range(n_geoms):
+            offset = _read_wkb_geom(buf, offset, acc)
+    return offset
+
+
+def _parse_wkb_geometry(raw: bytes, acc: _OverlayAccum) -> None:
     """Minimal pure-Python WKB validator & coordinate extractor (Point/LineString/Polygon/Multi*)."""
     if len(raw) < 5:
-        errors.append("WKB geometry payload is truncated (< 5 bytes).")
+        acc.errors.append("WKB geometry payload is truncated (< 5 bytes).")
         return
+    _read_wkb_geom(raw, 0, acc)
 
-    wkb_type_names = {
-        1: "Point",
-        2: "LineString",
-        3: "Polygon",
-        4: "MultiPoint",
-        5: "MultiLineString",
-        6: "MultiPolygon",
-        7: "GeometryCollection",
-    }
 
-    def _read_geom(buf: bytes, offset: int) -> int:
-        if offset + 5 > len(buf):
-            errors.append("Unexpected end of WKB geometry header.")
-            return len(buf)
-        byte_order = buf[offset]
-        if byte_order == 0:
-            endian = ">"
-        elif byte_order == 1:
-            endian = "<"
+def _validate_geojson_features(features: Any, acc: _OverlayAccum) -> int:
+    if not isinstance(features, list):
+        acc.errors.append("GeoJSON FeatureCollection missing 'features' array.")
+        return 0
+    if not features:
+        acc.warnings.append("GeoJSON FeatureCollection contains 0 features.")
+    for feat in features:
+        if not isinstance(feat, dict) or feat.get("type") != "Feature":
+            acc.errors.append("FeatureCollection item is not a valid GeoJSON Feature object.")
+            continue
+        geom = feat.get("geometry")
+        if geom is None:
+            acc.warnings.append("Feature encountered with null geometry.")
+            continue
+        _validate_geojson_geometry(geom, acc)
+    return len(features)
+
+
+def _validate_geojson_overlay(
+    resolved: Path, acc: _OverlayAccum
+) -> tuple[int, str, bool, tuple[float, float, float, float] | None]:
+    payload = load_safe_json(resolved)
+    crs_label, crs_valid, feature_count = "OGC:CRS84", True, 0
+    if not isinstance(payload, dict):
+        acc.errors.append("GeoJSON root must be a JSON object.")
+        return feature_count, crs_label, crs_valid, None
+
+    if "crs" in payload:
+        crs_label = _describe_crs(payload["crs"])
+        if not _is_wgs84_crs_spec(payload["crs"]):
+            crs_valid = False
+            acc.errors.append(
+                f"GeoJSON declares non-WGS84 CRS {crs_label!r}; RFC 7946 requires WGS84 (OGC:CRS84 / EPSG:4326)."
+            )
+
+    obj_type = payload.get("type")
+    if obj_type == "FeatureCollection":
+        feature_count = _validate_geojson_features(payload.get("features"), acc)
+    elif obj_type == "Feature":
+        feature_count = 1
+        geom = payload.get("geometry")
+        if geom is None:
+            acc.errors.append("Single GeoJSON Feature has null geometry.")
         else:
-            errors.append(f"Invalid WKB byte order flag: {byte_order!r}")
-            return len(buf)
+            _validate_geojson_geometry(geom, acc)
+    elif obj_type in _GEOJSON_GEOMETRY_TYPES:
+        feature_count = 1
+        _validate_geojson_geometry(payload, acc)
+    else:
+        acc.errors.append(f"Unrecognized GeoJSON root type: {obj_type!r}")
+    return feature_count, crs_label, crs_valid, acc.bbox()
 
-        raw_type = struct.unpack_from(f"{endian}I", buf, offset + 1)[0]
-        offset += 5
 
-        has_ewkb_srid = bool(raw_type & 0x20000000)
-        has_z = bool(raw_type & 0x80000000) or (1000 <= (raw_type & 0xFFFF) < 2000) or (3000 <= (raw_type & 0xFFFF) < 4000)
-        has_m = bool(raw_type & 0x40000000) or (2000 <= (raw_type & 0xFFFF) < 4000)
-        base_type = (raw_type & 0xFF) if (raw_type & 0xE0000000) else (raw_type % 1000)
-        if has_ewkb_srid:
-            offset += 4
-        dims = 2 + int(has_z) + int(has_m)
-        point_stride = dims * 8
+def _parse_geoparquet_geo_meta(
+    raw_geo: bytes | None, column_names: list[str], acc: _OverlayAccum
+) -> tuple[str | None, str, str, bool, tuple[float, float, float, float] | None]:
+    if raw_geo is None:
+        if "geometry" in column_names:
+            acc.warnings.append(
+                "Parquet file contains a 'geometry' column without GeoParquet 'geo' schema metadata; assuming WGS84 only after coordinate bounds check."
+            )
+            return "geometry", "WKB", "MISSING_GEO_METADATA", True, None
+        acc.errors.append("Parquet file lacks both GeoParquet 'geo' schema metadata and a 'geometry' column.")
+        return None, "WKB", "OGC:CRS84", False, None
 
-        gname = wkb_type_names.get(base_type)
-        if gname is None:
-            errors.append(f"Unsupported WKB geometry type code: {raw_type}")
-            return len(buf)
-        geom_types.add(gname)
+    try:
+        geo_meta = json.loads(raw_geo.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        acc.errors.append(f"Invalid GeoParquet 'geo' JSON metadata: {exc}")
+        return None, "WKB", "OGC:CRS84", True, None
 
-        def _read_point(pos_off: int) -> tuple[tuple[float, float] | None, int]:
-            if pos_off + point_stride > len(buf):
-                errors.append("Truncated WKB coordinate tuple.")
-                return None, len(buf)
-            x, y = struct.unpack_from(f"{endian}dd", buf, pos_off)
-            if not (math.isfinite(x) and math.isfinite(y)):
-                errors.append(f"Non-finite WKB coordinate: {(x, y)!r}")
-                return None, pos_off + point_stride
-            if not (-180.0 <= x <= 180.0 and -90.0 <= y <= 90.0):
-                errors.append(
-                    f"WKB coordinate ({x}, {y}) is outside WGS84 lon/lat bounds [-180,180]x[-90,90]."
-                )
-                return None, pos_off + point_stride
-            coords_out.append((x, y))
-            return (x, y), pos_off + point_stride
+    if not isinstance(geo_meta, dict):
+        return None, "WKB", "OGC:CRS84", True, None
 
-        if base_type == 1:  # Point
-            _, offset = _read_point(offset)
-            return offset
+    primary_col = geo_meta.get("primary_column")
+    columns_meta = geo_meta.get("columns", {})
+    if not primary_col or not isinstance(columns_meta, dict) or primary_col not in columns_meta:
+        acc.errors.append("GeoParquet 'geo' metadata missing valid 'primary_column' definition.")
+        return primary_col, "WKB", "OGC:CRS84", True, None
 
-        if base_type == 2:  # LineString
-            if offset + 4 > len(buf):
-                errors.append("Truncated WKB LineString count.")
-                return len(buf)
-            n_pts = struct.unpack_from(f"{endian}I", buf, offset)[0]
-            offset += 4
-            if n_pts < 2:
-                errors.append("WKB LineString must have at least 2 points.")
-            for _ in range(n_pts):
-                _, offset = _read_point(offset)
-            return offset
+    col_spec = columns_meta[primary_col]
+    encoding = str(col_spec.get("encoding", "WKB"))
+    crs_obj = col_spec.get("crs")
+    crs_label = _describe_crs(crs_obj)
+    crs_valid = _is_wgs84_crs_spec(crs_obj)
+    if not crs_valid:
+        acc.errors.append(
+            f"GeoParquet primary column {primary_col!r} uses non-WGS84 CRS {crs_label!r}; WGS84 (OGC:CRS84 / EPSG:4326) is required."
+        )
+    meta_bbox: tuple[float, float, float, float] | None = None
+    if isinstance(col_spec.get("bbox"), list) and len(col_spec["bbox"]) == 4:
+        try:
+            meta_bbox = _validate_bbox_wgs84(col_spec["bbox"])
+        except ValueError as exc:
+            acc.errors.append(f"Invalid GeoParquet metadata bbox: {exc}")
+    return primary_col, encoding, crs_label, crs_valid, meta_bbox
 
-        if base_type == 3:  # Polygon
-            if offset + 4 > len(buf):
-                errors.append("Truncated WKB Polygon ring count.")
-                return len(buf)
-            n_rings = struct.unpack_from(f"{endian}I", buf, offset)[0]
-            offset += 4
-            if n_rings < 1:
-                errors.append("WKB Polygon must have at least 1 ring.")
-            for _ in range(n_rings):
-                if offset + 4 > len(buf):
-                    errors.append("Truncated WKB Polygon ring length.")
-                    return len(buf)
-                n_pts = struct.unpack_from(f"{endian}I", buf, offset)[0]
-                offset += 4
-                if n_pts < 4:
-                    errors.append("WKB Polygon ring must have at least 4 points.")
-                first_pt: tuple[float, float] | None = None
-                last_pt: tuple[float, float] | None = None
-                for idx in range(n_pts):
-                    pt, offset = _read_point(offset)
-                    if idx == 0:
-                        first_pt = pt
-                    last_pt = pt
-                if first_pt is not None and last_pt is not None and first_pt != last_pt:
-                    errors.append("WKB Polygon ring is not closed.")
-            return offset
 
-        if base_type in (4, 5, 6, 7):  # Multi* / Collection
-            if offset + 4 > len(buf):
-                errors.append(f"Truncated WKB {gname} child count.")
-                return len(buf)
-            n_geoms = struct.unpack_from(f"{endian}I", buf, offset)[0]
-            offset += 4
-            for _ in range(n_geoms):
-                offset = _read_geom(buf, offset)
-            return offset
+def _scan_geoparquet_column(col_values: Sequence[Any], primary_col: str, encoding: str, acc: _OverlayAccum) -> None:
+    for val in col_values:
+        if val is None:
+            acc.warnings.append("Null geometry row encountered in GeoParquet.")
+        elif isinstance(val, (bytes, bytearray, memoryview)):
+            _parse_wkb_geometry(bytes(val), acc)
+        elif isinstance(val, str):
+            try:
+                geom_obj = json.loads(val)
+            except json.JSONDecodeError:
+                acc.errors.append(f"Invalid GeoJSON string in GeoParquet column {primary_col!r}.")
+                continue
+            _validate_geojson_geometry(geom_obj, acc)
+        else:
+            acc.errors.append(
+                f"Unsupported GeoParquet geometry cell type {type(val).__name__} (encoding={encoding!r})."
+            )
 
-        return offset
 
-    _read_geom(raw, 0)
+def _validate_geoparquet_overlay(
+    resolved: Path, acc: _OverlayAccum
+) -> tuple[int, str, bool, tuple[float, float, float, float] | None]:
+    table = pq.read_table(resolved)
+    metadata = table.schema.metadata or {}
+    primary_col, encoding, crs_label, crs_valid, meta_bbox = _parse_geoparquet_geo_meta(
+        metadata.get(b"geo"), list(table.column_names), acc
+    )
+    if primary_col is not None:
+        if primary_col not in table.column_names:
+            acc.errors.append(f"Declared primary geometry column {primary_col!r} not found in Parquet columns.")
+        else:
+            _scan_geoparquet_column(table[primary_col].to_pylist(), primary_col, encoding, acc)
+    return int(table.num_rows), crs_label, crs_valid, acc.bbox() or meta_bbox
 
 
 def validate_local_overlay(
@@ -769,172 +859,50 @@ def validate_local_overlay(
 ) -> LocalOverlayValidation:
     """Validate a local GeoJSON or GeoParquet analyst overlay with CRS, geometry, and security checks."""
     resolved = _validate_overlay_path(layer_path, allowed_local_root=allowed_local_root)
-    digest = _sha256_file(resolved)
-    suffix = resolved.suffix.lower()
-
-    errors: list[str] = []
-    warnings: list[str] = []
-    geom_types: set[str] = set()
-    coords: list[tuple[float, float]] = []
-    feature_count = 0
-    crs_label = "OGC:CRS84"
-    crs_valid = True
-    overlay_bbox: tuple[float, float, float, float] | None = None
-
-    if suffix in (".geojson", ".json"):
-        fmt = "GeoJSON"
-        payload = load_safe_json(resolved)
-        if not isinstance(payload, dict):
-            errors.append("GeoJSON root must be a JSON object.")
-        else:
-            if "crs" in payload:
-                crs_label = _describe_crs(payload["crs"])
-                if not _is_wgs84_crs_spec(payload["crs"]):
-                    crs_valid = False
-                    errors.append(
-                        f"GeoJSON declares non-WGS84 CRS {crs_label!r}; RFC 7946 requires WGS84 (OGC:CRS84 / EPSG:4326)."
-                    )
-            obj_type = payload.get("type")
-            if obj_type == "FeatureCollection":
-                features = payload.get("features")
-                if not isinstance(features, list):
-                    errors.append("GeoJSON FeatureCollection missing 'features' array.")
-                else:
-                    feature_count = len(features)
-                    if feature_count == 0:
-                        warnings.append("GeoJSON FeatureCollection contains 0 features.")
-                    for feat in features:
-                        if not isinstance(feat, dict) or feat.get("type") != "Feature":
-                            errors.append("FeatureCollection item is not a valid GeoJSON Feature object.")
-                            continue
-                        geom = feat.get("geometry")
-                        if geom is None:
-                            warnings.append("Feature encountered with null geometry.")
-                            continue
-                        _validate_geojson_geometry(
-                            geom, geom_types=geom_types, coords_out=coords, errors=errors
-                        )
-            elif obj_type == "Feature":
-                feature_count = 1
-                geom = payload.get("geometry")
-                if geom is None:
-                    errors.append("Single GeoJSON Feature has null geometry.")
-                else:
-                    _validate_geojson_geometry(
-                        geom, geom_types=geom_types, coords_out=coords, errors=errors
-                    )
-            elif obj_type in _GEOJSON_GEOMETRY_TYPES:
-                feature_count = 1
-                _validate_geojson_geometry(
-                    payload, geom_types=geom_types, coords_out=coords, errors=errors
-                )
-            else:
-                errors.append(f"Unrecognized GeoJSON root type: {obj_type!r}")
-        overlay_bbox = _coords_to_bbox(coords)
-
-    else:
-        fmt = "GeoParquet"
-        table = pq.read_table(resolved)
-        feature_count = int(table.num_rows)
-        metadata = table.schema.metadata or {}
-        raw_geo = metadata.get(b"geo")
-
-        primary_col: str | None = None
-        encoding = "WKB"
-        meta_bbox: tuple[float, float, float, float] | None = None
-
-        if raw_geo is not None:
-            try:
-                geo_meta = json.loads(raw_geo.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                errors.append(f"Invalid GeoParquet 'geo' JSON metadata: {exc}")
-                geo_meta = {}
-            if isinstance(geo_meta, dict):
-                primary_col = geo_meta.get("primary_column")
-                columns_meta = geo_meta.get("columns", {})
-                if not primary_col or not isinstance(columns_meta, dict) or primary_col not in columns_meta:
-                    errors.append("GeoParquet 'geo' metadata missing valid 'primary_column' definition.")
-                else:
-                    col_spec = columns_meta[primary_col]
-                    encoding = str(col_spec.get("encoding", "WKB"))
-                    crs_obj = col_spec.get("crs")
-                    crs_label = _describe_crs(crs_obj)
-                    if not _is_wgs84_crs_spec(crs_obj):
-                        crs_valid = False
-                        errors.append(
-                            f"GeoParquet primary column {primary_col!r} uses non-WGS84 CRS {crs_label!r}; WGS84 (OGC:CRS84 / EPSG:4326) is required."
-                        )
-                    if isinstance(col_spec.get("bbox"), list) and len(col_spec["bbox"]) == 4:
-                        try:
-                            meta_bbox = _validate_bbox_wgs84(col_spec["bbox"])
-                        except ValueError as exc:
-                            errors.append(f"Invalid GeoParquet metadata bbox: {exc}")
-        else:
-            if "geometry" in table.column_names:
-                primary_col = "geometry"
-                crs_label = "MISSING_GEO_METADATA"
-                warnings.append(
-                    "Parquet file contains a 'geometry' column without GeoParquet 'geo' schema metadata; assuming WGS84 only after coordinate bounds check."
-                )
-            else:
-                crs_valid = False
-                errors.append("Parquet file lacks both GeoParquet 'geo' schema metadata and a 'geometry' column.")
-
-        if primary_col is not None:
-            if primary_col not in table.column_names:
-                errors.append(f"Declared primary geometry column {primary_col!r} not found in Parquet columns.")
-            else:
-                col_values = table[primary_col].to_pylist()
-                for val in col_values:
-                    if val is None:
-                        warnings.append("Null geometry row encountered in GeoParquet.")
-                        continue
-                    if isinstance(val, (bytes, bytearray, memoryview)):
-                        _parse_wkb_geometry(
-                            bytes(val), geom_types=geom_types, coords_out=coords, errors=errors
-                        )
-                    elif isinstance(val, str):
-                        try:
-                            geom_obj = json.loads(val)
-                        except json.JSONDecodeError:
-                            errors.append(f"Invalid GeoJSON string in GeoParquet column {primary_col!r}.")
-                            continue
-                        _validate_geojson_geometry(
-                            geom_obj, geom_types=geom_types, coords_out=coords, errors=errors
-                        )
-                    else:
-                        errors.append(
-                            f"Unsupported GeoParquet geometry cell type {type(val).__name__} (encoding={encoding!r})."
-                        )
-
-        overlay_bbox = _coords_to_bbox(coords) or meta_bbox
+    acc = _OverlayAccum()
+    is_geojson = resolved.suffix.lower() in (".geojson", ".json")
+    fmt = "GeoJSON" if is_geojson else "GeoParquet"
+    validator = _validate_geojson_overlay if is_geojson else _validate_geoparquet_overlay
+    feature_count, crs_label, crs_valid, overlay_bbox = validator(resolved, acc)
 
     intersects = bool(overlay_bbox is not None and bboxes_intersect(overlay_bbox, aoi_bbox_wgs84))
     if overlay_bbox is not None and not intersects:
-        warnings.append(
+        acc.warnings.append(
             f"Local overlay {resolved.name!r} bounding box {overlay_bbox} does not intersect requested AOI {aoi_bbox_wgs84}."
         )
 
     return LocalOverlayValidation(
         layer_name=resolved.name,
         format=fmt,
-        sha256=digest,
+        sha256=_sha256_file(resolved),
         retrieved_verified=True,
-        valid=len(errors) == 0 and crs_valid,
+        valid=not acc.errors and crs_valid,
         feature_count=feature_count,
-        geometry_types=tuple(sorted(geom_types)),
+        geometry_types=tuple(sorted(acc.geom_types)),
         crs=crs_label,
         crs_valid=crs_valid,
         bbox_wgs84=overlay_bbox,
         intersects_aoi=intersects,
-        errors=tuple(errors),
-        warnings=tuple(warnings),
+        errors=tuple(acc.errors),
+        warnings=tuple(acc.warnings),
     )
 
 
 # ---------------------------------------------------------------------------
 # Core Discovery Resolver
 # ---------------------------------------------------------------------------
+
+
+def _unavailable_obs(
+    resource_id: str, mode: AvailabilityMode, reason: str
+) -> tuple[bool, SnapshotResourceObservation]:
+    return False, SnapshotResourceObservation(
+        resource_id=resource_id,
+        catalog_eligible=False,
+        retrieved_verified=False,
+        availability_mode=mode,
+        unavailable_reason=reason,
+    )
 
 
 def _evaluate_resource_against_snapshot(
@@ -948,82 +916,47 @@ def _evaluate_resource_against_snapshot(
     temporal_start = _parse_utc(entry.temporal_start_utc, label=f"{entry.resource_id}.temporal_start_utc")
     obs = snapshot.resources.get(entry.resource_id)
 
-    # Temporal archive lower-bound check always applies.
     if as_of_utc < temporal_start:
-        return (
-            False,
-            SnapshotResourceObservation(
-                resource_id=entry.resource_id,
-                catalog_eligible=False,
-                retrieved_verified=False,
-                availability_mode=AvailabilityMode.ARCHIVE_VERIFIED,
-                unavailable_reason=(
-                    f"Requested date {as_of_utc.strftime('%Y-%m-%dT%H:%M:%SZ')} predates "
-                    f"{entry.resource_id} archive start ({entry.temporal_start_utc})."
-                ),
-            ),
+        return _unavailable_obs(
+            entry.resource_id,
+            AvailabilityMode.ARCHIVE_VERIFIED,
+            f"Requested date {as_of_utc.strftime('%Y-%m-%dT%H:%M:%SZ')} predates "
+            f"{entry.resource_id} archive start ({entry.temporal_start_utc}).",
         )
 
     if obs is not None:
-        # Prospective scenarios cannot have post-fire retrospective damage labels at cutoff.
         if entry.retrospective_only and is_prospective:
-            return (
-                False,
-                SnapshotResourceObservation(
-                    resource_id=entry.resource_id,
-                    catalog_eligible=False,
-                    retrieved_verified=False,
-                    availability_mode=AvailabilityMode.MODELLED_LATENCY,
-                    unavailable_reason=(
-                        f"{entry.resource_id} is retrospective-only and unavailable for prospective "
-                        f"scenario cutoff {as_of_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}."
-                    ),
-                ),
+            return _unavailable_obs(
+                entry.resource_id,
+                AvailabilityMode.MODELLED_LATENCY,
+                f"{entry.resource_id} is retrospective-only and unavailable for prospective "
+                f"scenario cutoff {as_of_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}.",
             )
         return obs.catalog_eligible, obs
 
-    # Synthesized fallback for regions outside the pinned Paradise/Lahaina snapshots.
-    region_match = any(code in snapshot.coverage_region_codes for code in entry.coverage_regions)
-    if not region_match:
-        return (
-            False,
-            SnapshotResourceObservation(
-                resource_id=entry.resource_id,
-                catalog_eligible=False,
-                retrieved_verified=False,
-                availability_mode=AvailabilityMode.ARCHIVE_VERIFIED,
-                unavailable_reason=(
-                    f"{entry.resource_id} covers {list(entry.coverage_regions)}, which does not include "
-                    f"region {snapshot.region_id!r} ({list(snapshot.coverage_region_codes)})."
-                ),
-            ),
+    if not any(code in snapshot.coverage_region_codes for code in entry.coverage_regions):
+        return _unavailable_obs(
+            entry.resource_id,
+            AvailabilityMode.ARCHIVE_VERIFIED,
+            f"{entry.resource_id} covers {list(entry.coverage_regions)}, which does not include "
+            f"region {snapshot.region_id!r} ({list(snapshot.coverage_region_codes)}).",
         )
 
     if entry.retrospective_only and is_prospective:
-        return (
-            False,
-            SnapshotResourceObservation(
-                resource_id=entry.resource_id,
-                catalog_eligible=False,
-                retrieved_verified=False,
-                availability_mode=AvailabilityMode.MODELLED_LATENCY,
-                unavailable_reason=(
-                    f"{entry.resource_id} is retrospective-only and unavailable for prospective cutoffs."
-                ),
-            ),
+        return _unavailable_obs(
+            entry.resource_id,
+            AvailabilityMode.MODELLED_LATENCY,
+            f"{entry.resource_id} is retrospective-only and unavailable for prospective cutoffs.",
         )
 
     mode = AvailabilityMode.MODELLED_LATENCY if is_prospective else AvailabilityMode.ARCHIVE_VERIFIED
-    return (
-        True,
-        SnapshotResourceObservation(
-            resource_id=entry.resource_id,
-            catalog_eligible=True,
-            retrieved_verified=False,
-            availability_mode=mode,
-            observation_or_valid_time_utc=as_of_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            retrieval_evidence="offline_catalog_snapshot_metadata_only (bytes not retrieved)",
-        ),
+    return True, SnapshotResourceObservation(
+        resource_id=entry.resource_id,
+        catalog_eligible=True,
+        retrieved_verified=False,
+        availability_mode=mode,
+        observation_or_valid_time_utc=as_of_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        retrieval_evidence="offline_catalog_snapshot_metadata_only (bytes not retrieved)",
     )
 
 
@@ -1035,19 +968,19 @@ def _run_live_probes(
     live_probe_urls: Sequence[str] | None,
 ) -> tuple[LiveProbeResult, ...]:
     """Run bounded, netguard-validated HTTPS probes (zero redirects)."""
-    targets: list[tuple[str | None, str]] = []
     if live_probe_urls is not None:
-        for url in live_probe_urls:
-            validated = validate_url(url, allowed_hosts=allowed_hosts, resolve_dns=False)
-            targets.append((None, validated))
+        targets: list[tuple[str | None, str]] = [
+            (None, validate_url(u, allowed_hosts=allowed_hosts, resolve_dns=False))
+            for u in live_probe_urls
+        ]
     else:
+        targets = []
         for entry in entries:
             if entry.resource_id not in eligible_ids:
                 continue
             probe_path = entry.probe_path if entry.probe_path.startswith("/") else f"/{entry.probe_path}"
-            url = f"https://{entry.endpoint_host}{probe_path}"
-            validated = validate_url(url, allowed_hosts=allowed_hosts, resolve_dns=False)
-            targets.append((entry.resource_id, validated))
+            url = validate_url(f"https://{entry.endpoint_host}{probe_path}", allowed_hosts=allowed_hosts, resolve_dns=False)
+            targets.append((entry.resource_id, url))
 
     results: list[LiveProbeResult] = []
     for res_id, validated_url in targets:
@@ -1060,29 +993,248 @@ def _run_live_probes(
                 max_bytes=_LIVE_PROBE_MAX_BYTES,
             )
             results.append(
-                LiveProbeResult(
-                    resource_id=res_id,
-                    url=validated_url,
-                    validated_by_netguard=True,
-                    reachable=True,
-                    bytes_read=len(payload),
-                )
+                LiveProbeResult(resource_id=res_id, url=validated_url, reachable=True, bytes_read=len(payload))
             )
         except NetworkPolicyError:
-            # Security violations (redirects, private IPs, size limits) must never be swallowed.
             raise
         except (HTTPError, URLError, TimeoutError, OSError) as exc:
             results.append(
                 LiveProbeResult(
-                    resource_id=res_id,
-                    url=validated_url,
-                    validated_by_netguard=True,
-                    reachable=False,
-                    bytes_read=0,
-                    error=f"{type(exc).__name__}: {exc}",
+                    resource_id=res_id, url=validated_url, reachable=False, error=f"{type(exc).__name__}: {exc}"
                 )
             )
     return tuple(results)
+
+
+def _select_primary_resources(
+    eval_obs: dict[str, tuple[bool, SnapshotResourceObservation]],
+) -> tuple[dict[str, str | None], dict[str, str]]:
+    primary_by_category: dict[str, str | None] = {}
+    fallback_origin: dict[str, str] = {}
+    for category, priority_ids in _CATEGORY_PRIORITY.items():
+        selected: str | None = None
+        preferred_id = priority_ids[0]
+        for idx, rid in enumerate(priority_ids):
+            if eval_obs[rid][0]:
+                selected = rid
+                if idx > 0 and not eval_obs[preferred_id][0]:
+                    fallback_origin[rid] = preferred_id
+                break
+        primary_by_category[category] = selected
+    return primary_by_category, fallback_origin
+
+
+def _build_discovered_resources(
+    registry: CatalogRegistry,
+    eval_obs: dict[str, tuple[bool, SnapshotResourceObservation]],
+    primary_by_category: dict[str, str | None],
+    fallback_origin: dict[str, str],
+) -> tuple[list[DiscoveredResource], set[str]]:
+    discovered: list[DiscoveredResource] = []
+    eligible_ids: set[str] = set()
+    for entry in registry.resources:
+        eligible, obs = eval_obs[entry.resource_id]
+        if eligible:
+            eligible_ids.add(entry.resource_id)
+        fallback_from = fallback_origin.get(entry.resource_id)
+        discovered.append(
+            DiscoveredResource(
+                resource_id=entry.resource_id,
+                name=entry.name,
+                category=entry.category,
+                protocol=entry.protocol,
+                endpoint_host=entry.endpoint_host,
+                license_id=entry.license_id,
+                license_verified=True,
+                coverage_regions=entry.coverage_regions,
+                spatial_resolution_m=entry.spatial_resolution_m,
+                temporal_cadence=entry.temporal_cadence,
+                operational_latency_hours=entry.operational_latency_hours,
+                catalog_eligible=eligible,
+                retrieved_verified=bool(obs.retrieved_verified),
+                selected_as_primary=(primary_by_category.get(entry.category) == entry.resource_id),
+                fallback_used=fallback_from is not None,
+                fallback_from_id=fallback_from,
+                availability_mode=obs.availability_mode,
+                observation_or_valid_time_utc=obs.observation_or_valid_time_utc,
+                issue_time_utc=obs.issue_time_utc,
+                publication_time_utc=obs.publication_time_utc,
+                feature_readiness_utc=obs.feature_readiness_utc,
+                revision=obs.revision,
+                retrieval_evidence=obs.retrieval_evidence,
+                cloud_cover_fraction=obs.cloud_cover_fraction,
+                first_clear_acquisition_utc=obs.first_clear_acquisition_utc,
+                capture_lag_hours=obs.capture_lag_hours,
+                station_count_within_25km=obs.station_count_within_25km,
+                sensor_qc_flags=obs.sensor_qc_flags,
+                radiometry_metadata=dict(obs.radiometry_metadata),
+                unavailable_reason=obs.unavailable_reason,
+                caveats=tuple(dict.fromkeys((*entry.caveats, *obs.caveats))),
+            )
+        )
+    return discovered, eligible_ids
+
+
+def _collect_unsupported_gaps(
+    canonical_task: str,
+    require_truth_labels: bool,
+    primary_by_category: dict[str, str | None],
+    res_by_id: dict[str, DiscoveredResource],
+    overlay_validations: Sequence[LocalOverlayValidation],
+) -> list[MissingInputGap]:
+    required_categories = list(_TASK_REQUIRED_CATEGORIES[canonical_task])
+    if require_truth_labels and "damage_labels" not in required_categories:
+        required_categories.append("damage_labels")
+
+    gaps: list[MissingInputGap] = []
+    for cat in required_categories:
+        candidates = _CATEGORY_PRIORITY.get(cat, ())
+        primary_id = primary_by_category.get(cat)
+        if primary_id is None:
+            reasons = [
+                f"{cid}: {res_by_id[cid].unavailable_reason or 'unavailable'}"
+                for cid in candidates
+                if cid in res_by_id
+            ]
+            gaps.append(
+                MissingInputGap(
+                    category=cat,
+                    required_for_task=canonical_task,
+                    candidate_resource_ids=candidates,
+                    reason=(
+                        f"No eligible permissive-open-license resource for required category '{cat}' "
+                        f"({'; '.join(reasons)})."
+                    ),
+                )
+            )
+        elif cat == "optical_imagery":
+            s2 = res_by_id[primary_id]
+            if s2.cloud_cover_fraction is not None and s2.cloud_cover_fraction >= _OPTICAL_MAX_USABLE_CLOUD_FRACTION:
+                gaps.append(
+                    MissingInputGap(
+                        category="optical_imagery",
+                        required_for_task=canonical_task,
+                        candidate_resource_ids=candidates,
+                        reason=(
+                            f"Optical imagery ({primary_id}) is {s2.cloud_cover_fraction * 100:.0f}% "
+                            "cloud-occluded near cutoff with no permitted SAR fallback; "
+                            "substituting retrospective clear-scene imagery is prohibited."
+                        ),
+                    )
+                )
+
+    for ov in overlay_validations:
+        if not ov.valid:
+            gaps.append(
+                MissingInputGap(
+                    category="local_overlay",
+                    required_for_task=canonical_task,
+                    candidate_resource_ids=(ov.layer_name,),
+                    reason=f"Local overlay {ov.layer_name!r} failed validation: {'; '.join(ov.errors)}",
+                )
+            )
+    return gaps
+
+
+def _build_regional_summaries(
+    primary_by_category: dict[str, str | None],
+    res_by_id: dict[str, DiscoveredResource],
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    hrrr, nam_hi, gfs = (
+        res_by_id["noaa_nodd_hrrr_3km"],
+        res_by_id["noaa_nodd_nam_hi_3km"],
+        res_by_id["noaa_nodd_gfs_025deg"],
+    )
+    weather_primary_id = primary_by_category.get("weather")
+    weather_primary = res_by_id[weather_primary_id] if weather_primary_id else None
+    gfs_ratio = round((gfs.spatial_resolution_m or 27750.0) / (hrrr.spatial_resolution_m or 3000.0), 2)
+    weather_summary: dict[str, Any] = {
+        "hrrr_3km_available": hrrr.catalog_eligible,
+        "primary_weather_id": weather_primary_id,
+        "primary_resolution_m": weather_primary.spatial_resolution_m if weather_primary else None,
+        "primary_cadence": weather_primary.temporal_cadence if weather_primary else None,
+        "fallback_used": bool(weather_primary and weather_primary.fallback_used),
+        "available_weather_ids": [rid for rid in _CATEGORY_PRIORITY["weather"] if res_by_id[rid].catalog_eligible],
+        "gfs_fallback_available": gfs.catalog_eligible,
+        "nam_hi_fallback_available": nam_hi.catalog_eligible,
+        "gfs_vs_hrrr_resolution_ratio": gfs_ratio,
+        "resolution_gap_note": (
+            "CONUS hourly HRRR 3 km available (apply LCC grid-to-earth wind rotation)."
+            if hrrr.catalog_eligible
+            else (
+                "CONUS HRRR 3 km unavailable outside continental US; falling back to "
+                f"NAM-HI 3 km (6-hourly init, available={nam_hi.catalog_eligible}) and "
+                f"GFS 0.25 deg (~27.75 km, {gfs_ratio}x coarser than HRRR, available={gfs.catalog_eligible})."
+            )
+        ),
+    }
+
+    s2 = res_by_id["earth_search_sentinel2_l2a"]
+    cloud_summary: dict[str, Any] = {
+        "sentinel2_eligible": s2.catalog_eligible,
+        "cloud_cover_fraction": s2.cloud_cover_fraction,
+        "first_clear_acquisition_utc": s2.first_clear_acquisition_utc,
+        "capture_lag_hours": s2.capture_lag_hours,
+        "boa_offset_applied": s2.radiometry_metadata.get("earthsearch:boa_offset_applied"),
+        "processing_baseline": s2.radiometry_metadata.get("s2:processing_baseline"),
+        "cloud_caveat_flagged": bool(s2.cloud_cover_fraction is not None and s2.cloud_cover_fraction >= 0.30),
+    }
+
+    fuels_primary_id = primary_by_category.get("fuels_canopy")
+    fuels_primary = res_by_id[fuels_primary_id] if fuels_primary_id else None
+    fuel_summary: dict[str, Any] = {
+        "primary_fuels_id": fuels_primary_id,
+        "primary_fuels_resolution_m": fuels_primary.spatial_resolution_m if fuels_primary else None,
+        "landfire_conus_available": res_by_id["landfire_conus_fuels"].catalog_eligible,
+        "landfire_hi_available": res_by_id["landfire_hi_fuels"].catalog_eligible,
+        "invasive_grass_fuel_caveat": fuels_primary_id == "landfire_hi_fuels",
+        "canopy_height_scaling_rule": "LANDFIRE CH is encoded in decimeters; divide by 10 (CH / 10) for meters.",
+        "elevation_3dep_available": res_by_id["usgs_3dep_elevation"].catalog_eligible,
+    }
+    return weather_summary, cloud_summary, fuel_summary
+
+
+def _build_regional_caveats_and_limitations(
+    snapshot: OfflineCatalogSnapshot,
+    res_by_id: dict[str, DiscoveredResource],
+    fuels_primary_id: str | None,
+    missing_truth_labels: bool,
+    is_prospective: bool,
+) -> tuple[list[str], list[str]]:
+    caveats: list[str] = []
+    if not res_by_id["noaa_nodd_hrrr_3km"].catalog_eligible:
+        caveats.append(
+            "HRRR 3 km is CONUS-only and unavailable for this AOI; fallback weather (NAM-HI 6-hourly init / GFS 0.25 deg ~27.75 km) introduces cadence and spatial resolution degradation."
+        )
+    s2 = res_by_id["earth_search_sentinel2_l2a"]
+    if s2.cloud_cover_fraction is not None and s2.cloud_cover_fraction >= 0.30:
+        caveats.append(
+            f"High cloud occlusion ({s2.cloud_cover_fraction * 100:.0f}%) from trade-wind/orographic clouds or smoke degrades timely Sentinel-2 optical imagery (capture lag: {s2.capture_lag_hours} h)."
+        )
+    if fuels_primary_id == "landfire_hi_fuels":
+        caveats.append(
+            "LANDFIRE HI invasive grass fuel caveat: non-native guinea grass and buffelgrass loads and seasonal curing on leeward Maui lands are under-represented in biennial LANDFIRE fuel maps."
+        )
+    if missing_truth_labels:
+        caveats.append(
+            "Local damage validation truth labels are missing (CAL FIRE DINS is CA_ONLY / unavailable at prospective cutoff); no skill verdict is available."
+        )
+    if not snapshot.in_california_evidence_scope:
+        caveats.append(f"Region {snapshot.region_id!r} is strictly excluded from California evidence totals.")
+
+    limitations = [
+        "Catalog eligibility does NOT verify that remote asset bytes were retrieved, SHA-256 hashed, or locally cached (retrieved_verified=False for all remote catalog snapshot entries).",
+        "Discovery alone establishes L1 metadata eligibility only and does NOT establish model forecast skill, AUROC, RMSE, or operational readiness.",
+    ]
+    if missing_truth_labels or is_prospective:
+        limitations.append(
+            "No observed outcome is available for this scenario (FORECAST_NO_TRUTH); any prospective output is an experimental scenario only."
+        )
+    if not snapshot.in_california_evidence_scope:
+        limitations.append(
+            "Non-California regions (including Lahaina, Maui) do not contribute to California rerun evidence totals."
+        )
+    return caveats, limitations
 
 
 def discover_aoi(
@@ -1105,290 +1257,67 @@ def discover_aoi(
     as_of_utc = _parse_utc(as_of_time, label="as_of_time")
     as_of_iso = as_of_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
     canonical_task = normalize_task_name(task)
-
     if probe_live:
         assert_offline_mode(offline=offline_replay, operation="live catalog discovery")
 
     registry = load_registry(registry_path)
-    approved_hosts = registry.approved_hosts()
     snapshot = snapshot_override if snapshot_override is not None else match_offline_snapshot(bbox, as_of_utc)
-
     is_prospective = (
         prospective
         if prospective is not None
         else (snapshot.is_prospective_default or as_of_utc.year >= _PROSPECTIVE_CUTOFF_YEAR)
     )
 
-    # First pass: evaluate catalog eligibility for every curated resource.
-    eval_obs: dict[str, tuple[bool, SnapshotResourceObservation]] = {}
-    for entry in registry.resources:
-        eval_obs[entry.resource_id] = _evaluate_resource_against_snapshot(
-            entry, snapshot, as_of_utc, is_prospective=is_prospective
-        )
-
-    # Second pass: select primary resource per category and track regional fallbacks.
-    primary_by_category: dict[str, str | None] = {}
-    fallback_origin_by_resource: dict[str, str] = {}
-    for category, priority_ids in _CATEGORY_PRIORITY.items():
-        selected: str | None = None
-        preferred_id = priority_ids[0]
-        for idx, rid in enumerate(priority_ids):
-            eligible, _ = eval_obs[rid]
-            if eligible:
-                selected = rid
-                if idx > 0 and not eval_obs[preferred_id][0]:
-                    fallback_origin_by_resource[rid] = preferred_id
-                break
-        primary_by_category[category] = selected
-
-    # Build DiscoveredResource list preserving registry order.
-    discovered_resources: list[DiscoveredResource] = []
-    eligible_ids: set[str] = set()
-    for entry in registry.resources:
-        eligible, obs = eval_obs[entry.resource_id]
-        if eligible:
-            eligible_ids.add(entry.resource_id)
-        is_primary = primary_by_category.get(entry.category) == entry.resource_id
-        fallback_from = fallback_origin_by_resource.get(entry.resource_id)
-        combined_caveats = tuple(dict.fromkeys((*entry.caveats, *obs.caveats)))
-
-        discovered_resources.append(
-            DiscoveredResource(
-                resource_id=entry.resource_id,
-                name=entry.name,
-                category=entry.category,
-                protocol=entry.protocol,
-                endpoint_host=entry.endpoint_host,
-                license_id=entry.license_id,
-                license_verified=True,
-                coverage_regions=entry.coverage_regions,
-                spatial_resolution_m=entry.spatial_resolution_m,
-                temporal_cadence=entry.temporal_cadence,
-                operational_latency_hours=entry.operational_latency_hours,
-                catalog_eligible=eligible,
-                retrieved_verified=bool(obs.retrieved_verified),
-                selected_as_primary=is_primary,
-                fallback_used=fallback_from is not None,
-                fallback_from_id=fallback_from,
-                availability_mode=obs.availability_mode,
-                observation_or_valid_time_utc=obs.observation_or_valid_time_utc,
-                issue_time_utc=obs.issue_time_utc,
-                publication_time_utc=obs.publication_time_utc,
-                feature_readiness_utc=obs.feature_readiness_utc,
-                revision=obs.revision,
-                retrieval_evidence=obs.retrieval_evidence,
-                cloud_cover_fraction=obs.cloud_cover_fraction,
-                first_clear_acquisition_utc=obs.first_clear_acquisition_utc,
-                capture_lag_hours=obs.capture_lag_hours,
-                station_count_within_25km=obs.station_count_within_25km,
-                sensor_qc_flags=obs.sensor_qc_flags,
-                radiometry_metadata=dict(obs.radiometry_metadata),
-                unavailable_reason=obs.unavailable_reason,
-                caveats=combined_caveats,
-            )
-        )
-
-    res_by_id = {r.resource_id: r for r in discovered_resources}
-
-    # Validate optional local GIS analyst overlays.
-    overlay_validations: list[LocalOverlayValidation] = []
-    if local_layers:
-        for layer in local_layers:
-            overlay_validations.append(
-                validate_local_overlay(
-                    layer,
-                    aoi_bbox_wgs84=bbox,
-                    allowed_local_root=allowed_local_root,
-                )
-            )
-
-    # Optional bounded live HTTPS probes (strictly routed through netguard).
-    live_probe_results: tuple[LiveProbeResult, ...] = ()
-    if probe_live:
-        live_probe_results = _run_live_probes(
-            registry.resources,
-            eligible_ids,
-            allowed_hosts=approved_hosts,
-            live_probe_urls=live_probe_urls,
-        )
-
-    # Assess minimum required inputs for the requested task.
-    required_categories = list(_TASK_REQUIRED_CATEGORIES[canonical_task])
-    if require_truth_labels and "damage_labels" not in required_categories:
-        required_categories.append("damage_labels")
-
-    unsupported_gaps: list[MissingInputGap] = []
-    for cat in required_categories:
-        candidates = _CATEGORY_PRIORITY.get(cat, ())
-        primary_id = primary_by_category.get(cat)
-        if primary_id is None:
-            reasons = [
-                f"{cid}: {res_by_id[cid].unavailable_reason or 'unavailable'}"
-                for cid in candidates
-                if cid in res_by_id
-            ]
-            unsupported_gaps.append(
-                MissingInputGap(
-                    category=cat,
-                    required_for_task=canonical_task,
-                    candidate_resource_ids=candidates,
-                    reason=(
-                        f"No eligible permissive-open-license resource for required category '{cat}' "
-                        f"({'; '.join(reasons)})."
-                    ),
-                )
-            )
-        elif cat == "optical_imagery":
-            s2 = res_by_id[primary_id]
-            if (
-                s2.cloud_cover_fraction is not None
-                and s2.cloud_cover_fraction >= _OPTICAL_MAX_USABLE_CLOUD_FRACTION
-            ):
-                unsupported_gaps.append(
-                    MissingInputGap(
-                        category="optical_imagery",
-                        required_for_task=canonical_task,
-                        candidate_resource_ids=candidates,
-                        reason=(
-                            f"Optical imagery ({primary_id}) is {s2.cloud_cover_fraction * 100:.0f}% "
-                            f"cloud-occluded near cutoff with no permitted SAR fallback; "
-                            f"substituting retrospective clear-scene imagery is prohibited."
-                        ),
-                    )
-                )
-
-    # Check if any supplied local overlay failed validation (geometry/CRS errors).
-    invalid_overlays = [ov for ov in overlay_validations if not ov.valid]
-    for ov in invalid_overlays:
-        unsupported_gaps.append(
-            MissingInputGap(
-                category="local_overlay",
-                required_for_task=canonical_task,
-                candidate_resource_ids=(ov.layer_name,),
-                reason=f"Local overlay {ov.layer_name!r} failed validation: {'; '.join(ov.errors)}",
-            )
-        )
-
-    # Truth label availability & California evidence boundary.
-    dins = res_by_id["calfire_dins_damage_labels"]
-    missing_truth_labels = (not dins.catalog_eligible) or is_prospective or (not snapshot.observed_outcome_available)
-
-    # Determine ClaimState & experimental banner per Plan v4 Section 4 & Section 7.
-    if unsupported_gaps:
-        scenario_supported = False
-        claim_state = ClaimState.INSUFFICIENT_EVIDENCE
-        experimental_banner: str | None = None
-    elif is_prospective or missing_truth_labels:
-        scenario_supported = True
-        claim_state = ClaimState.FORECAST_NO_TRUTH
-        experimental_banner = EXPERIMENTAL_SCENARIO_BANNER
-    else:
-        scenario_supported = True
-        claim_state = ClaimState.INCONCLUSIVE
-        experimental_banner = None
-
-    # Build rich regional summaries for weather, clouds/imagery, and fuels/terrain.
-    hrrr = res_by_id["noaa_nodd_hrrr_3km"]
-    nam_hi = res_by_id["noaa_nodd_nam_hi_3km"]
-    gfs = res_by_id["noaa_nodd_gfs_025deg"]
-    weather_primary_id = primary_by_category.get("weather")
-    weather_primary = res_by_id[weather_primary_id] if weather_primary_id else None
-    gfs_ratio = (
-        round((gfs.spatial_resolution_m or 27750.0) / (hrrr.spatial_resolution_m or 3000.0), 2)
+    eval_obs = {
+        e.resource_id: _evaluate_resource_against_snapshot(e, snapshot, as_of_utc, is_prospective=is_prospective)
+        for e in registry.resources
+    }
+    primary_by_category, fallback_origin = _select_primary_resources(eval_obs)
+    discovered_resources, eligible_ids = _build_discovered_resources(
+        registry, eval_obs, primary_by_category, fallback_origin
     )
-    weather_resolution_summary: dict[str, Any] = {
-        "hrrr_3km_available": hrrr.catalog_eligible,
-        "primary_weather_id": weather_primary_id,
-        "primary_resolution_m": weather_primary.spatial_resolution_m if weather_primary else None,
-        "primary_cadence": weather_primary.temporal_cadence if weather_primary else None,
-        "fallback_used": bool(weather_primary and weather_primary.fallback_used),
-        "available_weather_ids": [
-            rid for rid in _CATEGORY_PRIORITY["weather"] if res_by_id[rid].catalog_eligible
-        ],
-        "gfs_fallback_available": gfs.catalog_eligible,
-        "nam_hi_fallback_available": nam_hi.catalog_eligible,
-        "gfs_vs_hrrr_resolution_ratio": gfs_ratio,
-        "resolution_gap_note": (
-            "CONUS hourly HRRR 3 km available (apply LCC grid-to-earth wind rotation)."
-            if hrrr.catalog_eligible
-            else (
-                "CONUS HRRR 3 km unavailable outside continental US; falling back to "
-                f"NAM-HI 3 km (6-hourly init, available={nam_hi.catalog_eligible}) and "
-                f"GFS 0.25 deg (~27.75 km, {gfs_ratio}x coarser than HRRR, available={gfs.catalog_eligible})."
-            )
-        ),
-    }
-
-    s2 = res_by_id["earth_search_sentinel2_l2a"]
-    cloud_and_imagery_summary: dict[str, Any] = {
-        "sentinel2_eligible": s2.catalog_eligible,
-        "cloud_cover_fraction": s2.cloud_cover_fraction,
-        "first_clear_acquisition_utc": s2.first_clear_acquisition_utc,
-        "capture_lag_hours": s2.capture_lag_hours,
-        "boa_offset_applied": s2.radiometry_metadata.get("earthsearch:boa_offset_applied"),
-        "processing_baseline": s2.radiometry_metadata.get("s2:processing_baseline"),
-        "cloud_caveat_flagged": bool(s2.cloud_cover_fraction is not None and s2.cloud_cover_fraction >= 0.30),
-    }
-
-    fuels_primary_id = primary_by_category.get("fuels_canopy")
-    fuels_primary = res_by_id[fuels_primary_id] if fuels_primary_id else None
-    fuel_and_terrain_summary: dict[str, Any] = {
-        "primary_fuels_id": fuels_primary_id,
-        "primary_fuels_resolution_m": fuels_primary.spatial_resolution_m if fuels_primary else None,
-        "landfire_conus_available": res_by_id["landfire_conus_fuels"].catalog_eligible,
-        "landfire_hi_available": res_by_id["landfire_hi_fuels"].catalog_eligible,
-        "invasive_grass_fuel_caveat": fuels_primary_id == "landfire_hi_fuels",
-        "canopy_height_scaling_rule": "LANDFIRE CH is encoded in decimeters; divide by 10 (CH / 10) for meters.",
-        "elevation_3dep_available": res_by_id["usgs_3dep_elevation"].catalog_eligible,
-    }
-
-    # Regional caveats surfaced at report level.
-    regional_caveats: list[str] = []
-    if not hrrr.catalog_eligible:
-        regional_caveats.append(
-            "HRRR 3 km is CONUS-only and unavailable for this AOI; fallback weather (NAM-HI 6-hourly init / GFS 0.25 deg ~27.75 km) introduces cadence and spatial resolution degradation."
-        )
-    if s2.cloud_cover_fraction is not None and s2.cloud_cover_fraction >= 0.30:
-        regional_caveats.append(
-            f"High cloud occlusion ({s2.cloud_cover_fraction * 100:.0f}%) from trade-wind/orographic clouds or smoke degrades timely Sentinel-2 optical imagery (capture lag: {s2.capture_lag_hours} h)."
-        )
-    if fuels_primary_id == "landfire_hi_fuels":
-        regional_caveats.append(
-            "LANDFIRE HI invasive grass fuel caveat: non-native guinea grass and buffelgrass loads and seasonal curing on leeward Maui lands are under-represented in biennial LANDFIRE fuel maps."
-        )
-    if missing_truth_labels:
-        regional_caveats.append(
-            "Local damage validation truth labels are missing (CAL FIRE DINS is CA_ONLY / unavailable at prospective cutoff); no skill verdict is available."
-        )
-    if not snapshot.in_california_evidence_scope:
-        regional_caveats.append(
-            f"Region {snapshot.region_id!r} is strictly excluded from California evidence totals."
-        )
-
-    what_this_does_not_show = [
-        "Catalog eligibility does NOT verify that remote asset bytes were retrieved, SHA-256 hashed, or locally cached (retrieved_verified=False for all remote catalog snapshot entries).",
-        "Discovery alone establishes L1 metadata eligibility only and does NOT establish model forecast skill, AUROC, RMSE, or operational readiness.",
+    res_by_id = {r.resource_id: r for r in discovered_resources}
+    overlay_validations = [
+        validate_local_overlay(layer, aoi_bbox_wgs84=bbox, allowed_local_root=allowed_local_root)
+        for layer in (local_layers or ())
     ]
-    if missing_truth_labels or is_prospective:
-        what_this_does_not_show.append(
-            "No observed outcome is available for this scenario (FORECAST_NO_TRUTH); any prospective output is an experimental scenario only."
+    live_probe_results = (
+        _run_live_probes(
+            registry.resources, eligible_ids, allowed_hosts=registry.approved_hosts(), live_probe_urls=live_probe_urls
         )
-    if not snapshot.in_california_evidence_scope:
-        what_this_does_not_show.append(
-            "Non-California regions (including Lahaina, Maui) do not contribute to California rerun evidence totals."
-        )
+        if probe_live
+        else ()
+    )
 
+    unsupported_gaps = _collect_unsupported_gaps(
+        canonical_task, require_truth_labels, primary_by_category, res_by_id, overlay_validations
+    )
+    missing_truth_labels = (
+        (not res_by_id["calfire_dins_damage_labels"].catalog_eligible)
+        or is_prospective
+        or (not snapshot.observed_outcome_available)
+    )
+    if unsupported_gaps:
+        scenario_supported, claim_state, experimental_banner = False, ClaimState.INSUFFICIENT_EVIDENCE, None
+    elif is_prospective or missing_truth_labels:
+        scenario_supported, claim_state, experimental_banner = True, ClaimState.FORECAST_NO_TRUTH, EXPERIMENTAL_SCENARIO_BANNER
+    else:
+        scenario_supported, claim_state, experimental_banner = True, ClaimState.INCONCLUSIVE, None
+
+    weather_summary, cloud_summary, fuel_summary = _build_regional_summaries(primary_by_category, res_by_id)
+    regional_caveats, what_this_does_not_show = _build_regional_caveats_and_limitations(
+        snapshot, res_by_id, primary_by_category.get("fuels_canopy"), missing_truth_labels, is_prospective
+    )
     eligible_count = sum(1 for r in discovered_resources if r.catalog_eligible)
-    retrieved_remote_count = sum(1 for r in discovered_resources if r.retrieved_verified)
-    retrieved_local_count = sum(1 for ov in overlay_validations if ov.retrieved_verified and ov.valid)
     catalog_summary = {
         "total_catalog_resources": len(discovered_resources),
         "eligible_count": eligible_count,
         "unavailable_count": len(discovered_resources) - eligible_count,
-        "retrieved_verified_remote_count": retrieved_remote_count,
-        "retrieved_verified_local_overlay_count": retrieved_local_count,
+        "retrieved_verified_remote_count": sum(1 for r in discovered_resources if r.retrieved_verified),
+        "retrieved_verified_local_overlay_count": sum(
+            1 for ov in overlay_validations if ov.retrieved_verified and ov.valid
+        ),
     }
-
     report_digest = sha256_canonical(
         {
             "region_id": snapshot.region_id,
@@ -1423,9 +1352,9 @@ def discover_aoi(
         missing_truth_labels=missing_truth_labels,
         catalog_eligibility_summary=catalog_summary,
         resources=tuple(discovered_resources),
-        weather_resolution_summary=weather_resolution_summary,
-        cloud_and_imagery_summary=cloud_and_imagery_summary,
-        fuel_and_terrain_summary=fuel_and_terrain_summary,
+        weather_resolution_summary=weather_summary,
+        cloud_and_imagery_summary=cloud_summary,
+        fuel_and_terrain_summary=fuel_summary,
         local_overlays=tuple(overlay_validations),
         unsupported_gaps=tuple(unsupported_gaps),
         regional_caveats=tuple(regional_caveats),
@@ -1441,18 +1370,10 @@ def compare_regions(left: DiscoveryReport, right: DiscoveryReport) -> RegionalCo
             f"Cannot compare regions across different tasks: {left.canonical_task!r} != {right.canonical_task!r}"
         )
 
-    ca_regions = tuple(
-        r.region_id for r in (left, right) if r.in_california_evidence_totals
-    )
-    excluded_regions = tuple(
-        r.region_id for r in (left, right) if not r.in_california_evidence_totals
-    )
-
+    ca_regions = tuple(r.region_id for r in (left, right) if r.in_california_evidence_totals)
+    excluded_regions = tuple(r.region_id for r in (left, right) if not r.in_california_evidence_totals)
     notes: list[str] = []
-    if (
-        left.weather_resolution_summary["hrrr_3km_available"]
-        != right.weather_resolution_summary["hrrr_3km_available"]
-    ):
+    if left.weather_resolution_summary["hrrr_3km_available"] != right.weather_resolution_summary["hrrr_3km_available"]:
         notes.append(
             "Weather domain asymmetry: CONUS HRRR 3 km hourly is available in one region while the other relies on regional/global fallback (NAM-HI 6-hourly / GFS 0.25 deg)."
         )
@@ -1476,29 +1397,16 @@ def compare_regions(left: DiscoveryReport, right: DiscoveryReport) -> RegionalCo
         task=left.canonical_task,
         left_region_id=left.region_id,
         right_region_id=right.region_id,
-        weather_contrast={
-            left.region_id: left.weather_resolution_summary,
-            right.region_id: right.weather_resolution_summary,
-        },
-        imagery_cloud_contrast={
-            left.region_id: left.cloud_and_imagery_summary,
-            right.region_id: right.cloud_and_imagery_summary,
-        },
-        fuels_contrast={
-            left.region_id: left.fuel_and_terrain_summary,
-            right.region_id: right.fuel_and_terrain_summary,
-        },
+        weather_contrast={left.region_id: left.weather_resolution_summary, right.region_id: right.weather_resolution_summary},
+        imagery_cloud_contrast={left.region_id: left.cloud_and_imagery_summary, right.region_id: right.cloud_and_imagery_summary},
+        fuels_contrast={left.region_id: left.fuel_and_terrain_summary, right.region_id: right.fuel_and_terrain_summary},
         truth_labels_contrast={
-            left.region_id: {
-                "missing_truth_labels": left.missing_truth_labels,
-                "claim_state": left.claim_state.value,
-                "experimental_banner": left.experimental_banner,
-            },
-            right.region_id: {
-                "missing_truth_labels": right.missing_truth_labels,
-                "claim_state": right.claim_state.value,
-                "experimental_banner": right.experimental_banner,
-            },
+            r.region_id: {
+                "missing_truth_labels": r.missing_truth_labels,
+                "claim_state": r.claim_state.value,
+                "experimental_banner": r.experimental_banner,
+            }
+            for r in (left, right)
         },
         california_evidence_scope_regions=ca_regions,
         excluded_non_california_regions=excluded_regions,

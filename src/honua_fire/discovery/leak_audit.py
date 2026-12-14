@@ -25,7 +25,12 @@ from sklearn.linear_model import LogisticRegression
 from honua_fire.checks.leakage_canary import hash_array_canonical
 from honua_fire.contracts import CheckFamily, CheckResult, CheckSeverity, CheckStatus
 
-PerturbationKind = Literal["shuffle_within_heldout", "complement_binary", "future_cohort_flip"]
+PerturbationKind = Literal[
+    "shuffle_within_heldout",
+    "complement_binary",
+    "all_ones_or_zeros",
+    "future_cohort_flip",
+]
 
 
 class PipelineStageSnapshot(BaseModel):
@@ -72,6 +77,7 @@ class EndToEndLeakageReport(BaseModel):
     heldout_group: str = Field(min_length=1)
     n_heldout_units: int = Field(ge=1)
     determinism_verified: bool
+    decisions_checked: bool = False
     isolated: bool
     status: CheckStatus
     first_leaking_stage: str | None = None
@@ -91,6 +97,7 @@ class EndToEndLeakageReport(BaseModel):
                 "heldout_group": self.heldout_group,
                 "n_heldout_units": self.n_heldout_units,
                 "determinism_verified": self.determinism_verified,
+                "decisions_checked": self.decisions_checked,
                 "isolated": self.isolated,
                 "first_leaking_stage": self.first_leaking_stage,
                 "perturbations": [p.model_dump(mode="json") for p in self.perturbations],
@@ -121,6 +128,9 @@ def perturb_binary_labels(
         if np.array_equal(perm, original[idx]) and len(np.unique(original[idx])) > 1:
             perm = np.roll(original[idx], 1)
         updated[idx] = perm
+    elif kind == "all_ones_or_zeros":
+        target_val = 0 if np.all(original[idx].astype(int) == 1) else 1
+        updated[idx] = target_val
     else:
         updated[idx] = 1 - original[idx].astype(int)
 
@@ -183,8 +193,28 @@ def _compare_snapshots(
     score_atol: float,
     threshold_atol: float,
 ) -> PerturbationAuditResult:
+    train_changed = _count_hash_changes(
+        base.training_feature_row_hashes, pert.training_feature_row_hashes
+    )
+    target_changed = _count_hash_changes(
+        base.target_feature_row_hashes, pert.target_feature_row_hashes
+    )
     if base.heldout_unit_ids != pert.heldout_unit_ids:
-        raise ValueError("Held-out unit_ids changed order or membership across perturbation runs.")
+        return PerturbationAuditResult(
+            perturbation=perturbation,
+            changed_labels=changed_labels,
+            changed_training_feature_rows=train_changed,
+            changed_target_feature_rows=target_changed,
+            changed_scores=len(set(base.heldout_unit_ids) ^ set(pert.heldout_unit_ids)),
+            median_abs_score_diff=0.0,
+            max_abs_score_diff=0.0,
+            thresholds_changed=(),
+            replaced_in_top_k=len(set(base.selected_top_k_ids) ^ set(pert.selected_top_k_ids)),
+            changed_actions=0,
+            label_timestamps_violated=pert.label_timestamps_violated,
+            first_leaking_stage="heldout_roster_membership",
+            isolated=False,
+        )
     b_scores = np.asarray(base.heldout_scores, dtype=float)
     p_scores = np.asarray(pert.heldout_scores, dtype=float)
     abs_diffs = np.abs(p_scores - b_scores)
@@ -199,12 +229,6 @@ def _compare_snapshots(
         if k not in base.thresholds
         or k not in pert.thresholds
         or abs(base.thresholds[k] - pert.thresholds[k]) > threshold_atol
-    )
-    train_changed = _count_hash_changes(
-        base.training_feature_row_hashes, pert.training_feature_row_hashes
-    )
-    target_changed = _count_hash_changes(
-        base.target_feature_row_hashes, pert.target_feature_row_hashes
     )
     topk_replaced = len(set(base.selected_top_k_ids) - set(pert.selected_top_k_ids))
     actions_changed = sum(
@@ -236,6 +260,27 @@ def _compare_snapshots(
     )
 
 
+def _format_audit_summary(
+    *,
+    pipeline_name: str,
+    heldout_group: str,
+    n_perturbations: int,
+    isolated: bool,
+    decisions_checked: bool,
+    first_stage: str | None,
+) -> str:
+    if isolated:
+        note = "" if decisions_checked else " (scores-only snapshot; thresholds/actions not verified)"
+        return (
+            f"PASS: {pipeline_name!r} stayed strictly invariant across {n_perturbations} "
+            f"pre-preprocessing perturbation(s) on {heldout_group!r}{note}."
+        )
+    return (
+        f"FAIL: label leakage detected in {pipeline_name!r} at stage "
+        f"{first_stage!r} on held-out group {heldout_group!r}."
+    )
+
+
 def run_end_to_end_leakage_audit(
     raw_df: pd.DataFrame,
     pipeline_fn: Callable[[pd.DataFrame], PipelineStageSnapshot],
@@ -249,21 +294,26 @@ def run_end_to_end_leakage_audit(
     perturbations: tuple[PerturbationKind, ...] = (
         "shuffle_within_heldout",
         "complement_binary",
+        "all_ones_or_zeros",
     ),
     seed: int = 42,
-    score_atol: float = 1e-6,
+    score_atol: float = 1e-12,
     threshold_atol: float = 1e-9,
+    require_decision_trace: bool = False,
 ) -> EndToEndLeakageReport:
     """Run determinism + pre-preprocessing label perturbation invariance checks."""
     base_1 = pipeline_fn(raw_df.copy(deep=True))
     base_2 = pipeline_fn(raw_df.copy(deep=True))
-    determinism_ok = base_1 == base_2
-    if not determinism_ok:
+    decisions_checked = bool(
+        base_1.final_actions or base_1.selected_top_k_ids or base_1.thresholds
+    )
+    if base_1 != base_2:
         return EndToEndLeakageReport(
             pipeline_name=pipeline_name,
             heldout_group=heldout_group,
             n_heldout_units=len(base_1.heldout_unit_ids),
             determinism_verified=False,
+            decisions_checked=decisions_checked,
             isolated=False,
             status=CheckStatus.FAIL,
             first_leaking_stage="nondeterministic_baseline",
@@ -296,21 +346,25 @@ def run_end_to_end_leakage_audit(
         )
 
     first_stage = next((r.first_leaking_stage for r in results if not r.isolated), None)
-    isolated = first_stage is None and base_1.label_timestamps_violated == 0
     if base_1.label_timestamps_violated > 0:
         first_stage = "arrival_time_gate"
-    summary = (
-        f"PASS: {pipeline_name!r} stayed strictly invariant across {len(results)} "
-        f"pre-preprocessing perturbation(s) on {heldout_group!r}."
-        if isolated
-        else f"FAIL: label leakage detected in {pipeline_name!r} at stage "
-        f"{first_stage!r} on held-out group {heldout_group!r}."
+    elif require_decision_trace and not decisions_checked and first_stage is None:
+        first_stage = "missing_decision_trace"
+    isolated = first_stage is None
+    summary = _format_audit_summary(
+        pipeline_name=pipeline_name,
+        heldout_group=heldout_group,
+        n_perturbations=len(results),
+        isolated=isolated,
+        decisions_checked=decisions_checked,
+        first_stage=first_stage,
     )
     return EndToEndLeakageReport(
         pipeline_name=pipeline_name,
         heldout_group=heldout_group,
         n_heldout_units=len(base_1.heldout_unit_ids),
         determinism_verified=True,
+        decisions_checked=decisions_checked,
         isolated=isolated,
         status=CheckStatus.PASS if isolated else CheckStatus.FAIL,
         first_leaking_stage=first_stage,

@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import inspect
+import io
 import json
 import math
 import subprocess
@@ -24,12 +25,12 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
-import numpy as np
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field
 
 from honua_fire.contracts import canonical_json_dumps, sha256_canonical
 from honua_fire.discovery.exposure import CandidateIncidentSpec, DatasetExposureLedger
+from honua_fire.metrics.typed_metrics import paired_cluster_mean_ci
 
 NativeVerdict = Literal[
     "CANDIDATE_SUPPORTED",
@@ -138,26 +139,6 @@ def _resolve_runner(
     return fn, src_hash
 
 
-def _paired_block_stats(
-    cand: np.ndarray,
-    comp: np.ndarray,
-    *,
-    n_bootstrap: int,
-    seed: int,
-    alpha: float,
-) -> tuple[float, float, float, float, float]:
-    diffs = cand - comp
-    mean_v = float(np.mean(diffs))
-    rng = np.random.default_rng(seed)
-    idx = rng.integers(0, len(diffs), size=(n_bootstrap, len(diffs)))
-    boot = diffs[idx].mean(axis=1)
-    lo = float(np.quantile(boot, alpha / 2.0))
-    hi = float(np.quantile(boot, 1.0 - alpha / 2.0))
-    total = float(np.sum(diffs))
-    loo = [(total - float(d)) / float(len(diffs) - 1) for d in diffs]
-    return mean_v, lo, hi, float(min(loo)), float(max(loo))
-
-
 def validate_native_actions(
     actions: pd.DataFrame,
     spec: NativeExperimentSpec,
@@ -174,9 +155,15 @@ def validate_native_actions(
         if set(grp["arm"].unique()) != expected_arms:
             violations.append(f"missing_arms:{panel_id}:{event_id}")
             continue
+        if (grp.groupby("site_id", sort=False)["sealed_outcome"].nunique() > 1).any():
+            violations.append(f"inconsistent_sealed_outcome_across_arms:{panel_id}:{event_id}")
+        arm_sizes = grp.groupby("arm", sort=False).size()
+        if arm_sizes.nunique() > 1:
+            violations.append(f"unmatched_arm_budget:{panel_id}:{event_id}")
         for arm, arm_df in grp.groupby("arm", sort=True):
             batches = sorted(int(b) for b in arm_df["batch_idx"].unique())
-            if batches != list(range(spec.n_batches)):
+            expected_batches = min(spec.n_batches, len(arm_df))
+            if batches != list(range(expected_batches)):
                 violations.append(f"missing_batches:{panel_id}:{event_id}:{arm}")
             early_mask = arm_df["batch_idx"].astype(int) <= spec.feedback_delay_batches
             if (arm_df.loc[early_mask, "reports_consumed_count"].astype(int) > 0).any():
@@ -217,9 +204,8 @@ def evaluate_native_actions(
         cand_vals = blk[spec.candidate_arm].to_numpy(dtype=float)
         for comp in spec.comparator_arms:
             comp_vals = blk[comp].to_numpy(dtype=float)
-            gain, lo, hi, loo_min, loo_max = _paired_block_stats(
-                cand_vals,
-                comp_vals,
+            ci = paired_cluster_mean_ci(
+                cand_vals - comp_vals,
                 n_bootstrap=spec.n_bootstrap,
                 seed=spec.seed,
                 alpha=spec.alpha,
@@ -232,12 +218,12 @@ def evaluate_native_actions(
                     n_blocks=len(blk),
                     candidate_mean_pp=round(float(cand_vals.mean()), 4),
                     comparator_mean_pp=round(float(comp_vals.mean()), 4),
-                    gain_pp=round(gain, 4),
-                    ci_low_pp=round(lo, 4),
-                    ci_high_pp=round(hi, 4),
-                    loo_min_pp=round(loo_min, 4),
-                    loo_max_pp=round(loo_max, 4),
-                    clears_margin=bool(lo > boundary and loo_min > 0.0),
+                    gain_pp=round(ci.mean, 4),
+                    ci_low_pp=round(ci.ci_low, 4),
+                    ci_high_pp=round(ci.ci_high, 4),
+                    loo_min_pp=round(ci.loo_min, 4),
+                    loo_max_pp=round(ci.loo_max, 4),
+                    clears_margin=bool(ci.ci_low > boundary and ci.loo_min > 0.0),
                 )
             )
 
@@ -268,6 +254,80 @@ def evaluate_native_actions(
     )
 
 
+def write_verified_zip_bundle(
+    dest: Path | str,
+    members: dict[str, bytes],
+    manifest_extra: dict[str, Any],
+) -> Path:
+    """Write a deterministic zip bundle with a SHA-256 manifest over all members."""
+    dest_path = Path(dest)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    file_hashes = {
+        name: hashlib.sha256(data).hexdigest() for name, data in sorted(members.items())
+    }
+    manifest = {**manifest_extra, "files": file_hashes}
+    all_members = {
+        **members,
+        "manifest.json": canonical_json_dumps(manifest).encode("utf-8"),
+    }
+    with zipfile.ZipFile(dest_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name in sorted(all_members):
+            zf.writestr(name, all_members[name])
+    return dest_path
+
+
+def read_and_verify_zip_bundle(
+    bundle_path: Path | str,
+    *,
+    required_files: Sequence[str] = (),
+) -> tuple[dict[str, Any], dict[str, bytes], list[str]]:
+    """Read a zip bundle, require declared members, and verify every manifest SHA-256 entry."""
+    path = Path(bundle_path).resolve()
+    violations: list[str] = []
+    with zipfile.ZipFile(path, mode="r") as zf:
+        members = {name: zf.read(name) for name in zf.namelist()}
+    manifest = json.loads(members["manifest.json"].decode("utf-8"))
+    file_hashes = manifest.get("files", {})
+    for req in required_files:
+        if req not in file_hashes:
+            violations.append(f"manifest_missing_file_entry:{req}")
+        if req not in members:
+            violations.append(f"missing_file:{req}")
+    for name, expected in sorted(file_hashes.items()):
+        data = members.get(name)
+        if data is None:
+            violations.append(f"missing_file:{name}")
+        elif hashlib.sha256(data).hexdigest() != expected:
+            violations.append(f"sha256_mismatch:{name}")
+    return manifest, members, violations
+
+
+def run_subprocess_verifier(
+    module_path: str,
+    fn_name: str,
+    bundle_path: Path | str,
+) -> subprocess.CompletedProcess[str]:
+    """Run an allowlisted discovery verifier callable in an isolated Python subprocess."""
+    if not module_path.startswith(ALLOWED_RUNNER_PREFIX):
+        raise ValueError(
+            f"Refusing verifier outside {ALLOWED_RUNNER_PREFIX!r}: {module_path!r}."
+        )
+    if not fn_name.isidentifier():
+        raise ValueError(f"Invalid verifier callable name: {fn_name!r}.")
+    code = (
+        "import importlib, sys; "
+        f"fn = getattr(importlib.import_module({module_path!r}), {fn_name!r}); "
+        "res = fn(sys.argv[1], fresh_process_flag=True); "
+        "print(res.model_dump_json())"
+    )
+    return subprocess.run(
+        [sys.executable, "-B", "-c", code, str(Path(bundle_path).resolve())],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
 def run_and_package_native_experiment(
     spec: NativeExperimentSpec,
     inputs: Sequence[dict[str, Any]],
@@ -286,28 +346,21 @@ def run_and_package_native_experiment(
     actions = runner_fn(inputs, spec)
     summary = evaluate_native_actions(actions, spec)
 
-    dest = Path(out_bundle)
-    dest.parent.mkdir(parents=True, exist_ok=True)
     members: dict[str, bytes] = {
         "spec.json": canonical_json_dumps(spec.model_dump(mode="json")).encode("utf-8"),
         "inputs.json": canonical_json_dumps(list(inputs)).encode("utf-8"),
         "actions.csv": actions.to_csv(index=False).encode("utf-8"),
         "summary.json": canonical_json_dumps(summary.model_dump(mode="json")).encode("utf-8"),
     }
-    manifest = {
+    manifest_extra = {
         "schema_version": "honua.fire.native_discovery_bundle.v1",
         "study_id": spec.study_id,
         "spec_digest": spec.sha256(),
         "runner_module": spec.runner_module,
         "runner_callable": spec.runner_callable,
         "source_module_sha256": src_hash,
-        "files": {k: hashlib.sha256(v).hexdigest() for k, v in sorted(members.items())},
     }
-    members["manifest.json"] = canonical_json_dumps(manifest).encode("utf-8")
-
-    with zipfile.ZipFile(dest, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for name in sorted(members):
-            zf.writestr(name, members[name])
+    dest = write_verified_zip_bundle(out_bundle, members, manifest_extra)
     return dest, summary, actions
 
 
@@ -324,17 +377,10 @@ def verify_and_replay_native_bundle(
 
 
 def _replay_in_fresh_process(bundle_path: Path) -> NativeReplayVerification:
-    code = (
-        "import sys; "
-        "from honua_fire.discovery.native_replay import _replay_in_current_process; "
-        "res = _replay_in_current_process(sys.argv[1], fresh_process_flag=True); "
-        "print(res.model_dump_json())"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-B", "-c", code, str(bundle_path)],
-        capture_output=True,
-        text=True,
-        check=False,
+    proc = run_subprocess_verifier(
+        "honua_fire.discovery.native_replay",
+        "_replay_in_current_process",
+        bundle_path,
     )
     if proc.returncode != 0:
         return NativeReplayVerification(
@@ -357,20 +403,16 @@ def _replay_in_current_process(
     fresh_process_flag: bool,
 ) -> NativeReplayVerification:
     path = Path(bundle_path).resolve()
-    violations: list[str] = []
-    with zipfile.ZipFile(path, mode="r") as zf:
-        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
-        for name, expected in sorted(manifest.get("files", {}).items()):
-            if hashlib.sha256(zf.read(name)).hexdigest() != expected:
-                violations.append(f"sha256_mismatch:{name}")
-        spec = NativeExperimentSpec.model_validate(
-            json.loads(zf.read("spec.json").decode("utf-8"))
-        )
-        inputs = json.loads(zf.read("inputs.json").decode("utf-8"))
-        stored_actions = pd.read_csv(zf.open("actions.csv"), keep_default_na=False)
-        stored_summary = NativeExperimentSummary.model_validate(
-            json.loads(zf.read("summary.json").decode("utf-8"))
-        )
+    manifest, members, violations = read_and_verify_zip_bundle(
+        path,
+        required_files=("spec.json", "inputs.json", "actions.csv", "summary.json"),
+    )
+    spec = NativeExperimentSpec.model_validate(json.loads(members["spec.json"].decode("utf-8")))
+    inputs = json.loads(members["inputs.json"].decode("utf-8"))
+    stored_actions = pd.read_csv(io.BytesIO(members["actions.csv"]), keep_default_na=False)
+    stored_summary = NativeExperimentSummary.model_validate(
+        json.loads(members["summary.json"].decode("utf-8"))
+    )
 
     manifest_intact = not violations
     if manifest.get("spec_digest") != spec.sha256():
@@ -392,6 +434,8 @@ def _replay_in_current_process(
         violations.append(
             f"verdict_mismatch:stored={stored_summary.verdict}:recomputed={recomputed.verdict}"
         )
+    elif recomputed.model_dump(mode="json") != stored_summary.model_dump(mode="json"):
+        violations.append("summary_payload_mismatch")
 
     return NativeReplayVerification(
         bundle_path=str(path),

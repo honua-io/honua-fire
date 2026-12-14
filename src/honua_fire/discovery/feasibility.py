@@ -20,9 +20,10 @@ from typing import Literal
 import numpy as np
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field
-from scipy import stats
+from scipy import optimize, stats
 
 from honua_fire.contracts import sha256_canonical
+from honua_fire.metrics.typed_metrics import paired_cluster_mean_ci
 
 FeasibilityVerdict = Literal[
     "FEASIBLE_TO_TEST",
@@ -100,6 +101,7 @@ class ContrastFeasibilityResult(BaseModel):
     estimated_power_at_margin: float | None = None
     alpha: float = Field(gt=0.0, lt=1.0)
     target_power: float = Field(gt=0.0, lt=1.0)
+    inference_method: str = "student_t_noncentral"
     verdict: FeasibilityVerdict
     rationale: str
 
@@ -151,21 +153,6 @@ def aggregate_topk_table_from_rows(
             )
         records.append(row_out)
     return pd.DataFrame(records).set_index("incident")
-
-
-def _paired_bootstrap_mean(
-    diffs: np.ndarray,
-    *,
-    n_bootstrap: int,
-    seed: int,
-    alpha: float,
-) -> tuple[float, float]:
-    rng = np.random.default_rng(seed)
-    idx = rng.integers(0, len(diffs), size=(n_bootstrap, len(diffs)))
-    boot_means = diffs[idx].mean(axis=1)
-    lo = float(np.quantile(boot_means, alpha / 2.0))
-    hi = float(np.quantile(boot_means, 1.0 - alpha / 2.0))
-    return lo, hi
 
 
 def exact_multinomial_bootstrap_bounds(
@@ -271,9 +258,10 @@ def evaluate_oracle_ceiling(
     base = table[strongest_arm].to_numpy(dtype=float)
     oracle = table.max(axis=1).to_numpy(dtype=float)
     diffs = oracle - base
-    ci_low, ci_high = _paired_bootstrap_mean(
-        diffs, n_bootstrap=n_bootstrap, seed=seed, alpha=alpha
+    ci = paired_cluster_mean_ci(
+        diffs, n_bootstrap=n_bootstrap, seed=seed, alpha=alpha, method="percentile"
     )
+    ci_low, ci_high = ci.ci_low, ci.ci_high
     exact_lo, exact_hi = (
         exact_multinomial_bootstrap_bounds(diffs, alpha=alpha, scale=exact_scale)
         if compute_exact_bootstrap
@@ -390,6 +378,79 @@ def audit_coverage_and_zeros(
     )
 
 
+def _nct_two_sided_tail(t_crit: float, df: int, ncp: float) -> float:
+    """Numerically stable two-sided rejection probability P(|T(df, ncp)| > t_crit)."""
+    upper = float(stats.nct.sf(t_crit, df=df, nc=ncp))
+    # By symmetry P(T(df, ncp) <= -t_crit) = P(T(df, -ncp) >= t_crit); avoids scipy nct.cdf NaNs.
+    lower = float(stats.nct.sf(t_crit, df=df, nc=-ncp)) if ncp < 10.0 else 0.0
+    if not math.isfinite(lower):
+        lower = 0.0
+    if not math.isfinite(upper):
+        upper = 1.0 if ncp > t_crit else 0.0
+    return min(1.0, max(0.0, upper + lower))
+
+
+def _student_t_two_sided_power(
+    n_clusters: int,
+    effect: float,
+    paired_sd: float,
+    alpha: float,
+) -> float:
+    """Exact two-sided paired Student-t power via noncentral-t (df = n - 1)."""
+    df = n_clusters - 1
+    t_crit = float(stats.t.ppf(1.0 - alpha / 2.0, df=df))
+    ncp = effect * math.sqrt(n_clusters) / paired_sd
+    return _nct_two_sided_tail(t_crit, df, ncp)
+
+
+def _student_t_mde(
+    n_clusters: int,
+    paired_sd: float,
+    alpha: float,
+    target_power: float,
+) -> float:
+    """Exact minimum detectable effect for two-sided paired Student-t test (df = n - 1)."""
+    if target_power <= alpha:
+        return 0.0
+    df = n_clusters - 1
+    t_crit = float(stats.t.ppf(1.0 - alpha / 2.0, df=df))
+
+    def _power_gap(ncp: float) -> float:
+        return _nct_two_sided_tail(t_crit, df, ncp) - target_power
+
+    hi = max(1.0, t_crit + float(stats.norm.ppf(target_power)) + 2.0)
+    while _power_gap(hi) < 0.0:
+        hi *= 2.0
+    ncp_star = float(optimize.brentq(_power_gap, 0.0, hi, xtol=1e-10, rtol=1e-10))
+    return float(ncp_star * paired_sd / math.sqrt(n_clusters))
+
+
+def _student_t_clusters_needed(
+    target_margin: float,
+    paired_sd: float,
+    alpha: float,
+    target_power: float,
+) -> int:
+    """Smallest integer n >= 2 achieving target_power under exact noncentral-t."""
+    if _student_t_two_sided_power(2, target_margin, paired_sd, alpha) >= target_power:
+        return 2
+    z_alpha = float(stats.norm.ppf(1.0 - alpha / 2.0))
+    z_beta = float(stats.norm.ppf(target_power))
+    n_init = max(4, int(math.ceil(((z_alpha + z_beta) * paired_sd / target_margin) ** 2)) + 2)
+    lo = 2
+    hi = n_init
+    while _student_t_two_sided_power(hi, target_margin, paired_sd, alpha) < target_power:
+        lo = hi
+        hi *= 2
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if _student_t_two_sided_power(mid, target_margin, paired_sd, alpha) >= target_power:
+            hi = mid
+        else:
+            lo = mid
+    return hi
+
+
 def evaluate_contrast_feasibility(
     *,
     contrast_name: str,
@@ -442,12 +503,25 @@ def evaluate_contrast_feasibility(
             ),
         )
 
-    z_alpha = float(stats.norm.ppf(1.0 - alpha / 2.0))
-    z_beta = float(stats.norm.ppf(target_power))
-    mde = float((z_alpha + z_beta) * sd / math.sqrt(n_paired_clusters))
-    n_needed = int(math.ceil(((z_alpha + z_beta) * sd / target_margin) ** 2))
-    ncp = target_margin / (sd / math.sqrt(n_paired_clusters))
-    est_power = float(stats.norm.cdf(ncp - z_alpha))
+    if n_paired_clusters < 2:
+        return ContrastFeasibilityResult(
+            contrast_name=contrast_name,
+            n_paired_clusters=n_paired_clusters,
+            min_required_clusters=min_required_clusters,
+            target_margin=target_margin,
+            paired_sd=sd,
+            alpha=alpha,
+            target_power=target_power,
+            verdict="INSUFFICIENT_SUPPORT",
+            rationale=(
+                f"Only {n_paired_clusters} paired cluster(s) available; "
+                "paired Student-t power and MDE require at least 2 paired clusters."
+            ),
+        )
+
+    mde = _student_t_mde(n_paired_clusters, sd, alpha, target_power)
+    n_needed = _student_t_clusters_needed(target_margin, sd, alpha, target_power)
+    est_power = _student_t_two_sided_power(n_paired_clusters, target_margin, sd, alpha)
 
     if mde > target_margin:
         return ContrastFeasibilityResult(
@@ -463,9 +537,9 @@ def evaluate_contrast_feasibility(
             target_power=target_power,
             verdict="UNDERPOWERED_CONTRAST",
             rationale=(
-                f"MDE ({mde:.4f}) exceeds target margin ({target_margin:.4f}); "
-                f"estimated power is {est_power:.1%} with {n_paired_clusters} clusters "
-                f"(need ~{n_needed} clusters for {target_power:.0%} power)."
+                f"Student-t MDE ({mde:.4f}, df={n_paired_clusters - 1}) exceeds target margin "
+                f"({target_margin:.4f}); exact power is {est_power:.1%} with {n_paired_clusters} "
+                f"clusters (need {n_needed} clusters for {target_power:.0%} power)."
             ),
         )
     return ContrastFeasibilityResult(
@@ -481,8 +555,8 @@ def evaluate_contrast_feasibility(
         target_power=target_power,
         verdict="FEASIBLE_TO_TEST",
         rationale=(
-            f"MDE ({mde:.4f}) <= target margin ({target_margin:.4f}); "
-            f"estimated power is {est_power:.1%} with {n_paired_clusters} clusters."
+            f"Student-t MDE ({mde:.4f}, df={n_paired_clusters - 1}) <= target margin "
+            f"({target_margin:.4f}); exact power is {est_power:.1%} with {n_paired_clusters} clusters."
         ),
     )
 

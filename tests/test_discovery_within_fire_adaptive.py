@@ -14,9 +14,11 @@ from click.testing import CliRunner
 from honua_fire.cli import main
 from honua_fire.contracts import canonical_json_dumps
 from honua_fire.discovery.exposure import (
+    CandidateIncidentSpec,
     DatasetExposureLedger,
     ExposureContaminationError,
     ExposureRecord,
+    haversine_distance_m,
 )
 from honua_fire.discovery.native_replay import (
     NativeExperimentSpec,
@@ -27,6 +29,7 @@ from honua_fire.discovery.native_replay import (
 from honua_fire.discovery.within_fire_adaptive import (
     build_within_fire_mixed_regime_inputs,
     default_within_fire_adaptive_spec,
+    normalize_geospatial_roster,
     run_within_fire_discovery_dossier,
 )
 
@@ -78,7 +81,11 @@ def test_within_fire_adaptive_study_packages_and_fresh_process_replays(tmp_path:
                             "arm": arm,
                             "batch_idx": batch,
                             "slot_idx": batch,
-                            "site_id": f"{panel_id}_e{blk}_s{batch}",
+                            "site_id": (
+                                f"{panel_id}_e{blk}_burned_{batch}"
+                                if outcome == 1
+                                else f"{panel_id}_e{blk}_intact_{batch}"
+                            ),
                             "reports_consumed_count": 0 if batch <= 1 else 2,
                             "sealed_outcome": outcome,
                         }
@@ -249,3 +256,127 @@ def test_stage3_cli_commands_end_to_end(tmp_path: Path) -> None:
     assert ad_payload["verification"]["ok"] is True
     assert ad_payload["verification"]["fresh_process_replayed"] is True
     assert ad_payload["summary"]["verdict"] in {"CANDIDATE_SUPPORTED", "INCONCLUSIVE"}
+
+
+def test_normalize_geospatial_roster_wgs84_meters_and_validation() -> None:
+    import math
+
+    import numpy as np
+
+    # 1. Real WGS84 coordinates at Paradise (~39.76N) and Eaton (~34.18N) scales.
+    wgs84_df = pd.DataFrame(
+        [
+            {"panel_id": "ca", "event_id": "PARADISE_2018", "lat": 39.7596, "lon": -121.6219},
+            {"panel_id": "ca", "event_id": "PARADISE_2018", "lat": 39.7596, "lon": -121.5986},
+            {"panel_id": "ca", "event_id": "PARADISE_2018", "lat": 39.7686, "lon": -121.6219},
+            {"panel_id": "ca", "event_id": "EATON_2025", "lat": 34.1800, "lon": -118.1200},
+            {"panel_id": "ca", "event_id": "EATON_2025", "lat": 34.1890, "lon": -118.1091},
+        ]
+    )
+    norm = normalize_geospatial_roster(wgs84_df)
+    assert {"x_m", "y_m", "x", "y"}.issubset(norm.columns)
+
+    paradise = norm[norm["event_id"] == "PARADISE_2018"].reset_index(drop=True)
+    assert abs(float(paradise["x_m"].mean())) < 1e-6
+    assert abs(float(paradise["y_m"].mean())) < 1e-6
+    dx_m = float(paradise.loc[1, "x_m"] - paradise.loc[0, "x_m"])
+    dy_m = float(paradise.loc[2, "y_m"] - paradise.loc[0, "y_m"])
+    hav_x = haversine_distance_m(39.7596, -121.6219, 39.7596, -121.5986)
+    hav_y = haversine_distance_m(39.7596, -121.6219, 39.7686, -121.6219)
+    assert math.isclose(dx_m, hav_x, rel_tol=1e-3)
+    assert math.isclose(dy_m, hav_y, rel_tol=1e-3)
+    # Unit coordinates preserve true East-West vs North-South aspect ratio (~2:1).
+    assert math.isclose(float(paradise.loc[1, "x"] - paradise.loc[0, "x"]), 1.0, abs_tol=1e-9)
+    assert math.isclose(
+        float(paradise.loc[2, "y"] - paradise.loc[0, "y"]),
+        dy_m / dx_m,
+        rel_tol=1e-9,
+    )
+
+    # 2. Projected meters (x_m, y_m) preserved directly with aspect-preserving unit (x, y).
+    utm_df = pd.DataFrame(
+        [
+            {"event_id": "E1", "x_m": 500_000.0, "y_m": 4_400_000.0},
+            {"event_id": "E1", "x_m": 502_000.0, "y_m": 4_400_000.0},
+            {"event_id": "E1", "x_m": 501_000.0, "y_m": 4_401_000.0},
+        ]
+    )
+    norm_m = normalize_geospatial_roster(utm_df)
+    assert np.allclose(norm_m["x_m"].to_numpy(), utm_df["x_m"].to_numpy())
+    assert np.allclose(norm_m["y_m"].to_numpy(), utm_df["y_m"].to_numpy())
+    assert math.isclose(float(norm_m["x"].max() - norm_m["x"].min()), 1.0, abs_tol=1e-9)
+    assert math.isclose(float(norm_m["y"].max() - norm_m["y"].min()), 0.5, abs_tol=1e-9)
+
+    # 3. Legacy (x, y) passthrough does not mutate caller frame.
+    legacy = pd.DataFrame([{"event_id": "L1", "x": 0.2, "y": 0.8}])
+    norm_l = normalize_geospatial_roster(legacy)
+    assert float(norm_l.loc[0, "x"]) == 0.2
+    assert float(norm_l.loc[0, "y"]) == 0.8
+
+    # 4. Validation rejects empty, non-finite, out-of-bounds, and missing coordinates.
+    with pytest.raises(ValueError, match="empty"):
+        normalize_geospatial_roster(pd.DataFrame())
+    with pytest.raises(ValueError, match="non-finite"):
+        normalize_geospatial_roster(pd.DataFrame([{"lat": float("nan"), "lon": -121.0}]))
+    with pytest.raises(ValueError, match="bounds"):
+        normalize_geospatial_roster(pd.DataFrame([{"lat": 95.0, "lon": -121.0}]))
+    with pytest.raises(ValueError, match="columns"):
+        normalize_geospatial_roster(pd.DataFrame([{"event_id": "X"}]))
+
+
+def test_within_fire_adaptive_wgs84_and_exposure_record_from_bundle(tmp_path: Path) -> None:
+    import math
+
+    base_inputs = build_within_fire_mixed_regime_inputs(n_blocks_per_panel=6)
+    # Replace synthetic (x, y) with real Paradise/Eaton-scale WGS84 lat/lon (~2 km extent).
+    wgs84_inputs = []
+    for row in base_inputs:
+        center_lat = 39.7596 if row["panel_id"] == "california_mixed_sim" else 34.1800
+        center_lon = -121.6219 if row["panel_id"] == "california_mixed_sim" else -118.1200
+        x_m = (float(row["x"]) - 0.5) * 2_000.0
+        y_m = (float(row["y"]) - 0.5) * 2_000.0
+        lat = center_lat + math.degrees(y_m / 6_371_008.8)
+        lon = center_lon + math.degrees(x_m / (6_371_008.8 * math.cos(math.radians(center_lat))))
+        converted = {k: v for k, v in row.items() if k not in {"x", "y"}}
+        converted["lat"] = round(lat, 7)
+        converted["lon"] = round(lon, 7)
+        wgs84_inputs.append(converted)
+
+    spec = default_within_fire_adaptive_spec(n_bootstrap=400)
+    bundle_path, summary, actions = run_and_package_native_experiment(
+        spec, wgs84_inputs, tmp_path / "wgs84_adaptive.zip"
+    )
+    assert len(actions) > 0
+    assert summary.verdict in {"CANDIDATE_SUPPORTED", "INCONCLUSIVE"}
+    verify = verify_and_replay_native_bundle(bundle_path, fresh_process=False)
+    assert verify.ok is True
+    assert verify.actions_exact_match is True
+
+    # DatasetExposureLedger.record_from_bundle logs every event + WGS84 centroids automatically.
+    ledger = DatasetExposureLedger(tmp_path / "wgs84_exposure.jsonl")
+    recorded = ledger.record_from_bundle(
+        bundle_path, role="evaluate_dev", labels_accessed=True, notes="wgs84 dev run"
+    )
+    expected_events = {str(r["event_id"]) for r in wgs84_inputs}
+    assert {rec.incident_id for rec in recorded} == expected_events
+    assert all(rec.contract_digest == spec.sha256() for rec in recorded)
+    assert all(rec.study_id == spec.study_id for rec in recorded)
+    assert all(rec.centroid_lat is not None and rec.centroid_lon is not None for rec in recorded)
+
+    # Recorded exposure immediately blocks confirmatory reuse (by ID and by spatial proximity).
+    with pytest.raises(ExposureContaminationError, match="already label-exposed"):
+        run_and_package_native_experiment(
+            spec,
+            wgs84_inputs,
+            tmp_path / "blocked_wgs84.zip",
+            exposure_ledger=ledger,
+            require_untouched=True,
+        )
+    renamed_near = CandidateIncidentSpec(
+        incident_id="RENAMED_PARADISE_COPY",
+        centroid_lat=recorded[0].centroid_lat,
+        centroid_lon=recorded[0].centroid_lon,
+    )
+    audit = ledger.audit_candidate_cohort([renamed_near], proposed_study_id="confirm_v2")
+    assert audit.confirmatory_eligible is False
+    assert audit.incidents[0].matches[0].match_reason == "spatial_proximity"

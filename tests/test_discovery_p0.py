@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+from scipy import stats
 
 from honua_fire.contracts import CheckStatus
 from honua_fire.discovery.exposure import (
@@ -198,7 +199,65 @@ def test_coverage_vs_observed_zero_and_contrast_power_audits() -> None:
         paired_sd=4.0,
     )
     assert powered.verdict == "FEASIBLE_TO_TEST"
+    assert powered.inference_method == "student_t_noncentral"
     assert powered.estimated_power_at_margin is not None and powered.estimated_power_at_margin > 0.8
+
+    # Small-sample Student-t MDE (df = n - 1) is strictly more conservative than normal z-MDE.
+    z_sum = float(stats.norm.ppf(0.975) + stats.norm.ppf(0.80))
+    for n_small in range(6, 11):
+        res_small = evaluate_contrast_feasibility(
+            contrast_name=f"small_n_{n_small}",
+            n_paired_clusters=n_small,
+            target_margin=2.0,
+            paired_sd=3.0,
+            alpha=0.05,
+            target_power=0.80,
+        )
+        normal_z_mde = z_sum * 3.0 / np.sqrt(n_small)
+        normal_z_n = int(np.ceil((z_sum * 3.0 / 2.0) ** 2))
+        assert res_small.inference_method == "student_t_noncentral"
+        assert res_small.minimum_detectable_effect is not None
+        assert res_small.minimum_detectable_effect > normal_z_mde
+        assert res_small.clusters_needed_for_power is not None
+        assert res_small.clusters_needed_for_power >= normal_z_n
+
+    # Verify exact iterative clusters_needed_for_power is the minimal n clearing target_power.
+    n_req = res_small.clusters_needed_for_power
+    assert n_req is not None and n_req >= 2
+    at_req = evaluate_contrast_feasibility(
+        contrast_name="at_exact_n",
+        n_paired_clusters=n_req,
+        target_margin=2.0,
+        paired_sd=3.0,
+        min_required_clusters=2,
+    )
+    below_req = evaluate_contrast_feasibility(
+        contrast_name="below_exact_n",
+        n_paired_clusters=n_req - 1,
+        target_margin=2.0,
+        paired_sd=3.0,
+        min_required_clusters=2,
+    )
+    assert at_req.estimated_power_at_margin is not None and at_req.estimated_power_at_margin >= 0.80
+    assert below_req.estimated_power_at_margin is not None and below_req.estimated_power_at_margin < 0.80
+
+    # Handle n=2 cleanly and n=1 safely without df=0 failure.
+    n2 = evaluate_contrast_feasibility(
+        contrast_name="minimal_n2",
+        n_paired_clusters=2,
+        target_margin=2.0,
+        paired_sd=1.0,
+        min_required_clusters=2,
+    )
+    assert n2.minimum_detectable_effect is not None and np.isfinite(n2.minimum_detectable_effect)
+    n1 = evaluate_contrast_feasibility(
+        contrast_name="minimal_n1",
+        n_paired_clusters=1,
+        target_margin=2.0,
+        paired_sd=1.0,
+        min_required_clusters=1,
+    )
+    assert n1.verdict == "INSUFFICIENT_SUPPORT"
 
     sub = summarize_subgroup_support(
         {

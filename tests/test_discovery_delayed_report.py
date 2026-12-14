@@ -20,6 +20,7 @@ from honua_fire.discovery.delayed_report import (
     simulate_delayed_report_actions,
     verify_delayed_report_bundle,
 )
+from honua_fire.discovery.exposure import CandidateIncidentSpec, DatasetExposureLedger
 
 
 def _tamper_bundle_actions(
@@ -252,3 +253,68 @@ def test_discovery_cli_commands_end_to_end(tmp_path: Path) -> None:
     assert disc_payload["verdict"]["verdict"] == "INTERACTION_SUPPORTED"
     assert disc_payload["verification"]["ok"] is True
     assert disc_payload["verification"]["fresh_process_replayed"] is True
+
+
+def test_delayed_report_wgs84_projected_meters_and_exposure_record_from_bundle(
+    tmp_path: Path,
+) -> None:
+    import math
+
+    base_inputs = build_delayed_report_demo_inputs(n_blocks_per_panel=10, n_sites_per_event=100)
+    rule = InteractionDecisionRule(
+        study_id="discovery.delayed_report_wgs84.v1",
+        required_primary_panels=("california_sim", "west_2020_22_sim"),
+        n_bootstrap=500,
+    )
+
+    # 1. WGS84 real building coordinates (Eaton-scale ~1.5 km footprint, no synthetic x/y).
+    center_lat, center_lon = 34.1800, -118.1200
+    wgs84_inputs = []
+    meter_inputs = []
+    for row in base_inputs:
+        x_m = (float(row["x"]) - 0.5) * 1_500.0
+        y_m = (float(row["y"]) - 0.5) * 1_500.0
+        stripped = {k: v for k, v in row.items() if k not in {"x", "y"}}
+        wgs84_inputs.append(
+            {
+                **stripped,
+                "lat": round(center_lat + math.degrees(y_m / 6_371_008.8), 7),
+                "lon": round(
+                    center_lon
+                    + math.degrees(x_m / (6_371_008.8 * math.cos(math.radians(center_lat)))),
+                    7,
+                ),
+            }
+        )
+        meter_inputs.append({**stripped, "x_m": round(x_m, 3), "y_m": round(y_m, 3)})
+
+    bundle_path, verdict = package_delayed_report_bundle(
+        wgs84_inputs, rule, tmp_path / "delayed_wgs84.zip"
+    )
+    assert verdict.verdict == "INTERACTION_SUPPORTED"
+    verify = verify_delayed_report_bundle(bundle_path, fresh_process=False)
+    assert verify.ok is True
+    assert verify.manifest_intact is True
+    assert verify.actions_exact_match is True
+
+    # 2. Projected meter (x_m, y_m) inputs produce a valid action ledger and verdict.
+    meter_actions = simulate_delayed_report_actions(meter_inputs, rule)
+    meter_verdict = evaluate_delayed_report_actions(meter_actions, rule)
+    assert meter_verdict.verdict == "INTERACTION_SUPPORTED"
+
+    # 3. DatasetExposureLedger.record_from_bundle works seamlessly on delayed-report bundles.
+    ledger = DatasetExposureLedger(tmp_path / "delayed_exposure.jsonl")
+    records = ledger.record_from_bundle(
+        bundle_path, role="diagnose", labels_accessed=True, notes="delayed wgs84"
+    )
+    expected_events = {str(r["event_id"]) for r in wgs84_inputs}
+    assert {rec.incident_id for rec in records} == expected_events
+    assert all(rec.contract_digest == rule.sha256() for rec in records)
+    assert all(rec.study_id == rule.study_id for rec in records)
+    assert all(rec.role == "diagnose" for rec in records)
+    assert all(rec.centroid_lat is not None and rec.centroid_lon is not None for rec in records)
+
+    cands = [CandidateIncidentSpec(incident_id=eid) for eid in sorted(expected_events)[:3]]
+    audit = ledger.audit_candidate_cohort(cands, proposed_study_id="confirm_next")
+    assert audit.confirmatory_eligible is False
+    assert audit.n_exposed_labels == 3

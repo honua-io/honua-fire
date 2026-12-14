@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from honua_fire.discovery.failure_analysis import run_automated_failure_analysis
 from honua_fire.discovery.info_value import (
@@ -17,6 +18,11 @@ from honua_fire.discovery.regime import (
     characterize_cohort_regimes,
     characterize_fire_regime,
     summarize_regime_distribution,
+)
+from honua_fire.metrics.typed_metrics import (
+    PairedMeanCI,
+    adjust_p_values_holm,
+    paired_cluster_mean_ci,
 )
 
 
@@ -206,3 +212,84 @@ def test_automated_failure_analysis_catches_two_fire_dominance_and_outages() -> 
     assert "OUTLIER_INCIDENT_DOMINANCE" in codes
     assert "SENSOR_OUTAGE_FAILURE" in codes
     assert "REGIME_SIGN_REVERSAL" in codes
+
+
+def test_paired_cluster_mean_ci_methods_and_sign_flip_p() -> None:
+    diffs = np.array([0.5, 1.0, 1.2, 1.5, 2.0, 9.8], dtype=float)
+
+    # Percentile method reproduces exact seeded numpy integer resampling sequence & LOO bounds.
+    ci_pct = paired_cluster_mean_ci(diffs, n_bootstrap=5_000, seed=20261214, alpha=0.05)
+    assert isinstance(ci_pct, PairedMeanCI)
+    rng = np.random.default_rng(20261214)
+    idx = rng.integers(0, len(diffs), size=(5_000, len(diffs)))
+    expected_boot = diffs[idx].mean(axis=1)
+    assert ci_pct.mean == pytest.approx(float(np.mean(diffs)), abs=1e-12)
+    assert ci_pct.ci_low == pytest.approx(float(np.quantile(expected_boot, 0.025)), abs=1e-12)
+    assert ci_pct.ci_high == pytest.approx(float(np.quantile(expected_boot, 0.975)), abs=1e-12)
+    expected_loo = [(float(np.sum(diffs)) - float(d)) / (len(diffs) - 1) for d in diffs]
+    assert ci_pct.loo_min == pytest.approx(min(expected_loo), abs=1e-12)
+    assert ci_pct.loo_max == pytest.approx(max(expected_loo), abs=1e-12)
+    assert ci_pct.sign_flip_p_value is None
+    assert ci_pct.method == "percentile"
+    assert ci_pct.n_clusters == len(diffs)
+
+    # BCa adjusts for right-skewed outlier influence and stays ordered.
+    ci_bca = paired_cluster_mean_ci(
+        diffs, n_bootstrap=5_000, seed=20261214, alpha=0.05, method="bca", compute_sign_flip_p=True
+    )
+    assert ci_bca.method == "bca"
+    assert ci_bca.ci_low < ci_bca.mean < ci_bca.ci_high
+    assert ci_bca.ci_low != pytest.approx(ci_pct.ci_low, abs=1e-4) or ci_bca.ci_high != pytest.approx(
+        ci_pct.ci_high, abs=1e-4
+    )
+    # Exact sign-flip for n=6 all strictly positive: only +all and -all tie -> 2 / 2^6 = 1/32.
+    assert ci_bca.sign_flip_p_value == pytest.approx(2.0 / (2**6), abs=1e-12)
+
+    # Studentized bootstrap (bootstrap-t) produces wider small-sample interval than percentile.
+    small_normal = np.array([1.2, 2.4, 0.8, 3.1, 1.9, 2.7, 0.5, 2.2], dtype=float)
+    pct_small = paired_cluster_mean_ci(
+        small_normal, n_bootstrap=5_000, seed=20261214, method="percentile"
+    )
+    stud_small = paired_cluster_mean_ci(
+        small_normal, n_bootstrap=5_000, seed=20261214, method="studentized"
+    )
+    assert stud_small.method == "studentized"
+    assert stud_small.ci_low < stud_small.mean < stud_small.ci_high
+    assert (stud_small.ci_high - stud_small.ci_low) > (pct_small.ci_high - pct_small.ci_low)
+
+    # Exact symmetric zero-sum diffs -> p = 1.0; n > 14 uses deterministic Monte Carlo sign-flip.
+    sym_ci = paired_cluster_mean_ci([-3.0, -1.0, 1.0, 3.0], compute_sign_flip_p=True)
+    assert sym_ci.sign_flip_p_value == pytest.approx(1.0, abs=1e-12)
+
+    large_pos = np.linspace(1.0, 4.0, 20)
+    mc_a = paired_cluster_mean_ci(large_pos, n_bootstrap=2_000, seed=123, compute_sign_flip_p=True)
+    mc_b = paired_cluster_mean_ci(large_pos, n_bootstrap=2_000, seed=123, compute_sign_flip_p=True)
+    assert mc_a.sign_flip_p_value is not None
+    assert mc_a.sign_flip_p_value == mc_b.sign_flip_p_value
+    assert mc_a.sign_flip_p_value < 0.01
+
+    # Single-cluster and constant-diff edge cases work cleanly across all methods.
+    for method in ("percentile", "bca", "studentized"):
+        single = paired_cluster_mean_ci([3.5], method=method, compute_sign_flip_p=True)
+        assert (single.mean, single.ci_low, single.ci_high) == (3.5, 3.5, 3.5)
+        assert (single.loo_min, single.loo_max) == (3.5, 3.5)
+        assert single.sign_flip_p_value == pytest.approx(1.0, abs=1e-12)
+        const = paired_cluster_mean_ci([2.0, 2.0, 2.0, 2.0], method=method)
+        assert (const.ci_low, const.ci_high) == (2.0, 2.0)
+
+
+def test_adjust_p_values_holm_step_down_and_validation() -> None:
+    assert adjust_p_values_holm([]) == []
+    # Matches R p.adjust(c(0.01, 0.04, 0.03, 0.005), method="holm") == c(0.03, 0.06, 0.06, 0.02)
+    got = adjust_p_values_holm([0.01, 0.04, 0.03, 0.005])
+    assert got == pytest.approx([0.03, 0.06, 0.06, 0.02], abs=1e-12)
+
+    # Step-down monotonicity propagates across ties and clamps at 1.0.
+    assert adjust_p_values_holm([0.02, 0.02, 0.05]) == pytest.approx([0.06, 0.06, 0.06], abs=1e-12)
+    assert adjust_p_values_holm([0.4, 0.8]) == pytest.approx([0.8, 0.8], abs=1e-12)
+    assert adjust_p_values_holm([0.6, 0.8]) == pytest.approx([1.0, 1.0], abs=1e-12)
+
+    with pytest.raises(ValueError, match="finite and in"):
+        adjust_p_values_holm([0.05, 1.2])
+    with pytest.raises(ValueError, match="finite and in"):
+        adjust_p_values_holm([-0.01])
