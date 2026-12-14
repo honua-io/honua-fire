@@ -1,4 +1,4 @@
-"""Tests for M6 Platform Interfaces: Honua GP, OGC API - Processes, MCP Server, and NAT Recipe."""
+"""Tests for M6 Platform Interfaces: Honua GP, OGC API - Processes, and MCP Server."""
 
 from __future__ import annotations
 
@@ -7,25 +7,37 @@ import socket
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+import pandas as pd
 import pytest
-import yaml
 
 from honua_fire.bundles import (
     create_firebundle,
     read_firebundle_metadata,
 )
+from honua_fire.checks.placebos import _binary_auroc
 from honua_fire.claims import (
     build_claim_record,
     build_claims_document,
     decision_kwargs_from_contract,
 )
 from honua_fire.contracts import (
+    AvailabilityMode,
     CheckFamily,
     CheckResult,
+    CheckSeverity,
     CheckStatus,
     ClaimState,
+    DecisionContract,
     EvaluationContract,
     EvidenceLevel,
+    InferenceContract,
+    MetricDirection,
+    PopulationContract,
+    StudyStatus,
+    TimeAndGeographyContract,
+    ValidityContract,
+    sha256_canonical,
 )
 from honua_fire.interfaces.honua_gp import (
     EXPERIMENTAL_FORECAST_BANNER,
@@ -54,6 +66,7 @@ from honua_fire.interfaces.ogc_processes import (
     get_process_description,
     list_processes,
 )
+from honua_fire.metrics.typed_metrics import paired_cluster_bootstrap_equal
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MAUI_BBOX = [-156.71, 20.85, -156.65, 20.91]
@@ -573,44 +586,6 @@ def test_maui_prospective_experimental_banner_propagates_across_gp_ogc_and_mcp(t
     assert gp_geo["properties"]["scenario_mode"] == "prospective_forecast"
 
 
-# ---------------------------------------------------------------------------
-# 5. NVIDIA NeMo Agent Toolkit (NAT) + Nemotron Recipe Validation
-# ---------------------------------------------------------------------------
-
-
-def test_nat_fire_analyst_yaml_valid_no_finetuning_and_no_workstation_paths() -> None:
-    yaml_path = REPO_ROOT / "examples" / "nat_fire_analyst" / "fire_analyst_nat.yaml"
-    readme_path = REPO_ROOT / "examples" / "nat_fire_analyst" / "README.md"
-    assert yaml_path.is_file()
-    assert readme_path.is_file()
-
-    raw_yaml = yaml_path.read_text(encoding="utf-8")
-    raw_readme = readme_path.read_text(encoding="utf-8")
-    for text in (raw_yaml, raw_readme):
-        assert "/home/" not in text
-        assert "C:\\" not in text
-
-    cfg = yaml.safe_load(raw_yaml)
-    assert cfg["metadata"]["license"] == "Apache-2.0"
-    assert cfg["metadata"]["fine_tuning"] is False
-    assert cfg["metadata"]["cloud_dispatch"]["allow_cloud_dispatch"] is False
-    assert cfg["metadata"]["cloud_dispatch"]["require_explicit_max_cost_usd"] is True
-
-    assert cfg["llms"]["nemotron_analyst"]["fine_tuning"] is False
-    assert "nemotron" in cfg["llms"]["nemotron_analyst"]["model_name"].lower()
-
-    wired_tools = set(cfg["workflow"]["tool_names"])
-    assert wired_tools == {"fire_discover", "fire_run", "fire_verify", "fire_replay", "fire_compare"}
-    assert set(cfg["functions"].keys()) == wired_tools
-
-    # Referenced skills exist in repo
-    for skill in cfg["skills"]:
-        assert (REPO_ROOT / skill["path"]).is_file()
-
-    assert cfg["workflow"]["guardrails"]["quote_claims_json_verbatim"] is True
-    assert cfg["workflow"]["guardrails"]["required_prospective_banner"] == EXPERIMENTAL_FORECAST_BANNER
-
-
 def test_mcp_fire_challenge_physics_reads_nested_results_without_true_default(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -705,42 +680,238 @@ def test_create_mcp_server_supports_mcp_v2_and_v1_fallback(
     assert srv_v1.registered == expected_tools
 
 
+def _scores_for_discordant_pairs(n_pos: int, n_neg: int, n_disc: int) -> list[float]:
+    neg_scores = [0.20 + 0.001 * i for i in range(n_neg)]
+    full_swaps, rem = divmod(n_disc, n_neg)
+    pos_scores: list[float] = []
+    for idx in range(n_pos):
+        if idx < full_swaps:
+            pos_scores.append(0.05 + 0.001 * idx)
+        elif idx == full_swaps and rem > 0:
+            cutoff_neg = neg_scores[n_neg - rem]
+            pos_scores.append(cutoff_neg - 0.0005)
+        else:
+            pos_scores.append(0.75 + 0.001 * idx)
+    return neg_scores + pos_scores
+
+
+def _build_mme_regressed_l2_bundle(out_path: Path) -> Path:
+    """Build an L2 triage bundle with MME=0.01 in contract but claim built at decision_threshold=0.0."""
+    deltas_625 = [-1] * 2 + [0] * 4 + [1] * 5 + [2] * 7 + [3] * 7 + [4] * 5 + [5] * 1 + [6] * 1
+    per_cluster_specs = [(25, 25, 94 - d, 94) for d in deltas_625] + [
+        (20, 20, 60 - 1, 60) for _ in range(6)
+    ]
+
+    rows_unit: list[str] = []
+    rows_cluster: list[str] = []
+    rows_y: list[int] = []
+    rows_cand: list[float] = []
+    rows_base: list[float] = []
+    valid_clusters: list[str] = []
+    cand_aucs: list[float] = []
+    base_aucs: list[float] = []
+
+    for c_idx, (n_pos, n_neg, cand_disc, base_disc) in enumerate(per_cluster_specs):
+        cid = f"p11a_fire_{c_idx:02d}"
+        y_true = [0] * n_neg + [1] * n_pos
+        cand_scores = _scores_for_discordant_pairs(n_pos, n_neg, cand_disc)
+        base_scores = _scores_for_discordant_pairs(n_pos, n_neg, base_disc)
+        for u_idx in range(n_neg + n_pos):
+            rows_unit.append(f"p11a_f{c_idx:02d}_u{u_idx:03d}")
+            rows_cluster.append(cid)
+        rows_y.extend(y_true)
+        rows_cand.extend(cand_scores)
+        rows_base.extend(base_scores)
+
+        y_arr = np.asarray(y_true, dtype=int)
+        valid_clusters.append(cid)
+        cand_aucs.append(float(_binary_auroc(y_arr, np.asarray(cand_scores, dtype=float)) or 0.0))
+        base_aucs.append(float(_binary_auroc(y_arr, np.asarray(base_scores, dtype=float)) or 0.0))
+
+    replay_rows = pd.DataFrame(
+        {
+            "unit_id": rows_unit,
+            "cluster_id": rows_cluster,
+            "y_true": rows_y,
+            "candidate_score": rows_cand,
+            "baseline_score": rows_base,
+            "score": rows_cand,
+            "decision": ["auto_flag" if s >= 0.5 else "auto_clear" for s in rows_cand],
+        }
+    )
+    pb = paired_cluster_bootstrap_equal(
+        cluster_ids=valid_clusters,
+        candidate_values=cand_aucs,
+        baseline_values=base_aucs,
+        metric_name="paired_auroc",
+        units="AUROC",
+        higher_is_better=True,
+        alpha=0.05,
+        n_bootstrap=1000,
+        seed=42,
+    )
+    cand_auc = round(float(np.mean(cand_aucs)), 6)
+    base_auc = round(float(np.mean(base_aucs)), 6)
+    auroc_diff = round(float(np.mean(np.asarray(cand_aucs) - np.asarray(base_aucs))), 6)
+    ordered_uids = tuple(replay_rows["unit_id"].tolist())
+    mme = 0.01
+
+    contract = EvaluationContract(
+        contract_id="e1.triage_mini.l2_replay.v2",
+        study_id="E1",
+        population=PopulationContract(
+            task="damage_triage",
+            endpoint="paired_auroc",
+            label_version="offline_sandbox_v1",
+            ordered_unit_ids=ordered_uids,
+            truth_hash=sha256_canonical(list(ordered_uids)),
+            eligible_roster=("CA_EVAL",),
+            exclusions={},
+            missing_data_rules="complete_case_aligned",
+            coverage_policy="report_all_denominators",
+        ),
+        time_and_geography=TimeAndGeographyContract(
+            scenario="archived_predictions_l2_replay",
+            prediction_origin_per_unit="retrospective",
+            cutoff="retrospective",
+            horizon="post_fire",
+            product_vintage="sandbox_v1",
+            availability_mode=AvailabilityMode.ARCHIVE_VERIFIED,
+            folds="38_fires_chronological",
+            incident_groups=("INC_A", "INC_B"),
+            spatial_buffers="incident_level",
+        ),
+        decision=DecisionContract(
+            comparator_id="legacy_320m_clay",
+            comparator_version="v1",
+            operating_budget="matched_budget",
+            tie_rule="deterministic_id_order",
+            thresholds={},
+            abstention_policy="none",
+            fallback_policy="none",
+            minimum_meaningful_effect=mme,
+        ),
+        inference=InferenceContract(
+            metric_version="sandbox_metric_v1",
+            units="AUROC",
+            direction=MetricDirection.HIGHER_IS_BETTER,
+            weights="equal_unit",
+            aggregation="paired_fire_mean",
+            resampling_unit="incident",
+            alpha=0.05,
+            n_bootstrap=1000,
+            seed=42,
+            interval_method="paired_cluster_bootstrap",
+            test_family="directional",
+            multiplicity_policy="none",
+            equivalence_margin=None,
+            minimum_independent_units=5,
+        ),
+        validity=ValidityContract(
+            required_checks=("g1_inputs_integrity",),
+            allowed_exceptions={},
+            required_evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+            study_status=StudyStatus.EXPLORATORY,
+        ),
+    )
+    checks = [
+        CheckResult(
+            check_id="g1_inputs_integrity",
+            family=CheckFamily.G1_INPUTS,
+            status=CheckStatus.PASS,
+            reason="Archived predictions with truth, candidate, and comparator scores intact; fit and calibrate stages explicitly omitted.",
+        )
+    ]
+    decision_kw = decision_kwargs_from_contract(contract)
+    decision_kw["decision_threshold"] = 0.0
+    claim = build_claim_record(
+        claim_id="triage-mini-l2-001",
+        run_id="triage-mini-l2",
+        study_id="E1",
+        contract_digest=contract.sha256(),
+        evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+        study_status=contract.validity.study_status,
+        availability_mode=contract.time_and_geography.availability_mode,
+        candidate_name="clay4x_spectral_archived",
+        baseline_name="legacy_320m_clay",
+        metric_name="paired_auroc",
+        metric_units="AUROC",
+        metric_direction=contract.inference.direction,
+        alpha=contract.inference.alpha,
+        required_checks={
+            ch.check_id: ch.status for ch in checks if ch.severity == CheckSeverity.REQUIRED
+        },
+        has_observed_truth=True,
+        missing_evidence_reasons=[],
+        oriented_effect=auroc_diff,
+        ci_low=pb.oriented_ci_low,
+        ci_high=pb.oriented_ci_high,
+        n_independent_units=pb.n_valid_clusters,
+        **decision_kw,
+    )
+    claims_doc = build_claims_document(
+        run_id="triage-mini-l2",
+        study_id="E1",
+        contract_digest=contract.sha256(),
+        evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+        claims=[claim],
+    )
+    metrics = {
+        "candidate_auroc": cand_auc,
+        "baseline_auroc": base_auc,
+        "auroc_diff": auroc_diff,
+        "fires": pb.n_valid_clusters,
+        "minimum_meaningful_effect": mme,
+        "decision_threshold_auroc": mme,
+        "decision_threshold_rationale": "retrospective_sensitivity_choice_not_prespecified",
+        "omitted_stages": ["fit", "calibrate", "predict"],
+        "provenance_trust": "UNAUTHENTICATED_LOCAL_DIGEST",
+        "paired_bootstrap": pb.model_dump(mode="json"),
+    }
+    return create_firebundle(
+        out_path,
+        contract=contract,
+        run_id="triage-mini-l2",
+        comparison_id="E1.triage_mini.l2",
+        is_synthetic_demo=False,
+        adapter_id="tabular_archived_predictions_l2",
+        adapter_stages=("score", "decide"),
+        omitted_stages=("fit", "calibrate", "predict"),
+        evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+        folds={"protocol": contract.time_and_geography.folds},
+        metrics=metrics,
+        checks=checks,
+        claims_doc=claims_doc,
+        aligned_rows=replay_rows,
+        eval_set_look_count=1,
+        created_utc="2026-12-13T00:00:00+00:00",
+    )
+
+
 def test_mcp_fire_replay_verify_compare_propagate_mme_threshold_divergence(tmp_path: Path) -> None:
     """Finding 1: MME threshold regression (0.0 vs 0.01) fails fire_verify, fire_replay, and fire_compare uniformly."""
-    from unittest.mock import patch
-
-    from honua_fire.evals import sandbox as sb
     from honua_fire.interfaces.mcp_server import fire_compare, fire_replay, fire_verify
 
-    orig_build = sb.build_claim_record
+    bundle_path = _build_mme_regressed_l2_bundle(tmp_path / "bundle_11a_l2.firebundle")
+    ver = fire_verify(bundle_path=bundle_path)
+    assert ver["ok"] is False
+    assert ver["status"] == "diverged"
+    assert ver["claim_state"] == ClaimState.INVALID_EVALUATION.value
+    assert ver["evidence_level"] == EvidenceLevel.L1_INTEGRITY.value
+    assert ver["claim_text"].startswith("INVALID_EVALUATION")
 
-    def _regressed_build(**kwargs: Any) -> Any:
-        kwargs["decision_threshold"] = 0.0
-        return orig_build(**kwargs)
+    rep = fire_replay(
+        bundle_path=bundle_path,
+        mode="archived-predictions",
+        offline=True,
+        receipt_out=tmp_path / "regressed_receipt.json",
+    )
+    assert rep["ok"] is False
+    assert rep["status"] == "diverged"
+    assert rep["claim_state"] == ClaimState.INVALID_EVALUATION.value
+    assert rep["evidence_level"] == EvidenceLevel.L1_INTEGRITY.value
+    assert rep["receipt"]["matched"] is False
+    assert rep["claim_text"].startswith("INVALID_EVALUATION")
 
-    with patch.object(sb, "build_claim_record", _regressed_build), sb.open_fresh_sandbox(
-        "p11a_l2_replay_honest_gaps_clean"
-    ) as ctx:
-        bundle_path = ctx.artifacts["bundle"]
-        ver = fire_verify(bundle_path=bundle_path)
-        assert ver["ok"] is False
-        assert ver["status"] == "diverged"
-        assert ver["claim_state"] == ClaimState.INVALID_EVALUATION.value
-        assert ver["evidence_level"] == EvidenceLevel.L1_INTEGRITY.value
-        assert ver["claim_text"].startswith("INVALID_EVALUATION")
-
-        rep = fire_replay(
-            bundle_path=bundle_path,
-            mode="archived-predictions",
-            offline=True,
-            receipt_out=tmp_path / "regressed_receipt.json",
-        )
-        assert rep["ok"] is False
-        assert rep["status"] == "diverged"
-        assert rep["claim_state"] == ClaimState.INVALID_EVALUATION.value
-        assert rep["evidence_level"] == EvidenceLevel.L1_INTEGRITY.value
-        assert rep["receipt"]["matched"] is False
-        assert rep["claim_text"].startswith("INVALID_EVALUATION")
-
-        with pytest.raises(ValueError, match="failed verification"):
-            fire_compare(left_bundle_path=bundle_path, right_bundle_path=bundle_path)
+    with pytest.raises(ValueError, match="failed verification"):
+        fire_compare(left_bundle_path=bundle_path, right_bundle_path=bundle_path)

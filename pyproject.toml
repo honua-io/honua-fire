@@ -44,15 +44,11 @@ mcp = [
 ca-archive = [
     "honua-fire-ca-archive",
 ]
-evals = [
-    "honua-fire-evals",
-]
 dev = [
     "pytest>=8.3",
     "ruff>=0.6",
     "pyrothermel>=0.1.5",
     "honua-fire-ca-archive",
-    "honua-fire-evals",
 ]
 
 [project.scripts]
@@ -63,7 +59,6 @@ members = ["packages/*"]
 
 [tool.uv.sources]
 honua-fire-ca-archive = { workspace = true }
-honua-fire-evals = { workspace = true }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/honua_fire"]
@@ -81,4 +76,4 @@ select = ["E", "F", "I", "W", "UP", "B"]
 ignore = ["E501"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["honua_fire", "honua_fire_ca_archive", "honua_fire_evals"]
+known-first-party = ["honua_fire", "honua_fire_ca_archive"]

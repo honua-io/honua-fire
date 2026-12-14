@@ -675,31 +675,6 @@ def inventory_cmd(root_dir: Path | None, suite: str, out_path: Path, as_json: bo
     )
 
 
-@main.command("eval-skills")
-@click.option("--cases", "cases_path", type=_FILE_IN, default=None)
-@click.option("--traces", "traces_path", type=_FILE_IN, default=None)
-@_JSON_OPT
-def eval_skills_cmd(cases_path: Path | None, traces_path: Path | None, as_json: bool) -> None:
-    """Run offline agent skill evaluation benchmark via honua_fire.evals.skill_eval."""
-    try:
-        skill_eval = importlib.import_module("honua_fire.evals.skill_eval")
-        cases = skill_eval.load_eval_cases(cases_path)
-        traces = skill_eval.load_traces_jsonl(traces_path or skill_eval.default_golden_traces_path())
-        report = skill_eval.evaluate_suite(cases, skill_eval.StaticTraceRunner(traces))
-    except Exception as exc:
-        _fail(exc, as_json=as_json)
-
-    payload = json.loads(report.to_json())
-    pass_rate = payload.get("overall_pass_rate")
-    ok = pass_rate is not None and float(pass_rate) >= 1.0
-    _emit_and_exit(
-        payload,
-        code=ExitCode.OK if ok else ExitCode.BLOCKED_EVALUATION,
-        as_json=as_json,
-        human_text=report.to_markdown(),
-    )
-
-
 # ---------------------------------------------------------------------------
 # Hidden Backward-Compatible Aliases (Stage 2/3 & Legacy Top-Level Commands)
 # ---------------------------------------------------------------------------

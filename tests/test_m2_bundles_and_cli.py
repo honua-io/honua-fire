@@ -562,11 +562,11 @@ def test_summarize_suite_order_invariance_and_corrupt_bundle_rejection(tmp_path:
 
 
 # ---------------------------------------------------------------------------
-# 7. End-to-end CLI challenge, run, and eval-skills hooks
+# 7. End-to-end CLI challenge and run hooks
 # ---------------------------------------------------------------------------
 
 
-def test_cli_challenge_run_and_eval_skills(
+def test_cli_challenge_and_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("FIRE_ARCHIVE", raising=False)
@@ -635,11 +635,6 @@ def test_cli_challenge_run_and_eval_skills(
     # External ledger recorded both challenge and E6 reference run without touching Git!
     entries = EvaluationLedger(ledger_file).read_entries()
     assert len(entries) == 2
-
-    res_skills = runner.invoke(cli_main, ["eval-skills", "--json"])
-    assert res_skills.exit_code == int(ExitCode.OK), res_skills.output
-    sk_payload = json.loads(res_skills.output)
-    assert sk_payload["overall_pass_rate"] == 1.0
 
 
 def test_forecast_no_truth_bundle_and_replay_divergence_exit_codes(tmp_path: Path) -> None:

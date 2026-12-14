@@ -19,17 +19,16 @@ Applied wildfire AI experiments routinely break in ways that standard score-leve
 
 ---
 
-## Workspace Architecture (3 Separate Installable Packages)
+## Workspace Architecture (2 Separate Installable Packages)
 
-This repository is a **`uv` workspace** with three independent Apache-2.0 wheels so downstream users install only what they need:
+This repository is a **`uv` workspace** with two independent Apache-2.0 wheels so downstream users install only what they need:
 
 | Package | Path | Purpose |
 |---|---|---|
 | **`honua-fire`** *(core)* | `src/honua_fire/` | Lean scientific core: immutable `EvaluationContract` (SHA-256), typed biostatistics (`FOR` vs. `FNR`, `None` on `0/0`), unified `paired_cluster_mean_ci` (`percentile` / `bca` / `studentized` / sign-flip + Holm adjustment), exact `Fraction` multinomial bootstrap, `.firebundle` verification & fresh-process replay, `preflight` & `diagnose` tools, Anderson (1982) physics checks (`pyrothermel`), regional open-data catalog (`discover`), hash-chained exposure/eval ledger, and `netguard` security. |
 | **`honua-fire-ca-archive`** *(optional)* | `packages/honua-fire-ca-archive/` | Historical California `E1–E6` study reconciliation, archive inventory scanner, and Mosquito fixture. |
-| **`honua-fire-evals`** *(optional)* | `packages/honua-fire-evals/` | 30-case agent scientific-correctness benchmark, blind-eval harness, and strict structured-verdict schema + deterministic renderer (`AgentVerdictPayload` → `render_verified_response`). |
 
-Installing core `honua-fire` alone excludes the historical California archive parsers and the agent evaluation harness; lazy compatibility shims raise an explicit `ImportError` naming the optional package if invoked without it.
+Installing core `honua-fire` alone excludes the historical California archive parsers; lazy compatibility shims raise an explicit `ImportError` naming the optional package if invoked without it.
 
 ---
 
@@ -38,7 +37,7 @@ Installing core `honua-fire` alone excludes the historical California archive pa
 Zero cloud spend and zero network calls required:
 
 ```bash
-# Install the full dev workspace (all 3 packages + pytest + ruff + pyrothermel)
+# Install the full dev workspace (both packages + pytest + ruff + pyrothermel)
 uv sync --extra dev
 
 # 1. Verify the bundled demo archive offline (< 0.05 s)
@@ -58,10 +57,7 @@ uv run honua-fire discover \
   --task active-front \
   --json
 
-# 5. Run the 30-case offline agent scientific-correctness benchmark
-uv run honua-fire eval-skills --json
-
-# 6. Run tests and lint
+# 5. Run tests and lint
 uv run pytest -q
 uv run ruff check src packages tests
 ```
@@ -79,7 +75,6 @@ honua-fire replay     <bundle> --mode {archived-predictions,cached-inputs} --off
 honua-fire compare    <left.firebundle> <right.firebundle>
 honua-fire diagnose   {info-value, failure-audit, summarize}
 honua-fire challenge  --suite california --offline
-honua-fire eval-skills
 ```
 
 - **Exit codes:** `0` OK · `1` runtime error · `2` blocked/unfeasible/insufficient · `3` contract/comparison mismatch · `4` integrity/leakage failure · `5` replay divergence.
