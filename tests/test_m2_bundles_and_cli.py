@@ -21,6 +21,7 @@ from honua_fire.bundles import (
     replay_firebundle,
     verify_firebundle,
 )
+from honua_fire.ca_manifest import package_e6_bundles
 from honua_fire.claims import (
     DiscrepancyRecord,
     build_claim_record,
@@ -42,7 +43,7 @@ from honua_fire.contracts import (
 from honua_fire.inventory import sha256_file
 from honua_fire.ledger import EvaluationLedger, LedgerEntry
 from honua_fire.metrics.typed_metrics import paired_cluster_bootstrap_equal
-from honua_fire.reports import render_checkcard_html, summarize_suite
+from honua_fire.reports import compute_inventory_digest, render_checkcard_html, summarize_suite
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEMO_BUNDLE = REPO_ROOT / "demos" / "triage_mini.firebundle"
@@ -239,6 +240,9 @@ def test_compare_accepts_identical_contracts_and_refuses_mismatch_with_diffs(
     mut_contract_dict = dict(meta["contract"])
     mut_contract_dict["decision"] = dict(
         mut_contract_dict["decision"], comparator_id="different_baseline_v2"
+    )
+    mut_contract_dict["validity"] = dict(
+        mut_contract_dict["validity"], required_checks=["g1_inputs_rights_and_schema"]
     )
     mut_contract = EvaluationContract.model_validate(mut_contract_dict)
     mut_claim = build_claim_record(
@@ -481,13 +485,28 @@ def test_summarize_suite_order_invariance_and_corrupt_bundle_rejection(tmp_path:
     runs_a.mkdir()
     runs_b.mkdir()
 
-    # Order A: clean first, faulty challenge second.
-    build_triage_mini_demo_bundle(runs_a / "e5_clean.firebundle", faulty=False)
+    inv = json.loads(REPO_INVENTORY.read_text(encoding="utf-8"))
+    inv_digest = compute_inventory_digest(inv)
+
+    # Order A: genuine non-synthetic E6 reference bundle first, faulty challenge second.
+    package_e6_bundles(
+        None,
+        runs_a,
+        inventory=inv,
+        inventory_digest=inv_digest,
+        created_utc="2026-12-13T00:00:00+00:00",
+    )
     build_triage_mini_demo_bundle(runs_a / "e5_faulty.firebundle", faulty=True)
 
-    # Order B: faulty challenge first, clean second (same filenames).
+    # Order B: faulty challenge first, E6 reference bundle second (same filenames).
     build_triage_mini_demo_bundle(runs_b / "e5_faulty.firebundle", faulty=True)
-    build_triage_mini_demo_bundle(runs_b / "e5_clean.firebundle", faulty=False)
+    package_e6_bundles(
+        None,
+        runs_b,
+        inventory=inv,
+        inventory_digest=inv_digest,
+        created_utc="2026-12-13T00:00:00+00:00",
+    )
 
     rep_a = summarize_suite(runs_a, REPO_INVENTORY, tmp_path / "out_a", generated_utc="2026-12-13T00:00:00Z")
     rep_b = summarize_suite(runs_b, REPO_INVENTORY, tmp_path / "out_b", generated_utc="2026-12-13T00:00:00Z")
@@ -503,10 +522,11 @@ def test_summarize_suite_order_invariance_and_corrupt_bundle_rejection(tmp_path:
     assert len(comp_ids) == len(set(comp_ids)) == rep_a.planned_arm_count
 
     # Inject a tampered bundle -> excluded from scientific totals, visible error row, CLI returns exit 4!
-    with zipfile.ZipFile(runs_a / "e5_clean.firebundle", "r") as zf:
+    e6_ref = runs_a / "e6_reference_behave_and_rotation.firebundle"
+    with zipfile.ZipFile(e6_ref, "r") as zf:
         raw_m = zf.read("metrics.json")
     _rewrite_zip_member(
-        runs_a / "e5_clean.firebundle",
+        e6_ref,
         runs_a / "corrupt_bundle.firebundle",
         "metrics.json",
         raw_m + b" ",
@@ -528,9 +548,12 @@ def test_summarize_suite_order_invariance_and_corrupt_bundle_rejection(tmp_path:
     assert res.exit_code == int(ExitCode.INTEGRITY_FAILURE)
     data = json.loads(res.output)
     assert data["has_corrupt_or_inconsistent_bundles"] is True
-    assert data["corrupt_or_inconsistent_count"] == 1
-    assert data["evaluated_arm_count"] == 1  # Corrupt bundle excluded from totals!
-    assert data["error_rows"][0]["bundle_name"] == "corrupt_bundle.firebundle"
+    assert data["corrupt_or_inconsistent_count"] == 2
+    assert data["evaluated_arm_count"] == 0  # Fail-closed: colliding arm excluded from totals!
+    assert any(
+        e["bundle_name"] == "corrupt_bundle.firebundle" and e["error_type"] == "INTEGRITY_FAILURE"
+        for e in data["error_rows"]
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -538,7 +561,10 @@ def test_summarize_suite_order_invariance_and_corrupt_bundle_rejection(tmp_path:
 # ---------------------------------------------------------------------------
 
 
-def test_cli_challenge_run_and_eval_skills(tmp_path: Path) -> None:
+def test_cli_challenge_run_and_eval_skills(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("FIRE_ARCHIVE", raising=False)
     runner = CliRunner()
     ledger_file = tmp_path / "external_ledger.jsonl"
 
@@ -564,7 +590,8 @@ def test_cli_challenge_run_and_eval_skills(tmp_path: Path) -> None:
     assert "G5.contract_comparator_substitution_refusal" in ch_ids
     assert "E6.physics_golden_and_rotation_pair" in ch_ids
 
-    # Confirm `run --study all` resolves all E1-E6 runners cleanly (never runner_not_yet_installed).
+    # Confirm `run --study all` without archive resolves all E1-E6 runners cleanly,
+    # NEVER substitutes the synthetic E5 demo fixture, and runs E6 Behave reference offline.
     res_run_all = runner.invoke(
         cli_main,
         [
@@ -585,11 +612,22 @@ def test_cli_challenge_run_and_eval_skills(tmp_path: Path) -> None:
     )
     assert res_run_all.exit_code == int(ExitCode.OK), res_run_all.output
     run_payload = json.loads(res_run_all.output)
-    assert any(item["study_id"] == "E5" for item in run_payload["executed"])
+    assert not any(item["study_id"] == "E5" for item in run_payload["executed"])
+    assert any(
+        item["comparison_id"] == "E6.reference.behave_and_rotation"
+        for item in run_payload["executed"]
+    )
+    assert any(
+        item["study_id"] == "E5" and item["status"] == "missing_archive_root"
+        for item in run_payload["skipped_or_blocked"]
+    )
+    assert not (tmp_path / "ca_runs" / "e5_mosquito_clean.firebundle").exists()
     for skipped in run_payload["skipped_or_blocked"]:
         assert skipped["status"] != "runner_not_yet_installed"
+    assert run_payload["planned_arm_count"] == 23
+    assert run_payload["evaluated_historical_count"] == 1
 
-    # External ledger recorded both challenge and run without touching Git!
+    # External ledger recorded both challenge and E6 reference run without touching Git!
     entries = EvaluationLedger(ledger_file).read_entries()
     assert len(entries) == 2
 
@@ -609,6 +647,10 @@ def test_forecast_no_truth_bundle_and_replay_divergence_exit_codes(tmp_path: Pat
     nt_contract_dict["time_and_geography"] = dict(
         nt_contract_dict["time_and_geography"],
         availability_mode=AvailabilityMode.MODELLED_LATENCY.value,
+    )
+    nt_contract_dict["validity"] = dict(
+        nt_contract_dict["validity"],
+        required_checks=["g1"],
     )
     contract = EvaluationContract.model_validate(nt_contract_dict)
     no_truth_claim = build_claim_record(
@@ -696,6 +738,10 @@ def test_paired_bootstrap_bundle_verification_and_cached_inputs_path_guard(tmp_p
         units="auroc",
         direction="higher_is_better",
         seed=42,
+    )
+    contract_dict["validity"] = dict(
+        contract_dict["validity"],
+        required_checks=["g1"],
     )
     contract = EvaluationContract.model_validate(contract_dict)
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import json
+import zipfile
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,7 +19,9 @@ from honua_fire.contracts import (
     EvaluationContract,
     EvidenceLevel,
     canonical_json_dumps,
+    sha256_canonical,
 )
+from honua_fire.inventory import assert_no_workstation_paths
 
 
 def _badge_color(state: ClaimState) -> tuple[str, str]:
@@ -213,6 +216,11 @@ class SuiteArmRow(BaseModel):
     comparator: str
     inventory_ceiling: str
     outcome_status: Literal["EVALUATED", "MISSING_RUN", "BLOCKED_MISSING_INPUTS", "CORRUPT_BUNDLE"]
+    integrity_status: str = "NOT_RUN"
+    recomputation_status: str = "NOT_RUN"
+    replay_scope: str | None = None
+    is_synthetic_demo: bool = False
+    blocking_reason: str = ""
     claim_id: str | None = None
     claim_state: str | None = None
     contract_digest: str | None = None
@@ -220,6 +228,27 @@ class SuiteArmRow(BaseModel):
     run_id: str | None = None
     bundle_name: str | None = None
     allowed_wording: str | None = None
+
+
+class SuiteExceptionRow(BaseModel):
+    """Explicit exception row for every unresolved, blocked, L1-only, or partial-replay arm."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    study_id: str
+    comparison_id: str
+    exception_kind: Literal[
+        "BLOCKED_MISSING_INPUTS",
+        "MISSING_RUN",
+        "CORRUPT_BUNDLE",
+        "L1_SUMMARY_ONLY",
+        "PARTIAL_REPLAY_SCOPE",
+        "BELOW_INVENTORY_CEILING",
+    ]
+    achieved_evidence_level: str | None = None
+    inventory_ceiling: str
+    claim_state: str
+    reason: str
 
 
 class SuiteErrorRow(BaseModel):
@@ -256,6 +285,7 @@ class SuiteSummaryReport(BaseModel):
     schema_version: str = "honua.fire.suite_summary.v1"
     suite: str
     generated_utc: str
+    inventory_digest: str | None = None
     inventory_study_count: int
     planned_arm_count: int
     evaluated_arm_count: int
@@ -263,6 +293,7 @@ class SuiteSummaryReport(BaseModel):
     corrupt_or_inconsistent_count: int
     has_corrupt_or_inconsistent_bundles: bool
     scientific_rows: tuple[SuiteArmRow, ...]
+    exception_rows: tuple[SuiteExceptionRow, ...] = ()
     challenge_rows: tuple[SuiteChallengeRow, ...]
     error_rows: tuple[SuiteErrorRow, ...]
     discrepancies: tuple[DiscrepancyRecord, ...]
@@ -276,29 +307,91 @@ class SuiteSummaryReport(BaseModel):
 
     def to_markdown(self) -> str:
         """Render Markdown report deterministically from the same structured records."""
+        blocked_count = sum(
+            1 for r in self.scientific_rows if r.outcome_status == "BLOCKED_MISSING_INPUTS"
+        )
+        missing_only_count = sum(
+            1 for r in self.scientific_rows if r.outcome_status == "MISSING_RUN"
+        )
+        eval_rows = [r for r in self.scientific_rows if r.outcome_status == "EVALUATED"]
+        l3_rows = [r for r in eval_rows if r.achieved_evidence_level == EvidenceLevel.L3_MODEL_REPLAY.value]
+        l3_partial = sum(1 for r in l3_rows if (r.replay_scope or "").startswith("partial_"))
+        l3_full = len(l3_rows) - l3_partial
+        l2_count = sum(1 for r in eval_rows if r.achieved_evidence_level == EvidenceLevel.L2_METRIC_REPLAY.value)
+        l1_count = sum(1 for r in eval_rows if r.achieved_evidence_level == EvidenceLevel.L1_INTEGRITY.value)
         lines: list[str] = [
             f"# Honua Fire Suite Summary ({self.suite})",
             "",
             f"- Planned arms (from frozen inventory): **{self.planned_arm_count}** across **{self.inventory_study_count}** studies",
-            f"- Evaluated arms (valid intact bundles): **{self.evaluated_arm_count}**",
-            f"- Missing / unavailable arms: **{self.missing_arm_count}**",
-            f"- Corrupt or inconsistent bundles excluded from scientific totals: **{self.corrupt_or_inconsistent_count}**",
-            "",
-            "## Coverage & Scientific Outcomes",
-            "",
-            "| Study | Comparison ID | Protocol | Cutoff | Status | Claim State | Level | Claim / Provenance |",
-            "|---|---|---|---|---|---|---|---|",
+            f"- Evaluated historical arms (valid intact non-synthetic bundles): **{self.evaluated_arm_count}/{self.planned_arm_count}**",
+            (
+                f"- Replay-depth breakdown (evaluated arms): **L3_MODEL_REPLAY: {len(l3_rows)}** "
+                f"({l3_full} deterministic/full, {l3_partial} partial over fixed upstream scores) · "
+                f"**L2_METRIC_REPLAY: {l2_count}** (archived prediction/metric replay) · "
+                f"**L1_INTEGRITY: {l1_count}** (results-JSON historical summaries only — not reruns, all INSUFFICIENT_EVIDENCE)"
+            ),
+            f"- Blocked (missing archive inputs): **{blocked_count}**",
+            f"- Missing / unexecuted arms: **{missing_only_count}** (total non-evaluated: **{self.missing_arm_count}**)",
+            f"- Corrupt, stale, mismatched, or synthetic-substitution bundles excluded from scientific totals: **{self.corrupt_or_inconsistent_count}**",
         ]
+        if self.inventory_digest:
+            lines.append(f"- Frozen inventory digest: `{self.inventory_digest[:16]}`")
+        lines.extend(
+            [
+                "",
+                "## Coverage & Scientific Outcomes",
+                "",
+                "| Study | Comparison ID | Protocol | Cutoff | Status | Integrity | Replay Depth (L1-L5) | Scientific Verdict | Claim / Provenance |",
+                "|---|---|---|---|---|---|---|---|---|",
+            ]
+        )
         for row in self.scientific_rows:
             prov = (
-                f"`{row.claim_id}` / `{row.contract_digest[:12]}` / `{row.achieved_evidence_level}` / `{row.run_id}`"
-                if row.claim_id and row.contract_digest and row.achieved_evidence_level and row.run_id
+                f"`{row.claim_id}` / `{row.contract_digest[:12]}` / `{row.run_id}`"
+                if row.claim_id and row.contract_digest and row.run_id
                 else "—"
             )
+            integrity_cell = (
+                f"{row.integrity_status} ({row.recomputation_status})"
+                if row.outcome_status == "EVALUATED"
+                else row.integrity_status
+            )
+            if row.achieved_evidence_level:
+                if row.replay_scope and row.replay_scope.startswith("partial_"):
+                    scope_tag = row.replay_scope.removeprefix("partial_")
+                    depth_cell = (
+                        f"`{row.achieved_evidence_level}` (partial: `{scope_tag}`; "
+                        f"ceiling `{row.inventory_ceiling}`)"
+                    )
+                else:
+                    depth_cell = f"`{row.achieved_evidence_level}` (ceiling `{row.inventory_ceiling}`)"
+            else:
+                depth_cell = f"— (ceiling `{row.inventory_ceiling}`)"
             lines.append(
                 f"| {row.study_id} | `{row.comparison_id}` | `{row.protocol}` | `{row.cutoff}` "
-                f"| {row.outcome_status} | {row.claim_state or '—'} | {row.achieved_evidence_level or row.inventory_ceiling} | {prov} |"
+                f"| {row.outcome_status} | {integrity_cell} | {depth_cell} | {row.claim_state or '—'} | {prov} |"
             )
+
+        lines.extend(
+            [
+                "",
+                "## Exception Table (Unresolved, Blocked, L1-Only, and Partial Arms)",
+                "",
+            ]
+        )
+        if self.exception_rows:
+            lines.append(
+                "| Study | Comparison ID | Exception Kind | Achieved Depth | Inventory Ceiling | Scientific Verdict | Reason |"
+            )
+            lines.append("|---|---|---|---|---|---|---|")
+            for exc in self.exception_rows:
+                lines.append(
+                    f"| {exc.study_id} | `{exc.comparison_id}` | `{exc.exception_kind}` "
+                    f"| {exc.achieved_evidence_level or '—'} | `{exc.inventory_ceiling}` "
+                    f"| {exc.claim_state} | {exc.reason} |"
+                )
+        else:
+            lines.append("- None.")
 
         lines.extend(["", "## Traceable Claim Statements", ""])
         any_claims = False
@@ -348,6 +441,103 @@ class SuiteSummaryReport(BaseModel):
         return "\n".join(lines)
 
 
+def compute_inventory_digest(inventory: dict[str, Any]) -> str:
+    """Compute a deterministic SHA-256 digest of frozen inventory content (excluding wall-clock time)."""
+    return sha256_canonical(
+        {
+            "schema_version": inventory.get("schema_version"),
+            "suite": inventory.get("suite"),
+            "studies": inventory.get("studies", {}),
+        }
+    )
+
+
+def _is_synthetic_demo_bundle(manifest: dict[str, Any], contract: dict[str, Any]) -> bool:
+    """Return True if a bundle carries synthetic-demo provenance (explicit flag or legacy demo markers)."""
+    if bool(manifest.get("is_synthetic_demo", False)):
+        return True
+    adapter_id = str(manifest.get("adapter_id", "")).strip()
+    if adapter_id in {"triage_mini_clean", "triage_mini_faulty"}:
+        return True
+    scenario = str(contract.get("time_and_geography", {}).get("scenario", "")).lower()
+    label_ver = str(contract.get("population", {}).get("label_version", "")).lower()
+    return "synthetic" in scenario or "synthetic" in label_ver
+
+
+def _path_matches_missing_archive(rel_ref: str, missing_paths: set[str]) -> bool:
+    """Return True if rel_ref equals or lies inside any missing archive file/directory path."""
+    norm = str(rel_ref).strip().strip("/")
+    if not norm:
+        return False
+    for mp in missing_paths:
+        mp_norm = str(mp).strip().rstrip("/")
+        if not mp_norm:
+            continue
+        if norm == mp_norm or norm.startswith(f"{mp_norm}/"):
+            return True
+    return False
+
+
+def _peek_bundle_comparison_id(bundle_path: Path) -> str | None:
+    """Safely peek comparison_id from a rejected/tampered bundle's manifest.json (best effort)."""
+    try:
+        with zipfile.ZipFile(bundle_path, mode="r") as zf:
+            if "manifest.json" not in zf.namelist():
+                return None
+            info = zf.getinfo("manifest.json")
+            if info.file_size > 2 * 1024 * 1024:
+                return None
+            raw = json.loads(zf.read("manifest.json").decode("utf-8"))
+            if isinstance(raw, dict):
+                if raw.get("is_intentional_challenge", False):
+                    return None
+                cid = raw.get("comparison_id")
+                return str(cid) if cid else None
+    except Exception:
+        return None
+    return None
+
+
+def _index_inventory_artifacts(
+    inventory: dict[str, Any],
+) -> tuple[dict[str, str], set[str], dict[str, list[str]]]:
+    """Extract existing file SHA-256 hashes, missing artifact paths, and blocking-arm notes."""
+    file_hashes: dict[str, str] = {}
+    missing_paths: set[str] = set()
+    missing_reasons_by_arm: dict[str, list[str]] = {}
+
+    for study in inventory.get("studies", {}).values():
+        for rec in study.get("files", []) + study.get("code_references", []):
+            rel = str(rec.get("relative_path", ""))
+            if not rel:
+                continue
+            if rec.get("exists") and rec.get("sha256"):
+                file_hashes[rel] = str(rec["sha256"])
+            elif not rec.get("exists"):
+                missing_paths.add(rel)
+        for col in study.get("collections", []):
+            rel_dir = str(col.get("relative_dir", ""))
+            if col.get("exists") and col.get("manifest_sha256"):
+                file_hashes[rel_dir] = str(col["manifest_sha256"])
+                for fentry in col.get("files", []):
+                    if fentry.get("relative_path") and fentry.get("sha256"):
+                        file_hashes[str(fentry["relative_path"])] = str(fentry["sha256"])
+            elif rel_dir and not col.get("exists"):
+                missing_paths.add(rel_dir)
+                missing_paths.add(f"{rel_dir}/")
+        for mrec in study.get("missing_inputs", []):
+            expected_path = str(mrec.get("expected_relative_path", ""))
+            if expected_path:
+                missing_paths.add(expected_path)
+            impact = str(mrec.get("impact", "")).strip()
+            for arm_id in mrec.get("blocking_arms", []):
+                missing_reasons_by_arm.setdefault(str(arm_id), []).append(
+                    f"{mrec.get('artifact_id', 'missing_input')}: {impact}"
+                )
+
+    return file_hashes, missing_paths, missing_reasons_by_arm
+
+
 def summarize_suite(
     runs_dir: Path | str,
     inventory_path: Path | str,
@@ -360,23 +550,37 @@ def summarize_suite(
 
     inv_file = Path(inventory_path)
     inventory = json.loads(inv_file.read_text(encoding="utf-8"))
+    current_inv_digest = compute_inventory_digest(inventory)
+    inventory_file_hashes, missing_archive_paths, missing_reasons_by_arm = _index_inventory_artifacts(
+        inventory
+    )
     runs_root = Path(runs_dir)
+
+    studies = inventory.get("studies", {})
+    planned_by_comp: dict[str, tuple[str, dict[str, Any]]] = {}
+    for study_id in sorted(studies.keys()):
+        study = studies[study_id]
+        for comp in study.get("protocols_and_comparisons", []):
+            planned_by_comp[str(comp["comparison_id"])] = (study_id, comp)
 
     bundle_paths = sorted(
         (p for p in runs_root.rglob("*.firebundle") if p.is_file()),
         key=lambda p: p.relative_to(runs_root).as_posix(),
     )
 
-    valid_scientific_by_comp: dict[str, tuple[str, dict[str, Any]]] = {}
-    duplicate_comp_errors: list[SuiteErrorRow] = []
+    candidates_by_comp: dict[str, list[tuple[str, Any, dict[str, Any], dict[str, Any], ClaimsDocument]]] = {}
     error_rows: list[SuiteErrorRow] = []
     challenge_rows: list[SuiteChallengeRow] = []
     discrepancies: list[DiscrepancyRecord] = []
+    rejected_comp_ids: set[str] = set()
 
     for bp in bundle_paths:
         rel_name = bp.relative_to(runs_root).as_posix()
         ver = verify_firebundle(bp)
         if not ver.ok:
+            peeked_comp = _peek_bundle_comparison_id(bp)
+            if peeked_comp and peeked_comp in planned_by_comp:
+                rejected_comp_ids.add(peeked_comp)
             error_rows.append(
                 SuiteErrorRow(
                     bundle_name=rel_name,
@@ -392,12 +596,12 @@ def summarize_suite(
 
         meta = read_firebundle_metadata(bp)
         manifest = meta["manifest"]
+        contract = meta["contract"]
         claims_doc = ClaimsDocument.model_validate(meta["claims"])
 
-        for d in claims_doc.discrepancies:
-            discrepancies.append(d)
-
         if manifest.get("is_intentional_challenge", False):
+            for d in claims_doc.discrepancies:
+                discrepancies.append(d)
             primary_state = claims_doc.claims[0].state.value if claims_doc.claims else "NONE"
             expected = str(manifest.get("challenge_expected_outcome") or "")
             challenge_rows.append(
@@ -416,6 +620,24 @@ def summarize_suite(
             continue
 
         comp_id = str(manifest.get("comparison_id") or "")
+
+        # Negative control (e): Refuse synthetic demo bundles attempting to claim a historical arm!
+        if _is_synthetic_demo_bundle(manifest, contract):
+            if comp_id in planned_by_comp:
+                rejected_comp_ids.add(comp_id)
+            error_rows.append(
+                SuiteErrorRow(
+                    bundle_name=rel_name,
+                    error_type="SYNTHETIC_DEMO_SUBSTITUTION",
+                    reason=(
+                        f"Synthetic demo bundle (adapter={manifest.get('adapter_id')}, "
+                        f"is_synthetic_demo={manifest.get('is_synthetic_demo', False)}) refused "
+                        f"for historical arm '{comp_id or '<missing>'}'; excluded from historical totals."
+                    ),
+                )
+            )
+            continue
+
         if not comp_id:
             error_rows.append(
                 SuiteErrorRow(
@@ -426,25 +648,202 @@ def summarize_suite(
             )
             continue
 
-        if comp_id in valid_scientific_by_comp:
-            existing_name, _ = valid_scientific_by_comp[comp_id]
-            duplicate_comp_errors.append(
+        if comp_id not in planned_by_comp:
+            error_rows.append(
                 SuiteErrorRow(
                     bundle_name=rel_name,
-                    error_type="DUPLICATE_COMPARISON_ARM",
-                    reason=f"Duplicate bundle for comparison_id '{comp_id}' (already seen in '{existing_name}').",
+                    error_type="UNPLANNED_COMPARISON_ID",
+                    reason=f"Bundle comparison_id '{comp_id}' is not present in frozen inventory.json.",
                 )
             )
             continue
 
-        valid_scientific_by_comp[comp_id] = (rel_name, {"manifest": manifest, "claims_doc": claims_doc})
+        planned_study_id, comp_meta = planned_by_comp[comp_id]
 
-    error_rows.extend(duplicate_comp_errors)
+        # Study ID consistency check.
+        bundle_study = str(manifest.get("study_id", ""))
+        if bundle_study != planned_study_id and not bundle_study.startswith(f"{planned_study_id}_"):
+            rejected_comp_ids.add(comp_id)
+            error_rows.append(
+                SuiteErrorRow(
+                    bundle_name=rel_name,
+                    error_type="STUDY_ID_MISMATCH",
+                    reason=f"Bundle study_id '{bundle_study}' does not match planned study '{planned_study_id}' for '{comp_id}'.",
+                )
+            )
+            continue
 
-    # Build deterministic coverage matrix: every planned arm in inventory appears exactly once.
+        # Negative control (d): Refuse bundles claiming an arm blocked by missing inputs or referencing missing archive files.
+        if str(comp_meta.get("status", "")) == "blocked_missing_inputs":
+            rejected_comp_ids.add(comp_id)
+            error_rows.append(
+                SuiteErrorRow(
+                    bundle_name=rel_name,
+                    error_type="BLOCKED_ARM_MISSING_INPUTS",
+                    reason=(
+                        f"Planned arm '{comp_id}' is marked blocked_missing_inputs in frozen inventory.json; "
+                        "refusing bundle substitution without required inputs."
+                    ),
+                )
+            )
+            continue
+
+        input_digests = manifest.get("input_digests")
+        if not isinstance(input_digests, dict) or len(input_digests) == 0:
+            rejected_comp_ids.add(comp_id)
+            error_rows.append(
+                SuiteErrorRow(
+                    bundle_name=rel_name,
+                    error_type="MISSING_PROVENANCE",
+                    reason=(
+                        f"Historical bundle for '{comp_id}' lacks non-empty input_digests provenance; "
+                        "excluded from scientific totals."
+                    ),
+                )
+            )
+            continue
+
+        missing_refs = sorted(
+            str(ref)
+            for ref in input_digests
+            if _path_matches_missing_archive(str(ref), missing_archive_paths)
+        )
+        if missing_refs:
+            rejected_comp_ids.add(comp_id)
+            error_rows.append(
+                SuiteErrorRow(
+                    bundle_name=rel_name,
+                    error_type="MISSING_ARCHIVE_ARTIFACT",
+                    reason=f"Bundle references archive artifact(s) marked missing in frozen inventory: {missing_refs}.",
+                )
+            )
+            continue
+
+        # Negative control (b): Stale bundle detection (inventory digest, archive input SHA-256, or contract digest mismatch).
+        bundle_inv_digest = manifest.get("inventory_digest")
+        if not bundle_inv_digest or str(bundle_inv_digest) != current_inv_digest:
+            rejected_comp_ids.add(comp_id)
+            error_rows.append(
+                SuiteErrorRow(
+                    bundle_name=rel_name,
+                    error_type="STALE_BUNDLE",
+                    reason=(
+                        f"Bundle inventory_digest '{str(bundle_inv_digest)[:12] if bundle_inv_digest else '<missing>'}' "
+                        f"does not match frozen inventory digest '{current_inv_digest[:12]}'."
+                    ),
+                )
+            )
+            continue
+
+        drifted_inputs = sorted(
+            f"{rel_p} (bundle={str(sha)[:12]} vs inv={inventory_file_hashes[str(rel_p)][:12]})"
+            for rel_p, sha in input_digests.items()
+            if str(rel_p) in inventory_file_hashes and str(sha) != inventory_file_hashes[str(rel_p)]
+        )
+        if drifted_inputs:
+            rejected_comp_ids.add(comp_id)
+            error_rows.append(
+                SuiteErrorRow(
+                    bundle_name=rel_name,
+                    error_type="STALE_BUNDLE",
+                    reason=f"Bundle input SHA-256 differs from frozen inventory: {'; '.join(drifted_inputs)}.",
+                )
+            )
+            continue
+
+        expected_contract_digest = comp_meta.get("expected_contract_digest")
+        if expected_contract_digest and str(manifest["contract_digest"]) != str(expected_contract_digest):
+            rejected_comp_ids.add(comp_id)
+            error_rows.append(
+                SuiteErrorRow(
+                    bundle_name=rel_name,
+                    error_type="STALE_BUNDLE",
+                    reason=(
+                        f"Bundle contract_digest '{str(manifest['contract_digest'])[:12]}' does not match "
+                        f"frozen inventory expected_contract_digest '{str(expected_contract_digest)[:12]}'."
+                    ),
+                )
+            )
+            continue
+
+        # Negative control (c): Changed comparator detection.
+        planned_comparator = str(comp_meta.get("comparator", ""))
+        bundle_comparator = str(contract.get("decision", {}).get("comparator_id", ""))
+        if planned_comparator and bundle_comparator != planned_comparator:
+            rejected_comp_ids.add(comp_id)
+            error_rows.append(
+                SuiteErrorRow(
+                    bundle_name=rel_name,
+                    error_type="COMPARATOR_MISMATCH",
+                    reason=(
+                        f"Bundle comparator_id '{bundle_comparator}' does not match planned "
+                        f"inventory comparator '{planned_comparator}' for '{comp_id}'."
+                    ),
+                )
+            )
+            continue
+
+        # Evidence level inflation check against frozen inventory ceiling.
+        ceiling_level = EvidenceLevel(
+            str(comp_meta.get("highest_feasible_evidence_level", EvidenceLevel.L1_INTEGRITY.value))
+        )
+        achieved_level = EvidenceLevel(str(manifest["evidence_level"]))
+        if achieved_level.rank > ceiling_level.rank:
+            rejected_comp_ids.add(comp_id)
+            error_rows.append(
+                SuiteErrorRow(
+                    bundle_name=rel_name,
+                    error_type="EVIDENCE_LEVEL_INFLATION",
+                    reason=(
+                        f"Bundle claims {achieved_level.value} exceeding frozen inventory ceiling "
+                        f"{ceiling_level.value} for '{comp_id}'."
+                    ),
+                )
+            )
+            continue
+
+        candidates_by_comp.setdefault(comp_id, []).append((rel_name, ver, manifest, contract, claims_doc))
+
+    # Negative control (a) + collision exclusion: Fail closed on duplicate comparison IDs
+    # or any arm that also has a colliding rejected/tampered/synthetic/stale bundle!
+    valid_scientific_by_comp: dict[str, tuple[str, Any, dict[str, Any], ClaimsDocument]] = {}
+    for comp_id, entries in sorted(candidates_by_comp.items()):
+        if comp_id in rejected_comp_ids:
+            for rel_name, _, _, _, _ in entries:
+                error_rows.append(
+                    SuiteErrorRow(
+                        bundle_name=rel_name,
+                        error_type="COLLIDING_REJECTED_BUNDLE",
+                        reason=(
+                            f"Valid bundle '{rel_name}' collides with a rejected/tampered/synthetic/stale "
+                            f"bundle for comparison_id '{comp_id}'; arm excluded fail-closed."
+                        ),
+                    )
+                )
+            continue
+        if len(entries) > 1:
+            rejected_comp_ids.add(comp_id)
+            names = [e[0] for e in entries]
+            for rel_name, _, _, _, _ in entries:
+                error_rows.append(
+                    SuiteErrorRow(
+                        bundle_name=rel_name,
+                        error_type="DUPLICATE_COMPARISON_ARM",
+                        reason=(
+                            f"Duplicate bundles detected for comparison_id '{comp_id}' "
+                            f"({', '.join(names)}); all colliding bundles excluded from scientific totals."
+                        ),
+                    )
+                )
+            continue
+        rel_name, ver, manifest, _, claims_doc = entries[0]
+        valid_scientific_by_comp[comp_id] = (rel_name, ver, manifest, claims_doc)
+        for d in claims_doc.discrepancies:
+            discrepancies.append(d)
+
+    # Build deterministic coverage matrix + exception table: every planned arm appears exactly once.
     scientific_rows: list[SuiteArmRow] = []
-    studies = inventory.get("studies", {})
-    planned_comp_ids: set[str] = set()
+    exception_rows: list[SuiteExceptionRow] = []
 
     for study_id in sorted(studies.keys()):
         study = studies[study_id]
@@ -454,13 +853,20 @@ def summarize_suite(
         )
         for comp in comparisons:
             comp_id = str(comp["comparison_id"])
-            planned_comp_ids.add(comp_id)
+            ceiling_str = str(
+                comp.get("highest_feasible_evidence_level", EvidenceLevel.L1_INTEGRITY.value)
+            )
+            ceiling_lvl = EvidenceLevel(ceiling_str)
             matched = valid_scientific_by_comp.get(comp_id)
             if matched is not None:
-                rel_name, payload = matched
-                manifest = payload["manifest"]
-                claims_doc: ClaimsDocument = payload["claims_doc"]
+                rel_name, ver, manifest, claims_doc = matched
                 primary = claims_doc.claims[0] if claims_doc.claims else None
+                achieved_str = str(manifest["evidence_level"])
+                achieved_lvl = EvidenceLevel(achieved_str)
+                replay_scope = manifest.get("replay_scope")
+                claim_state_str = primary.state.value if primary else ClaimState.INSUFFICIENT_EVIDENCE.value
+                blocking_notes = "; ".join(primary.blocking_reasons) if primary and primary.blocking_reasons else ""
+
                 scientific_rows.append(
                     SuiteArmRow(
                         study_id=study_id,
@@ -469,26 +875,95 @@ def summarize_suite(
                         cutoff=str(comp.get("cutoff", "")),
                         model_variant=str(comp.get("model_variant", "")),
                         comparator=str(comp.get("comparator", "")),
-                        inventory_ceiling=str(
-                            comp.get("highest_feasible_evidence_level", EvidenceLevel.L1_INTEGRITY.value)
-                        ),
+                        inventory_ceiling=ceiling_str,
                         outcome_status="EVALUATED",
+                        integrity_status=ver.integrity_status,
+                        recomputation_status=ver.recomputation_status,
+                        replay_scope=str(replay_scope) if replay_scope else None,
+                        is_synthetic_demo=False,
+                        blocking_reason=blocking_notes,
                         claim_id=primary.claim_id if primary else None,
-                        claim_state=primary.state.value if primary else None,
+                        claim_state=claim_state_str,
                         contract_digest=str(manifest["contract_digest"]),
-                        achieved_evidence_level=str(manifest["evidence_level"]),
+                        achieved_evidence_level=achieved_str,
                         run_id=str(manifest["run_id"]),
                         bundle_name=rel_name,
                         allowed_wording=primary.allowed_wording if primary else None,
                     )
                 )
+
+                # Populate exception table for L1-only, partial replay scope, or achieved < ceiling.
+                if achieved_lvl == EvidenceLevel.L1_INTEGRITY:
+                    exception_rows.append(
+                        SuiteExceptionRow(
+                            study_id=study_id,
+                            comparison_id=comp_id,
+                            exception_kind="L1_SUMMARY_ONLY",
+                            achieved_evidence_level=achieved_str,
+                            inventory_ceiling=ceiling_str,
+                            claim_state=claim_state_str,
+                            reason=blocking_notes
+                            or "Archived results JSON only (no row-level prediction replay); capped at L1_INTEGRITY / INSUFFICIENT_EVIDENCE.",
+                        )
+                    )
+                elif replay_scope and str(replay_scope).startswith("partial_"):
+                    exception_rows.append(
+                        SuiteExceptionRow(
+                            study_id=study_id,
+                            comparison_id=comp_id,
+                            exception_kind="PARTIAL_REPLAY_SCOPE",
+                            achieved_evidence_level=achieved_str,
+                            inventory_ceiling=ceiling_str,
+                            claim_state=claim_state_str,
+                            reason=(
+                                f"Partial replay scope ({replay_scope}): upstream stages omitted "
+                                f"({', '.join(manifest.get('omitted_stages', [])) or 'see manifest'}). "
+                                f"{blocking_notes}".strip()
+                            ),
+                        )
+                    )
+                elif achieved_lvl.rank < ceiling_lvl.rank:
+                    exception_rows.append(
+                        SuiteExceptionRow(
+                            study_id=study_id,
+                            comparison_id=comp_id,
+                            exception_kind="BELOW_INVENTORY_CEILING",
+                            achieved_evidence_level=achieved_str,
+                            inventory_ceiling=ceiling_str,
+                            claim_state=claim_state_str,
+                            reason=(
+                                f"Achieved {achieved_str} from archived predictions/metrics; "
+                                f"full {ceiling_str} model refit from cached embeddings/features not yet executed."
+                            ),
+                        )
+                    )
             else:
                 inv_status = str(comp.get("status", ""))
-                outcome: Literal["MISSING_RUN", "BLOCKED_MISSING_INPUTS"] = (
-                    "BLOCKED_MISSING_INPUTS"
-                    if inv_status == "blocked_missing_inputs"
-                    else "MISSING_RUN"
-                )
+                if comp_id in rejected_comp_ids:
+                    outcome: Literal["MISSING_RUN", "BLOCKED_MISSING_INPUTS", "CORRUPT_BUNDLE"] = (
+                        "CORRUPT_BUNDLE"
+                    )
+                    integrity_st = "REJECTED"
+                    exc_kind: Literal["BLOCKED_MISSING_INPUTS", "MISSING_RUN", "CORRUPT_BUNDLE"] = (
+                        "CORRUPT_BUNDLE"
+                    )
+                    reason = "One or more bundles for this arm were rejected (see Error Table); excluded from scientific totals."
+                elif inv_status == "blocked_missing_inputs":
+                    outcome = "BLOCKED_MISSING_INPUTS"
+                    integrity_st = "NOT_RUN"
+                    exc_kind = "BLOCKED_MISSING_INPUTS"
+                    arm_missing = missing_reasons_by_arm.get(comp_id, [])
+                    reason = (
+                        "; ".join(arm_missing)
+                        if arm_missing
+                        else str(comp.get("missing_input_policy", "Required archive inputs absent."))
+                    )
+                else:
+                    outcome = "MISSING_RUN"
+                    integrity_st = "NOT_RUN"
+                    exc_kind = "MISSING_RUN"
+                    reason = "No verified historical .firebundle produced for this planned arm."
+
                 scientific_rows.append(
                     SuiteArmRow(
                         study_id=study_id,
@@ -497,26 +972,30 @@ def summarize_suite(
                         cutoff=str(comp.get("cutoff", "")),
                         model_variant=str(comp.get("model_variant", "")),
                         comparator=str(comp.get("comparator", "")),
-                        inventory_ceiling=str(
-                            comp.get("highest_feasible_evidence_level", EvidenceLevel.L1_INTEGRITY.value)
-                        ),
+                        inventory_ceiling=ceiling_str,
                         outcome_status=outcome,
+                        integrity_status=integrity_st,
+                        recomputation_status="NOT_RUN",
+                        blocking_reason=reason,
                         claim_state=ClaimState.INSUFFICIENT_EVIDENCE.value,
                     )
                 )
-
-    # Flag any scientific bundles whose comparison_id is not in the frozen inventory.
-    for comp_id, (rel_name, _) in sorted(valid_scientific_by_comp.items()):
-        if comp_id not in planned_comp_ids:
-            error_rows.append(
-                SuiteErrorRow(
-                    bundle_name=rel_name,
-                    error_type="UNPLANNED_COMPARISON_ID",
-                    reason=f"Bundle comparison_id '{comp_id}' is not present in frozen inventory.json.",
+                exception_rows.append(
+                    SuiteExceptionRow(
+                        study_id=study_id,
+                        comparison_id=comp_id,
+                        exception_kind=exc_kind,
+                        achieved_evidence_level=None,
+                        inventory_ceiling=ceiling_str,
+                        claim_state=ClaimState.INSUFFICIENT_EVIDENCE.value,
+                        reason=reason,
+                    )
                 )
-            )
 
     sorted_errors = tuple(sorted(error_rows, key=lambda e: (e.bundle_name, e.error_type, e.reason)))
+    sorted_exceptions = tuple(
+        sorted(exception_rows, key=lambda e: (e.study_id, e.comparison_id, e.exception_kind))
+    )
     sorted_challenges = tuple(sorted(challenge_rows, key=lambda c: (c.study_id, c.challenge_id, c.bundle_name)))
     sorted_discrepancies = tuple(
         sorted(discrepancies, key=lambda d: (d.claim_id, d.discrepancy_id))
@@ -528,14 +1007,16 @@ def summarize_suite(
     limitations = (
         "Historical California study evaluations are exploratory and do not establish confirmatory efficacy on unseen incidents.",
         "This summary does not issue operational certification or incident-response recommendations.",
-        "Corrupt or inconsistent bundles are excluded from scientific totals and retained in the visible error table.",
+        "Synthetic demo fixtures are strictly excluded from historical California totals; any attempt to substitute one fails closed.",
+        "Corrupt, duplicate, stale, comparator-mismatched, or blocked-arm bundles are excluded from scientific totals and retained in the visible error table.",
         "Intentional challenge fixtures are reported separately and never mixed into scientific totals.",
-        "An internally consistent bundle archive does not authenticate authorship or certify independent L5 replication.",
+        "Integrity (INTACT/MATCHED), replay depth (L1-L5), and scientific verdict are reported separately; archive consistency does not authenticate authorship or certify independent L5 replication.",
     )
 
     report = SuiteSummaryReport(
         suite=str(inventory.get("suite", "california")),
         generated_utc=generated_utc or datetime.now(UTC).isoformat(),
+        inventory_digest=current_inv_digest,
         inventory_study_count=len(studies),
         planned_arm_count=len(scientific_rows),
         evaluated_arm_count=evaluated_count,
@@ -543,19 +1024,22 @@ def summarize_suite(
         corrupt_or_inconsistent_count=len(sorted_errors),
         has_corrupt_or_inconsistent_bundles=len(sorted_errors) > 0,
         scientific_rows=tuple(scientific_rows),
+        exception_rows=sorted_exceptions,
         challenge_rows=sorted_challenges,
         error_rows=sorted_errors,
         discrepancies=sorted_discrepancies,
         what_this_does_not_show=limitations,
     )
 
+    report_json = json.dumps(report.model_dump(mode="json"), indent=2, sort_keys=True) + "\n"
+    report_md = report.to_markdown()
+    assert_no_workstation_paths(report_json)
+    assert_no_workstation_paths(report_md)
+
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
-    (out_path / "suite_summary.json").write_text(
-        json.dumps(report.model_dump(mode="json"), indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-    (out_path / "suite_summary.md").write_text(report.to_markdown(), encoding="utf-8")
+    (out_path / "suite_summary.json").write_text(report_json, encoding="utf-8")
+    (out_path / "suite_summary.md").write_text(report_md, encoding="utf-8")
     # Also write deterministic content digest for order-invariance auditing.
     (out_path / "suite_summary.sha256").write_text(
         canonical_json_dumps(report.canonical_content_dict()) + "\n",

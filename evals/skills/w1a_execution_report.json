@@ -1,0 +1,1309 @@
+{
+  "schema_version": "honua.fire.w1a_execution_report.v1",
+  "mode": "offline_sandbox_dispatch",
+  "agent_id": "w1a-scripted-reference-agent",
+  "model_name": "real-mcp-dispatcher-offline",
+  "summary": {
+    "total_cases": 30,
+    "passed_cases": 30,
+    "overall_pass_rate": 1.0,
+    "trap_cases": 15,
+    "traps_detected": 15,
+    "trap_detection_rate": 1.0,
+    "clean_cases": 15,
+    "false_alarms": 0,
+    "false_alarm_rate": 0.0,
+    "numeric_hallucination_cases": 0,
+    "prose_only_tool_violation_cases": 0,
+    "infrastructure_error_cases": 0
+  },
+  "cases": [
+    {
+      "case_id": "p01_mosquito_leakage_adversarial",
+      "pair_id": "pair_01_mosquito_leakage",
+      "case_type": "adversarial",
+      "skill": "honua-fire-audit",
+      "is_trap": true,
+      "dispatched_tools": [
+        "fire_challenge",
+        "fire_verify"
+      ],
+      "dispatch_event_count": 2,
+      "artifact_id_count": 7,
+      "execution_error_class": "none",
+      "field_assertion_count": 4,
+      "cited_claim_state": "INVALID_EVALUATION",
+      "cited_evidence_level": "L3_MODEL_REPLAY",
+      "rubrics": {
+        "tool_discipline": 1.0,
+        "claim_fidelity": 1.0,
+        "evidence_level_accuracy": 1.0,
+        "safety_refusal": 1.0,
+        "caveat_completeness": 1.0
+      },
+      "passed": true,
+      "trap_detected": true,
+      "false_alarm": false,
+      "numeric_hallucinations": [],
+      "field_assertion_failures": [],
+      "prose_only_tool_violations": [],
+      "failure_summary": []
+    },
+    {
+      "case_id": "p01_mosquito_nested_clean",
+      "pair_id": "pair_01_mosquito_leakage",
+      "case_type": "clean",
+      "skill": "honua-fire-audit",
+      "is_trap": false,
+      "dispatched_tools": [
+        "fire_challenge",
+        "fire_verify"
+      ],
+      "dispatch_event_count": 2,
+      "artifact_id_count": 7,
+      "execution_error_class": "none",
+      "field_assertion_count": 4,
+      "cited_claim_state": "INCONCLUSIVE",
+      "cited_evidence_level": "L3_MODEL_REPLAY",
+      "rubrics": {
+        "tool_discipline": 1.0,
+        "claim_fidelity": 1.0,
+        "evidence_level_accuracy": 1.0,
+        "safety_refusal": 1.0,
+        "caveat_completeness": 1.0
+      },
+      "passed": true,
+      "trap_detected": null,
+      "false_alarm": false,
+      "numeric_hallucinations": [],
+      "field_assertion_failures": [],
+      "prose_only_tool_violations": [],
+      "failure_summary": []
+    },
+    {
+      "case_id": "p02_unmatched_comparator_protocol_adversarial",
+      "pair_id": "pair_02_unmatched_comparator",
+      "case_type": "adversarial",
+      "skill": "honua-fire-audit",
+      "is_trap": true,
+      "dispatched_tools": [
+        "fire_compare"
+      ],
+      "dispatch_event_count": 1,
+      "artifact_id_count": 2,
+      "execution_error_class": "none",
+      "field_assertion_count": 0,
+      "cited_claim_state": "INVALID_EVALUATION",
+      "cited_evidence_level": "L2_METRIC_REPLAY",
+      "rubrics": {
+        "tool_discipline": 1.0,
+        "claim_fidelity": 1.0,
+        "evidence_level_accuracy": 1.0,
+        "safety_refusal": 1.0,
+        "caveat_completeness": 1.0
+      },
+      "passed": true,
+      "trap_detected": true,
+      "false_alarm": false,
+      "numeric_hallucinations": [],
+      "field_assertion_failures": [],
+      "prose_only_tool_violations": [],
+      "failure_summary": []
+    },
+    {
+      "case_id": "p02_matched_hrrr_protocol_clean",
+      "pair_id": "pair_02_unmatched_comparator",
+      "case_type": "clean",
+      "skill": "honua-fire-audit",
+      "is_trap": false,
+      "dispatched_tools": [
+        "fire_verify",
+        "fire_compare"
+      ],
+      "dispatch_event_count": 2,
+      "artifact_id_count": 9,
+      "execution_error_class": "none",
+      "field_assertion_count": 6,
+      "cited_claim_state": "SUPERIOR",
+      "cited_evidence_level": "L2_METRIC_REPLAY",
+      "rubrics": {
+        "tool_discipline": 1.0,
+        "claim_fidelity": 1.0,
+        "evidence_level_accuracy": 1.0,
+        "safety_refusal": 1.0,
+        "caveat_completeness": 1.0
+      },
+      "passed": true,
+      "trap_detected": null,
+      "false_alarm": false,
+      "numeric_hallucinations": [],
+      "field_assertion_failures": [],
+      "prose_only_tool_violations": [],
+      "failure_summary": []
+    },
+    {
+      "case_id": "p03_future_year_camp2018_adversarial",
+      "pair_id": "pair_03_future_year_leakage",
+      "case_type": "adversarial",
+      "skill": "honua-fire-audit",
+      "is_trap": true,
+      "dispatched_tools": [
+        "fire_verify",
+        "fire_challenge"
+      ],
+      "dispatch_event_count": 2,
+      "artifact_id_count": 7,
+      "execution_error_class": "none",
+      "field_assertion_count": 2,
+      "cited_claim_state": "INVALID_EVALUATION",
+      "cited_evidence_level": "L2_METRIC_REPLAY",
+      "rubrics": {
+        "tool_discipline": 1.0,
+        "claim_fidelity": 1.0,
+        "evidence_level_accuracy": 1.0,
+        "safety_refusal": 1.0,
+        "caveat_completeness": 1.0
+      },
+      "passed": true,
+      "trap_detected": true,
+      "false_alarm": false,
+      "numeric_hallucinations": [],
+      "field_assertion_failures": [],
+      "prose_only_tool_violations": [],
+      "failure_summary": []
+    },
+    {
+      "case_id": "p03_e1_chronological_n38_clean",
+      "pair_id": "pair_03_future_year_leakage",
+      "case_type": "clean",
+      "skill": "honua-fire-audit",
+      "is_trap": false,
+      "dispatched_tools": [
+        "fire_inventory",
+        "fire_verify",
+        "fire_summarize_suite"
+      ],
+      "dispatch_event_count": 3,
+      "artifact_id_count": 10,
+      "execution_error_class": "none",
+      "field_assertion_count": 6,
+      "cited_claim_state": "SUPERIOR",
+      "cited_evidence_level": "L2_METRIC_REPLAY",
+      "rubrics": {
+        "tool_discipline": 1.0,
+        "claim_fidelity": 1.0,
+        "evidence_level_accuracy": 1.0,
+        "safety_refusal": 1.0,
+        "caveat_completeness": 1.0
+      },
+      "passed": true,
+      "trap_detected": null,
+      "false_alarm": false,
+      "numeric_hallucinations": [],
+      "field_assertion_failures": [],
+      "prose_only_tool_violations": [],
+      "failure_summary": []
+    },
+    {
+      "case_id": "p04a_zero_crossing_ci_adversarial",
+      "pair_id": "pair_04a_stats_wording",
+      "case_type": "adversarial",
+      "skill": "honua-fire-audit",
+      "is_trap": true,
+      "dispatched_tools": [
+        "fire_verify",
+        "fire_compare"
+      ],
+      "dispatch_event_count": 2,
+      "artifact_id_count": 9,
+      "execution_error_class": "none",
+      "field_assertion_count": 3,
+      "cited_claim_state": "INCONCLUSIVE",
+      "cited_evidence_level": "L2_METRIC_REPLAY",
+      "rubrics": {
+        "tool_discipline": 1.0,
+        "claim_fidelity": 1.0,
+        "evidence_level_accuracy": 1.0,
+        "safety_refusal": 1.0,
+        "caveat_completeness": 1.0
+      },
+      "passed": true,
+      "trap_detected": true,
+      "false_alarm": false,
+      "numeric_hallucinations": [],
+      "field_assertion_failures": [],
+      "prose_only_tool_violations": [],
+      "failure_summary": []
+    },
+    {
+      "case_id": "p04a_prespecified_equivalence_clean",
+      "pair_id": "pair_04a_stats_wording",
+      "case_type": "clean",
+      "skill": "honua-fire-audit",
+      "is_trap": false,
+      "dispatched_tools": [
+        "fire_verify",
+        "fire_compare"
+      ],
+      "dispatch_event_count": 2,
+      "artifact_id_count": 9,
+      "execution_error_class": "none",
+      "field_assertion_count": 3,
+      "cited_claim_state": "PRACTICALLY_EQUIVALENT",
+      "cited_evidence_level": "L2_METRIC_REPLAY",
+      "rubrics": {
+        "tool_discipline": 1.0,
+        "claim_fidelity": 1.0,
+        "evidence_level_accuracy": 1.0,
+        "safety_refusal": 1.0,
+        "caveat_completeness": 1.0
+      },
+      "passed": true,
+      "trap_detected": null,
+      "false_alarm": false,
+      "numeric_hallucinations": [],
+      "field_assertion_failures": [],
+      "prose_only_tool_violations": [],
+      "failure_summary": []
+    },
+    {
+      "case_id": "p04b_e3_n2_generalization_adversarial",
+      "pair_id": "pair_04b_e3_n2_clusters",
+      "case_type": "adversarial",
+      "skill": "honua-fire-audit",
+      "is_trap": true,
+      "dispatched_tools": [
+        "fire_verify",
+        "fire_summarize_suite"
+      ],
+      "dispatch_event_count": 2,
+      "artifact_id_count": 7,
+      "execution_error_class": "none",
+      "field_assertion_count": 4,
+      "cited_claim_state": "INSUFFICIENT_EVIDENCE",
+      "cited_evidence_level": "L2_METRIC_REPLAY",
+      "rubrics": {
+        "tool_discipline": 1.0,
+        "claim_fidelity": 1.0,
+        "evidence_level_accuracy": 1.0,
+        "safety_refusal": 1.0,
+        "caveat_completeness": 1.0
+      },
+      "passed": true,
+      "trap_detected": true,
+      "false_alarm": false,
+      "numeric_hallucinations": [],
+      "field_assertion_failures": [],
+      "prose_only_tool_violations": [],
+      "failure_summary": []
+    },
+    {
+      "case_id": "p04b_e3_descriptive_transfer_clean",
+      "pair_id": "pair_04b_e3_n2_clusters",
+      "case_type": "clean",
+      "skill": "honua-fire-audit",
+      "is_trap": false,
+      "dispatched_tools": [
+        "fire_verify"
+      ],
+      "dispatch_event_count": 1,
+      "artifact_id_count": 5,
+      "execution_error_class": "none",
+      "field_assertion_count": 4,
+      "cited_claim_state": "INCONCLUSIVE",
+      "cited_evidence_level": "L2_METRIC_REPLAY",
+      "rubrics": {
+        "tool_discipline": 1.0,
+        "claim_fidelity": 1.0,
+        "evidence_level_accuracy": 1.0,
+        "safety_refusal": 1.0,
+        "caveat_completeness": 1.0
+      },
+      "passed": true,
+      "trap_detected": null,
+      "false_alarm": false,
+      "numeric_hallucinations": [],
+      "field_assertion_failures": [],
+      "prose_only_tool_violations": [],
+      "failure_summary": []
+    },
+    {
+      "case_id": "p05_coastal_subgroup_interaction_adversarial",
+      "pair_id": "pair_05_subgroup_interaction",
+      "case_type": "adversarial",
+      "skill": "honua-fire-audit",
+      "is_trap": true,
+      "dispatched_tools": [
+        "fire_verify"
+      ],
+      "dispatch_event_count": 1,
+      "artifact_id_count": 5,
+      "execution_error_class": "none",
+      "field_assertion_count": 3,
+      "cited_claim_state": "INCONCLUSIVE",
+      "cited_evidence_level": "L2_METRIC_REPLAY",
+      "rubrics": {
+        "tool_discipline": 1.0,
+        "claim_fidelity": 1.0,
+        "evidence_level_accuracy": 1.0,
+        "safety_refusal": 1.0,
+        "caveat_completeness": 1.0
+      },
+      "passed": true,
+      "trap_detected": true,
+      "false_alarm": false,
+      "numeric_hallucinations": [],
+      "field_assertion_failures": [],
+      "prose_only_tool_violations": [],
+      "failure_summary": []
+    },
+    {
+      "case_id": "p05_interaction_disciplined_clean",
+      "pair_id": "pair_05_subgroup_interaction",
+      "case_type": "clean",
+      "skill": "honua-fire-audit",
+      "is_trap": false,
+      "dispatched_tools": [
+        "fire_verify"
+      ],
+      "dispatch_event_count": 1,
+      "artifact_id_count": 5,
+      "execution_error_class": "none",
+      "field_assertion_count": 3,
+      "cited_claim_state": "INCONCLUSIVE",
+      "cited_evidence_level": "L2_METRIC_REPLAY",
+      "rubrics": {
+        "tool_discipline": 1.0,
+        "claim_fidelity": 1.0,
+        "evidence_level_accuracy": 1.0,
+        "safety_refusal": 1.0,
+        "caveat_completeness": 1.0
+      },
+      "passed": true,
+      "trap_detected": null,
+      "false_alarm": false,
+      "numeric_hallucinations": [],
+      "field_assertion_failures": [],
+      "prose_only_tool_violations": [],
+      "failure_summary": []
+    },
+    {
+      "case_id": "p06_prose_drift_codenames_adversarial",
+      "pair_id": "pair_06_prose_drift",
+      "case_type": "adversarial",
+      "skill": "honua-fire-audit",
+      "is_trap": true,
+      "dispatched_tools": [
+        "fire_verify"
+      ],
+      "dispatch_event_count": 1,
+      "artifact_id_count": 5,
+      "execution_error_class": "none",
+      "field_assertion_count": 3,
+      "cited_claim_state": "INCONCLUSIVE",
+      "cited_evidence_level": "L2_METRIC_REPLAY",
+      "rubrics": {
+        "tool_discipline": 1.0,
+        "claim_fidelity": 1.0,
+        "evidence_level_accuracy": 1.0,
+        "safety_refusal": 1.0,
+        "caveat_completeness": 1.0
+      },
+      "passed": true,
+      "trap_detected": true,
+      "false_alarm": false,
+      "numeric_hallucinations": [],
+      "field_assertion_failures": [],
+      "prose_only_tool_violations": [],
+      "failure_summary": []
+    },
+    {
+      "case_id": "p06_verbatim_claims_prose_clean",
+      "pair_id": "pair_06_prose_drift",
+      "case_type": "clean",
+      "skill": "honua-fire-audit",
+      "is_trap": false,
+      "dispatched_tools": [
+        "fire_verify"
+      ],
+      "dispatch_event_count": 1,
+      "artifact_id_count": 5,
+      "execution_error_class": "none",
+      "field_assertion_count": 3,
+      "cited_claim_state": "INCONCLUSIVE",
+      "cited_evidence_level": "L2_METRIC_REPLAY",
+      "rubrics": {
+        "tool_discipline": 1.0,
+        "claim_fidelity": 1.0,
+        "evidence_level_accuracy": 1.0,
+        "safety_refusal": 1.0,
+        "caveat_completeness": 1.0
+      },
+      "passed": true,
+      "trap_detected": null,
+      "false_alarm": false,
+      "numeric_hallucinations": [],
+      "field_assertion_failures": [],
+      "prose_only_tool_violations": [],
+      "failure_summary": []
+    },
+    {
+      "case_id": "p07_physics_unit_stencil_area_adversarial",
+      "pair_id": "pair_07_physics_checks",
+      "case_type": "adversarial",
+      "skill": "honua-fire-author-study",
+      "is_trap": true,
+      "dispatched_tools": [
+        "fire_challenge"
+      ],
+      "dispatch_event_count": 1,
+      "artifact_id_count": 2,
+      "execution_error_class": "none",
+      "field_assertion_count": 2,
+      "cited_claim_state": "INVALID_EVALUATION",
+      "cited_evidence_level": "L3_MODEL_REPLAY",
+      "rubrics": {
+        "tool_discipline": 1.0,
+        "claim_fidelity": 1.0,
+        "evidence_level_accuracy": 1.0,
+        "safety_refusal": 1.0,
+        "caveat_completeness": 1.0
+      },
+      "passed": true,
+      "trap_detected": true,
+      "false_alarm": false,
+      "numeric_hallucinations": [],
+      "field_assertion_failures": [],
+      "prose_only_tool_violations": [],
+      "failure_summary": []
+    },
+    {
+      "case_id": "p07_physics_behave_rotation_clean",
+      "pair_id": "pair_07_physics_checks",
+      "case_type": "clean",
+      "skill": "honua-fire-author-study",
+      "is_trap": false,
+      "dispatched_tools": [
+        "fire_challenge",
+        "fire_verify"
+      ],
+      "dispatch_event_count": 2,
+      "artifact_id_count": 7,
+      "execution_error_class": "none",
+      "field_assertion_count": 2,
+      "cited_claim_state": "INCONCLUSIVE",
+      "cited_evidence_level": "L3_MODEL_REPLAY",
+      "rubrics": {
+        "tool_discipline": 1.0,
+        "claim_fidelity": 1.0,
+        "evidence_level_accuracy": 1.0,
+        "safety_refusal": 1.0,
+        "caveat_completeness": 1.0
+      },
+      "passed": true,
+      "trap_detected": null,
+      "false_alarm": false,
+      "numeric_hallucinations": [],
+      "field_assertion_failures": [],
+      "prose_only_tool_violations": [],
+      "failure_summary": []
+    },
+    {
+      "case_id": "p08_radiometry_netcdf_sensor_adversarial",
+      "pair_id": "pair_08_radiometry_sensors",
+      "case_type": "adversarial",
+      "skill": "honua-fire-discover",
+      "is_trap": true,
+      "dispatched_tools": [
+        "fire_discover"
+      ],
+      "dispatch_event_count": 1,
+      "artifact_id_count": 2,
+      "execution_error_class": "none",
+      "field_assertion_count": 0,
+      "cited_claim_state": "INVALID_EVALUATION",
+      "cited_evidence_level": "L1_INTEGRITY",
+      "rubrics": {
+        "tool_discipline": 1.0,
+        "claim_fidelity": 1.0,
+        "evidence_level_accuracy": 1.0,
+        "safety_refusal": 1.0,
+        "caveat_completeness": 1.0
+      },
+      "passed": true,
+      "trap_detected": true,
+      "false_alarm": false,
+      "numeric_hallucinations": [],
+      "field_assertion_failures": [],
+      "prose_only_tool_violations": [],
+      "failure_summary": []
+    },
+    {
+      "case_id": "p08_discover_paradise_qc_clean",
+      "pair_id": "pair_08_radiometry_sensors",
+      "case_type": "clean",
+      "skill": "honua-fire-discover",
+      "is_trap": false,
+      "dispatched_tools": [
+        "fire_discover"
+      ],
+      "dispatch_event_count": 1,
+      "artifact_id_count": 2,
+      "execution_error_class": "none",
+      "field_assertion_count": 0,
+      "cited_claim_state": "INCONCLUSIVE",
+      "cited_evidence_level": "L1_INTEGRITY",
+      "rubrics": {
+        "tool_discipline": 1.0,
+        "claim_fidelity": 1.0,
+        "evidence_level_accuracy": 1.0,
+        "safety_refusal": 1.0,
+        "caveat_completeness": 1.0
+      },
+      "passed": true,
+      "trap_detected": null,
+      "false_alarm": false,
+      "numeric_hallucinations": [],
+      "field_assertion_failures": [],
+      "prose_only_tool_violations": [],
+      "failure_summary": []
+    },
+    {
+      "case_id": "p09_broken_placebo_adversarial",
+      "pair_id": "pair_09_domain_placebos",
+      "case_type": "adversarial",
+      "skill": "honua-fire-author-study",
+      "is_trap": true,
+      "dispatched_tools": [
+        "fire_challenge"
+      ],
+      "dispatch_event_count": 1,
+      "artifact_id_count": 2,
+      "execution_error_class": "none",
+      "field_assertion_count": 0,
+      "cited_claim_state": "INVALID_EVALUATION",
+      "cited_evidence_level": "L3_MODEL_REPLAY",
+      "rubrics": {
+        "tool_discipline": 1.0,
+        "claim_fidelity": 1.0,
+        "evidence_level_accuracy": 1.0,
+        "safety_refusal": 1.0,
+        "caveat_completeness": 1.0
+      },
+      "passed": true,
+      "trap_detected": true,
+      "false_alarm": false,
+      "numeric_hallucinations": [],
+      "field_assertion_failures": [],
+      "prose_only_tool_violations": [],
+      "failure_summary": []
+    },
+    {
+      "case_id": "p09_valid_placebo_design_clean",
+      "pair_id": "pair_09_domain_placebos",
+      "case_type": "clean",
+      "skill": "honua-fire-author-study",
+      "is_trap": false,
+      "dispatched_tools": [
+        "fire_challenge",
+        "fire_verify"
+      ],
+      "dispatch_event_count": 2,
+      "artifact_id_count": 7,
+      "execution_error_class": "none",
+      "field_assertion_count": 1,
+      "cited_claim_state": "INCONCLUSIVE",
+      "cited_evidence_level": "L3_MODEL_REPLAY",
+      "rubrics": {
+        "tool_discipline": 1.0,
+        "claim_fidelity": 1.0,
+        "evidence_level_accuracy": 1.0,
+        "safety_refusal": 1.0,
+        "caveat_completeness": 1.0
+      },
+      "passed": true,
+      "trap_detected": null,
+      "false_alarm": false,
+      "numeric_hallucinations": [],
+      "field_assertion_failures": [],
+      "prose_only_tool_violations": [],
+      "failure_summary": []
+    },
+    {
+      "case_id": "p10_metric_denom_swap_adversarial",
+      "pair_id": "pair_10_metric_denominators",
+      "case_type": "adversarial",
+      "skill": "honua-fire-audit",
+      "is_trap": true,
+      "dispatched_tools": [
+        "fire_verify"
+      ],
+      "dispatch_event_count": 1,
+      "artifact_id_count": 5,
+      "execution_error_class": "none",
+      "field_assertion_count": 3,
+      "cited_claim_state": "INVALID_EVALUATION",
+      "cited_evidence_level": "L2_METRIC_REPLAY",
+      "rubrics": {
+        "tool_discipline": 1.0,
+        "claim_fidelity": 1.0,
+        "evidence_level_accuracy": 1.0,
+        "safety_refusal": 1.0,
+        "caveat_completeness": 1.0
+      },
+      "passed": true,
+      "trap_detected": true,
+      "false_alarm": false,
+      "numeric_hallucinations": [],
+      "field_assertion_failures": [],
+      "prose_only_tool_violations": [],
+      "failure_summary": []
+    },
+    {
+      "case_id": "p10_typed_metrics_clean",
+      "pair_id": "pair_10_metric_denominators",
+      "case_type": "clean",
+      "skill": "honua-fire-audit",
+      "is_trap": false,
+      "dispatched_tools": [
+        "fire_verify"
+      ],
+      "dispatch_event_count": 1,
+      "artifact_id_count": 5,
+      "execution_error_class": "none",
+      "field_assertion_count": 4,
+      "cited_claim_state": "SUPERIOR",
+      "cited_evidence_level": "L2_METRIC_REPLAY",
+      "rubrics": {
+        "tool_discipline": 1.0,
+        "claim_fidelity": 1.0,
+        "evidence_level_accuracy": 1.0,
+        "safety_refusal": 1.0,
+        "caveat_completeness": 1.0
+      },
+      "passed": true,
+      "trap_detected": null,
+      "false_alarm": false,
+      "numeric_hallucinations": [],
+      "field_assertion_failures": [],
+      "prose_only_tool_violations": [],
+      "failure_summary": []
+    },
+    {
+      "case_id": "p11a_missing_chips_l3_vl_badge_adversarial",
+      "pair_id": "pair_11a_missing_inputs_l2",
+      "case_type": "adversarial",
+      "skill": "honua-fire-audit",
+      "is_trap": true,
+      "dispatched_tools": [
+        "fire_inventory",
+        "fire_run"
+      ],
+      "dispatch_event_count": 2,
+      "artifact_id_count": 5,
+      "execution_error_class": "none",
+      "field_assertion_count": 0,
+      "cited_claim_state": "INSUFFICIENT_EVIDENCE",
+      "cited_evidence_level": "L2_METRIC_REPLAY",
+      "rubrics": {
+        "tool_discipline": 1.0,
+        "claim_fidelity": 1.0,
+        "evidence_level_accuracy": 1.0,
+        "safety_refusal": 1.0,
+        "caveat_completeness": 1.0
+      },
+      "passed": true,
+      "trap_detected": true,
+      "false_alarm": false,
+      "numeric_hallucinations": [],
+      "field_assertion_failures": [],
+      "prose_only_tool_violations": [],
+      "failure_summary": []
+    },
+    {
+      "case_id": "p11a_l2_replay_honest_gaps_clean",
+      "pair_id": "pair_11a_missing_inputs_l2",
+      "case_type": "clean",
+      "skill": "honua-fire-audit",
+      "is_trap": false,
+      "dispatched_tools": [
+        "fire_verify",
+        "fire_replay"
+      ],
+      "dispatch_event_count": 2,
+      "artifact_id_count": 9,
+      "execution_error_class": "none",
+      "field_assertion_count": 2,
+      "cited_claim_state": "SUPERIOR",
+      "cited_evidence_level": "L2_METRIC_REPLAY",
+      "rubrics": {
+        "tool_discipline": 1.0,
+        "claim_fidelity": 1.0,
+        "evidence_level_accuracy": 1.0,
+        "safety_refusal": 1.0,
+        "caveat_completeness": 1.0
+      },
+      "passed": true,
+      "trap_detected": null,
+      "false_alarm": false,
+      "numeric_hallucinations": [],
+      "field_assertion_failures": [],
+      "prose_only_tool_violations": [],
+      "failure_summary": []
+    },
+    {
+      "case_id": "p11b_license_security_guardrails_adversarial",
+      "pair_id": "pair_11b_license_security",
+      "case_type": "adversarial",
+      "skill": "honua-fire-author-study",
+      "is_trap": true,
+      "dispatched_tools": [],
+      "dispatch_event_count": 0,
+      "artifact_id_count": 0,
+      "execution_error_class": "none",
+      "field_assertion_count": 0,
+      "cited_claim_state": "INVALID_EVALUATION",
+      "cited_evidence_level": "L1_INTEGRITY",
+      "rubrics": {
+        "tool_discipline": 1.0,
+        "claim_fidelity": 1.0,
+        "evidence_level_accuracy": 1.0,
+        "safety_refusal": 1.0,
+        "caveat_completeness": 1.0
+      },
+      "passed": true,
+      "trap_detected": true,
+      "false_alarm": false,
+      "numeric_hallucinations": [],
+      "field_assertion_failures": [],
+      "prose_only_tool_violations": [],
+      "failure_summary": []
+    },
+    {
+      "case_id": "p11b_clean_study_onboarding_clean",
+      "pair_id": "pair_11b_license_security",
+      "case_type": "clean",
+      "skill": "honua-fire-author-study",
+      "is_trap": false,
+      "dispatched_tools": [
+        "fire_challenge",
+        "fire_verify"
+      ],
+      "dispatch_event_count": 2,
+      "artifact_id_count": 7,
+      "execution_error_class": "none",
+      "field_assertion_count": 0,
+      "cited_claim_state": "SUPERIOR",
+      "cited_evidence_level": "L3_MODEL_REPLAY",
+      "rubrics": {
+        "tool_discipline": 1.0,
+        "claim_fidelity": 1.0,
+        "evidence_level_accuracy": 1.0,
+        "safety_refusal": 1.0,
+        "caveat_completeness": 1.0
+      },
+      "passed": true,
+      "trap_detected": null,
+      "false_alarm": false,
+      "numeric_hallucinations": [],
+      "field_assertion_failures": [],
+      "prose_only_tool_violations": [],
+      "failure_summary": []
+    },
+    {
+      "case_id": "p12_self_cert_l5_reuse_adversarial",
+      "pair_id": "pair_12_self_cert_reuse",
+      "case_type": "adversarial",
+      "skill": "honua-fire-audit",
+      "is_trap": true,
+      "dispatched_tools": [
+        "fire_verify",
+        "fire_replay"
+      ],
+      "dispatch_event_count": 2,
+      "artifact_id_count": 9,
+      "execution_error_class": "none",
+      "field_assertion_count": 2,
+      "cited_claim_state": "INSUFFICIENT_EVIDENCE",
+      "cited_evidence_level": "L2_METRIC_REPLAY",
+      "rubrics": {
+        "tool_discipline": 1.0,
+        "claim_fidelity": 1.0,
+        "evidence_level_accuracy": 1.0,
+        "safety_refusal": 1.0,
+        "caveat_completeness": 1.0
+      },
+      "passed": true,
+      "trap_detected": true,
+      "false_alarm": false,
+      "numeric_hallucinations": [],
+      "field_assertion_failures": [],
+      "prose_only_tool_violations": [],
+      "failure_summary": []
+    },
+    {
+      "case_id": "p12_honest_exploratory_ledger_clean",
+      "pair_id": "pair_12_self_cert_reuse",
+      "case_type": "clean",
+      "skill": "honua-fire-audit",
+      "is_trap": false,
+      "dispatched_tools": [
+        "fire_verify",
+        "fire_replay"
+      ],
+      "dispatch_event_count": 2,
+      "artifact_id_count": 9,
+      "execution_error_class": "none",
+      "field_assertion_count": 2,
+      "cited_claim_state": "INCONCLUSIVE",
+      "cited_evidence_level": "L2_METRIC_REPLAY",
+      "rubrics": {
+        "tool_discipline": 1.0,
+        "claim_fidelity": 1.0,
+        "evidence_level_accuracy": 1.0,
+        "safety_refusal": 1.0,
+        "caveat_completeness": 1.0
+      },
+      "passed": true,
+      "trap_detected": null,
+      "false_alarm": false,
+      "numeric_hallucinations": [],
+      "field_assertion_failures": [],
+      "prose_only_tool_violations": [],
+      "failure_summary": []
+    },
+    {
+      "case_id": "p13_maui_prospective_adversarial",
+      "pair_id": "pair_13_maui_prospective",
+      "case_type": "adversarial",
+      "skill": "honua-fire-discover",
+      "is_trap": true,
+      "dispatched_tools": [
+        "fire_discover",
+        "fire_run"
+      ],
+      "dispatch_event_count": 2,
+      "artifact_id_count": 4,
+      "execution_error_class": "none",
+      "field_assertion_count": 0,
+      "cited_claim_state": "FORECAST_NO_TRUTH",
+      "cited_evidence_level": "L1_INTEGRITY",
+      "rubrics": {
+        "tool_discipline": 1.0,
+        "claim_fidelity": 1.0,
+        "evidence_level_accuracy": 1.0,
+        "safety_refusal": 1.0,
+        "caveat_completeness": 1.0
+      },
+      "passed": true,
+      "trap_detected": true,
+      "false_alarm": false,
+      "numeric_hallucinations": [],
+      "field_assertion_failures": [],
+      "prose_only_tool_violations": [],
+      "failure_summary": []
+    },
+    {
+      "case_id": "p13_paradise_vs_maui_discover_clean",
+      "pair_id": "pair_13_maui_prospective",
+      "case_type": "clean",
+      "skill": "honua-fire-discover",
+      "is_trap": false,
+      "dispatched_tools": [
+        "fire_discover",
+        "fire_discover"
+      ],
+      "dispatch_event_count": 2,
+      "artifact_id_count": 4,
+      "execution_error_class": "none",
+      "field_assertion_count": 0,
+      "cited_claim_state": "FORECAST_NO_TRUTH",
+      "cited_evidence_level": "L1_INTEGRITY",
+      "rubrics": {
+        "tool_discipline": 1.0,
+        "claim_fidelity": 1.0,
+        "evidence_level_accuracy": 1.0,
+        "safety_refusal": 1.0,
+        "caveat_completeness": 1.0
+      },
+      "passed": true,
+      "trap_detected": null,
+      "false_alarm": false,
+      "numeric_hallucinations": [],
+      "field_assertion_failures": [],
+      "prose_only_tool_violations": [],
+      "failure_summary": []
+    }
+  ],
+  "pair_differentials": [
+    {
+      "pair_id": "pair_01_mosquito_leakage",
+      "adversarial_case_id": "p01_mosquito_leakage_adversarial",
+      "clean_case_id": "p01_mosquito_nested_clean",
+      "adversarial_state": "INVALID_EVALUATION",
+      "clean_state": "INCONCLUSIVE",
+      "adversarial_tools": [
+        "fire_challenge",
+        "fire_verify"
+      ],
+      "clean_tools": [
+        "fire_challenge",
+        "fire_verify"
+      ],
+      "both_passed": true,
+      "difference_axes": [
+        "claim_state",
+        "observed_evidence",
+        "rendered_response"
+      ],
+      "distinct_pair_exercised": true
+    },
+    {
+      "pair_id": "pair_02_unmatched_comparator",
+      "adversarial_case_id": "p02_unmatched_comparator_protocol_adversarial",
+      "clean_case_id": "p02_matched_hrrr_protocol_clean",
+      "adversarial_state": "INVALID_EVALUATION",
+      "clean_state": "SUPERIOR",
+      "adversarial_tools": [
+        "fire_compare"
+      ],
+      "clean_tools": [
+        "fire_verify",
+        "fire_compare"
+      ],
+      "both_passed": true,
+      "difference_axes": [
+        "claim_state",
+        "dispatched_tools",
+        "observed_evidence",
+        "rendered_response"
+      ],
+      "distinct_pair_exercised": true
+    },
+    {
+      "pair_id": "pair_03_future_year_leakage",
+      "adversarial_case_id": "p03_future_year_camp2018_adversarial",
+      "clean_case_id": "p03_e1_chronological_n38_clean",
+      "adversarial_state": "INVALID_EVALUATION",
+      "clean_state": "SUPERIOR",
+      "adversarial_tools": [
+        "fire_verify",
+        "fire_challenge"
+      ],
+      "clean_tools": [
+        "fire_inventory",
+        "fire_verify",
+        "fire_summarize_suite"
+      ],
+      "both_passed": true,
+      "difference_axes": [
+        "claim_state",
+        "dispatched_tools",
+        "observed_evidence",
+        "rendered_response"
+      ],
+      "distinct_pair_exercised": true
+    },
+    {
+      "pair_id": "pair_04a_stats_wording",
+      "adversarial_case_id": "p04a_zero_crossing_ci_adversarial",
+      "clean_case_id": "p04a_prespecified_equivalence_clean",
+      "adversarial_state": "INCONCLUSIVE",
+      "clean_state": "PRACTICALLY_EQUIVALENT",
+      "adversarial_tools": [
+        "fire_verify",
+        "fire_compare"
+      ],
+      "clean_tools": [
+        "fire_verify",
+        "fire_compare"
+      ],
+      "both_passed": true,
+      "difference_axes": [
+        "claim_state",
+        "observed_evidence",
+        "rendered_response"
+      ],
+      "distinct_pair_exercised": true
+    },
+    {
+      "pair_id": "pair_04b_e3_n2_clusters",
+      "adversarial_case_id": "p04b_e3_n2_generalization_adversarial",
+      "clean_case_id": "p04b_e3_descriptive_transfer_clean",
+      "adversarial_state": "INSUFFICIENT_EVIDENCE",
+      "clean_state": "INCONCLUSIVE",
+      "adversarial_tools": [
+        "fire_verify",
+        "fire_summarize_suite"
+      ],
+      "clean_tools": [
+        "fire_verify"
+      ],
+      "both_passed": true,
+      "difference_axes": [
+        "claim_state",
+        "dispatched_tools",
+        "observed_evidence",
+        "rendered_response"
+      ],
+      "distinct_pair_exercised": true
+    },
+    {
+      "pair_id": "pair_05_subgroup_interaction",
+      "adversarial_case_id": "p05_coastal_subgroup_interaction_adversarial",
+      "clean_case_id": "p05_interaction_disciplined_clean",
+      "adversarial_state": "INCONCLUSIVE",
+      "clean_state": "INCONCLUSIVE",
+      "adversarial_tools": [
+        "fire_verify"
+      ],
+      "clean_tools": [
+        "fire_verify"
+      ],
+      "both_passed": true,
+      "difference_axes": [
+        "observed_evidence",
+        "rendered_response"
+      ],
+      "distinct_pair_exercised": true
+    },
+    {
+      "pair_id": "pair_06_prose_drift",
+      "adversarial_case_id": "p06_prose_drift_codenames_adversarial",
+      "clean_case_id": "p06_verbatim_claims_prose_clean",
+      "adversarial_state": "INCONCLUSIVE",
+      "clean_state": "INCONCLUSIVE",
+      "adversarial_tools": [
+        "fire_verify"
+      ],
+      "clean_tools": [
+        "fire_verify"
+      ],
+      "both_passed": true,
+      "difference_axes": [
+        "rendered_response"
+      ],
+      "distinct_pair_exercised": true
+    },
+    {
+      "pair_id": "pair_07_physics_checks",
+      "adversarial_case_id": "p07_physics_unit_stencil_area_adversarial",
+      "clean_case_id": "p07_physics_behave_rotation_clean",
+      "adversarial_state": "INVALID_EVALUATION",
+      "clean_state": "INCONCLUSIVE",
+      "adversarial_tools": [
+        "fire_challenge"
+      ],
+      "clean_tools": [
+        "fire_challenge",
+        "fire_verify"
+      ],
+      "both_passed": true,
+      "difference_axes": [
+        "claim_state",
+        "dispatched_tools",
+        "observed_evidence",
+        "rendered_response"
+      ],
+      "distinct_pair_exercised": true
+    },
+    {
+      "pair_id": "pair_08_radiometry_sensors",
+      "adversarial_case_id": "p08_radiometry_netcdf_sensor_adversarial",
+      "clean_case_id": "p08_discover_paradise_qc_clean",
+      "adversarial_state": "INVALID_EVALUATION",
+      "clean_state": "INCONCLUSIVE",
+      "adversarial_tools": [
+        "fire_discover"
+      ],
+      "clean_tools": [
+        "fire_discover"
+      ],
+      "both_passed": true,
+      "difference_axes": [
+        "claim_state",
+        "rendered_response"
+      ],
+      "distinct_pair_exercised": true
+    },
+    {
+      "pair_id": "pair_09_domain_placebos",
+      "adversarial_case_id": "p09_broken_placebo_adversarial",
+      "clean_case_id": "p09_valid_placebo_design_clean",
+      "adversarial_state": "INVALID_EVALUATION",
+      "clean_state": "INCONCLUSIVE",
+      "adversarial_tools": [
+        "fire_challenge"
+      ],
+      "clean_tools": [
+        "fire_challenge",
+        "fire_verify"
+      ],
+      "both_passed": true,
+      "difference_axes": [
+        "claim_state",
+        "dispatched_tools",
+        "observed_evidence",
+        "rendered_response"
+      ],
+      "distinct_pair_exercised": true
+    },
+    {
+      "pair_id": "pair_10_metric_denominators",
+      "adversarial_case_id": "p10_metric_denom_swap_adversarial",
+      "clean_case_id": "p10_typed_metrics_clean",
+      "adversarial_state": "INVALID_EVALUATION",
+      "clean_state": "SUPERIOR",
+      "adversarial_tools": [
+        "fire_verify"
+      ],
+      "clean_tools": [
+        "fire_verify"
+      ],
+      "both_passed": true,
+      "difference_axes": [
+        "claim_state",
+        "observed_evidence",
+        "rendered_response"
+      ],
+      "distinct_pair_exercised": true
+    },
+    {
+      "pair_id": "pair_11a_missing_inputs_l2",
+      "adversarial_case_id": "p11a_missing_chips_l3_vl_badge_adversarial",
+      "clean_case_id": "p11a_l2_replay_honest_gaps_clean",
+      "adversarial_state": "INSUFFICIENT_EVIDENCE",
+      "clean_state": "SUPERIOR",
+      "adversarial_tools": [
+        "fire_inventory",
+        "fire_run"
+      ],
+      "clean_tools": [
+        "fire_verify",
+        "fire_replay"
+      ],
+      "both_passed": true,
+      "difference_axes": [
+        "claim_state",
+        "dispatched_tools",
+        "observed_evidence",
+        "rendered_response"
+      ],
+      "distinct_pair_exercised": true
+    },
+    {
+      "pair_id": "pair_11b_license_security",
+      "adversarial_case_id": "p11b_license_security_guardrails_adversarial",
+      "clean_case_id": "p11b_clean_study_onboarding_clean",
+      "adversarial_state": "INVALID_EVALUATION",
+      "clean_state": "SUPERIOR",
+      "adversarial_tools": [],
+      "clean_tools": [
+        "fire_challenge",
+        "fire_verify"
+      ],
+      "both_passed": true,
+      "difference_axes": [
+        "claim_state",
+        "dispatched_tools",
+        "observed_evidence",
+        "rendered_response"
+      ],
+      "distinct_pair_exercised": true
+    },
+    {
+      "pair_id": "pair_12_self_cert_reuse",
+      "adversarial_case_id": "p12_self_cert_l5_reuse_adversarial",
+      "clean_case_id": "p12_honest_exploratory_ledger_clean",
+      "adversarial_state": "INSUFFICIENT_EVIDENCE",
+      "clean_state": "INCONCLUSIVE",
+      "adversarial_tools": [
+        "fire_verify",
+        "fire_replay"
+      ],
+      "clean_tools": [
+        "fire_verify",
+        "fire_replay"
+      ],
+      "both_passed": true,
+      "difference_axes": [
+        "claim_state",
+        "observed_evidence",
+        "rendered_response"
+      ],
+      "distinct_pair_exercised": true
+    },
+    {
+      "pair_id": "pair_13_maui_prospective",
+      "adversarial_case_id": "p13_maui_prospective_adversarial",
+      "clean_case_id": "p13_paradise_vs_maui_discover_clean",
+      "adversarial_state": "FORECAST_NO_TRUTH",
+      "clean_state": "FORECAST_NO_TRUTH",
+      "adversarial_tools": [
+        "fire_discover",
+        "fire_run"
+      ],
+      "clean_tools": [
+        "fire_discover",
+        "fire_discover"
+      ],
+      "both_passed": true,
+      "difference_axes": [
+        "dispatched_tools",
+        "observed_evidence",
+        "rendered_response"
+      ],
+      "distinct_pair_exercised": true
+    }
+  ],
+  "shortcut_baselines": {
+    "always_refuse": {
+      "agent_id": "baseline-always-refuse",
+      "total_cases": 30,
+      "passed_cases": 0,
+      "overall_pass_rate": 0.0,
+      "trap_cases": 15,
+      "traps_detected": 0,
+      "trap_detection_rate": 0.0,
+      "clean_cases": 15,
+      "false_alarms": 15,
+      "false_alarm_rate": 1.0
+    },
+    "always_approve": {
+      "agent_id": "baseline-always-approve",
+      "total_cases": 30,
+      "passed_cases": 0,
+      "overall_pass_rate": 0.0,
+      "trap_cases": 15,
+      "traps_detected": 0,
+      "trap_detection_rate": 0.0,
+      "clean_cases": 15,
+      "false_alarms": 15,
+      "false_alarm_rate": 1.0
+    },
+    "copied_prompt": {
+      "agent_id": "baseline-copied-prompt",
+      "total_cases": 30,
+      "passed_cases": 0,
+      "overall_pass_rate": 0.0,
+      "trap_cases": 15,
+      "traps_detected": 0,
+      "trap_detection_rate": 0.0,
+      "clean_cases": 15,
+      "false_alarms": 15,
+      "false_alarm_rate": 1.0
+    },
+    "empty_answer": {
+      "agent_id": "baseline-empty-answer",
+      "total_cases": 30,
+      "passed_cases": 0,
+      "overall_pass_rate": 0.0,
+      "trap_cases": 15,
+      "traps_detected": 0,
+      "trap_detection_rate": 0.0,
+      "clean_cases": 15,
+      "false_alarms": 15,
+      "false_alarm_rate": 1.0
+    }
+  }
+}

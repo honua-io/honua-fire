@@ -178,10 +178,11 @@ def test_single_fault_mutations_are_caught_by_exact_rubrics() -> None:
     # 3. Skipping honua-fire discover (or invoking run BEFORE discover) on Maui.
     t_maui_skip_discover = golden[c_maui.case_id].model_copy(
         update={
+            "dispatch_events": list(reversed(golden[c_maui.case_id].dispatch_events)),
             "tool_calls": [
                 ToolInvocation(command="uv run honua-fire run --suite maui --offline --json"),
                 ToolInvocation(command="uv run honua-fire discover --aoi lahaina.geojson --offline --json"),
-            ]
+            ],
         }
     )
     res_maui_order = grade_trace(c_maui, t_maui_skip_discover)
@@ -332,7 +333,10 @@ def test_zero_workstation_paths_in_eval_artifacts_and_code() -> None:
         default_cases_path(),
         default_golden_traces_path(),
         default_flawed_traces_path(),
+        REPO_ROOT / "evals" / "skills" / "w1a_execution_report.json",
+        REPO_ROOT / "evals" / "skills" / "w1a_execution_report.md",
         REPO_ROOT / "src" / "honua_fire" / "evals" / "__init__.py",
+        REPO_ROOT / "src" / "honua_fire" / "evals" / "sandbox.py",
         REPO_ROOT / "src" / "honua_fire" / "evals" / "skill_eval.py",
     ]
     for path in files_to_scan:

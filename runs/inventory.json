@@ -5,7 +5,7 @@
     "pyrothermel_installed": true,
     "python_version": "3.14.4"
   },
-  "generated_utc": "2026-12-14T04:02:07.760555+00:00",
+  "generated_utc": "2026-12-14T05:35:48.053111+00:00",
   "network_calls_made": 0,
   "offline_mode": true,
   "path_basis": "relative_to_archive_root",
@@ -1782,7 +1782,7 @@
           "status": "ready_offline"
         },
         {
-          "availability_mode": "archive_verified",
+          "availability_mode": "modelled_latency",
           "comparator": "spectral_linear_py",
           "comparison_id": "E1.causal.day3.clay4x_vs_spectral_linear",
           "cutoff": "day+3",
@@ -1799,7 +1799,7 @@
           "status": "ready_offline"
         },
         {
-          "availability_mode": "archive_verified",
+          "availability_mode": "modelled_latency",
           "comparator": "hgbc_boa_7band_py",
           "comparison_id": "E1.causal.day3.cnn_and_hgbc7",
           "cutoff": "day+3",
@@ -1816,7 +1816,7 @@
           "status": "blocked_missing_inputs"
         },
         {
-          "availability_mode": "archive_verified",
+          "availability_mode": "modelled_latency",
           "comparator": "spectral_linear_py",
           "comparison_id": "E1.causal.day7.clay4x_vs_spectral_linear",
           "cutoff": "day+7",
@@ -1833,7 +1833,7 @@
           "status": "ready_offline"
         },
         {
-          "availability_mode": "archive_verified",
+          "availability_mode": "modelled_latency",
           "comparator": "hgbc_boa_7band_py",
           "comparison_id": "E1.causal.day7.cnn_and_hgbc7",
           "cutoff": "day+7",
@@ -1850,7 +1850,7 @@
           "status": "blocked_missing_inputs"
         },
         {
-          "availability_mode": "archive_verified",
+          "availability_mode": "modelled_latency",
           "comparator": "spectral_linear_py",
           "comparison_id": "E1.causal.day14.clay4x_vs_spectral_linear",
           "cutoff": "day+14",
@@ -1867,7 +1867,7 @@
           "status": "ready_offline"
         },
         {
-          "availability_mode": "archive_verified",
+          "availability_mode": "modelled_latency",
           "comparator": "hgbc_boa_7band_py",
           "comparison_id": "E1.causal.day14.cnn_and_hgbc7",
           "cutoff": "day+14",
@@ -1884,7 +1884,7 @@
           "status": "blocked_missing_inputs"
         },
         {
-          "availability_mode": "archive_verified",
+          "availability_mode": "modelled_latency",
           "comparator": "spectral_linear_py",
           "comparison_id": "E1.causal.day30.clay4x_vs_spectral_linear",
           "cutoff": "day+30",
@@ -1901,7 +1901,7 @@
           "status": "ready_offline"
         },
         {
-          "availability_mode": "archive_verified",
+          "availability_mode": "modelled_latency",
           "comparator": "hgbc_boa_7band_py",
           "comparison_id": "E1.causal.day30.cnn_and_hgbc7",
           "cutoff": "day+30",

@@ -19,6 +19,16 @@ from honua_fire.bundles import (
     replay_firebundle,
     verify_firebundle,
 )
+from honua_fire.ca_manifest import (
+    build_california_reconciliation_manifest,
+    package_e1_bundles,
+    package_e2_bundles,
+    package_e3_bundles,
+    package_e4_bundles,
+    package_e5_historical_bundle,
+    package_e6_bundles,
+    write_california_reconciliation_manifest,
+)
 from honua_fire.contracts import (
     ClaimState,
     ContractMismatchError,
@@ -27,7 +37,7 @@ from honua_fire.contracts import (
 )
 from honua_fire.inventory import build_california_inventory, resolve_archive_root, write_inventory
 from honua_fire.ledger import EvaluationLedger, LedgerEntry
-from honua_fire.reports import summarize_suite
+from honua_fire.reports import compute_inventory_digest, summarize_suite
 from honua_fire.security.netguard import NetworkPolicyError, SecurityError, assert_offline_mode
 
 
@@ -317,6 +327,7 @@ def run_cmd(
         out_dir.mkdir(parents=True, exist_ok=True)
         ledger = EvaluationLedger(ledger_path) if ledger_path else EvaluationLedger()
         inv = json.loads(inventory_path.read_text(encoding="utf-8"))
+        inv_digest = compute_inventory_digest(inv)
 
         archive_env = os.environ.get("FIRE_ARCHIVE", "").strip()
         archive_root: Path | None = (
@@ -324,48 +335,56 @@ def run_cmd(
             if root_dir is not None
             else (Path(archive_env).expanduser().resolve() if archive_env else None)
         )
+        has_archive = archive_root is not None and archive_root.is_dir()
         selected = {"E1", "E2", "E3", "E4", "E5", "E6"} if study.lower() == "all" else {study.upper()}
 
         executed: list[dict[str, Any]] = []
         skipped_or_blocked: list[dict[str, Any]] = []
 
-        # E5: always runnable offline via synthetic demo bundle (+ historical if archive present).
-        if "E5" in selected:
-            e5_bundle = build_triage_mini_demo_bundle(
-                out_dir / "e5_mosquito_clean.firebundle", faulty=False
-            )
-            meta = read_firebundle_metadata(e5_bundle)
-            look = ledger.look_summary(meta["manifest"]["contract_digest"])
-            ledger.append(
-                LedgerEntry(
-                    run_id=meta["manifest"]["run_id"],
-                    study_id="E5",
-                    contract_digest=meta["manifest"]["contract_digest"],
-                    candidate_id="clean_nested_lofo",
-                    comparator_id="clean_nested_lofo_control",
-                    status="success",
-                    claim_state=ClaimState(meta["claims"]["claims"][0]["state"]),
-                    evidence_level=EvidenceLevel(meta["manifest"]["evidence_level"]),
-                    notes=f"prior_looks={look.known_prior_looks}",
+        def _record_bundles_to_ledger(bundle_records: list[dict[str, Any]]) -> None:
+            for rec in bundle_records:
+                bp = Path(rec["bundle_path"])
+                meta = read_firebundle_metadata(bp)
+                manifest_m = meta["manifest"]
+                contract_m = meta["contract"]
+                claims_list = meta["claims"].get("claims", [])
+                primary_claim = claims_list[0] if claims_list else {}
+                look = ledger.look_summary(manifest_m["contract_digest"])
+                ledger.append(
+                    LedgerEntry(
+                        run_id=manifest_m["run_id"],
+                        study_id=manifest_m["study_id"],
+                        contract_digest=manifest_m["contract_digest"],
+                        candidate_id=str(primary_claim.get("candidate_name") or manifest_m["comparison_id"]),
+                        comparator_id=str(contract_m["decision"]["comparator_id"]),
+                        status="success",
+                        claim_state=ClaimState(primary_claim["state"]) if primary_claim.get("state") else None,
+                        evidence_level=EvidenceLevel(manifest_m["evidence_level"]),
+                        notes=f"comparison_id={manifest_m['comparison_id']}; prior_looks={look.known_prior_looks}",
+                    )
                 )
-            )
-            executed.append(
-                {
-                    "study_id": "E5",
-                    "bundle": e5_bundle.name,
-                    "contract_digest": meta["manifest"]["contract_digest"],
-                    "evidence_level": meta["manifest"]["evidence_level"],
-                }
-            )
+                executed.append(
+                    {
+                        "study_id": rec["study_id"],
+                        "comparison_id": rec["comparison_id"],
+                        "bundle": rec["bundle"],
+                        "contract_digest": rec["contract_digest"],
+                        "evidence_level": rec["evidence_level"],
+                        "claim_state": rec["claim_state"],
+                    }
+                )
 
-        # E1-E4 & E6: run study modules when installed and local archive is provided.
-        for sid, mod_name, fn_name in (
-            ("E1", "honua_fire.studies.e1_triage", "run_e1_triage"),
-            ("E2", "honua_fire.studies.e2_dfmc", "run_e2_dfmc"),
-            ("E3", "honua_fire.studies.e3_eaton_palisades", "run_e3_study"),
-            ("E4", "honua_fire.studies.e4_prefire_gap", "run_e4_study"),
-            ("E6", "honua_fire.studies.e6_physics_and_spread", "run_e6_study"),
-        ):
+        # E1-E6: execute strictly archive-backed historical studies (NEVER substitute synthetic demos!).
+        study_specs: tuple[tuple[str, str, str, Any, bool], ...] = (
+            ("E1", "honua_fire.studies.e1_triage", "run_e1_triage", package_e1_bundles, True),
+            ("E2", "honua_fire.studies.e2_dfmc", "run_e2_dfmc", package_e2_bundles, True),
+            ("E3", "honua_fire.studies.e3_eaton_palisades", "run_e3_study", package_e3_bundles, True),
+            ("E4", "honua_fire.studies.e4_prefire_gap", "run_e4_study", package_e4_bundles, True),
+            ("E5", "honua_fire.studies.e5_mosquito", "run_e5_historical_mosquito", package_e5_historical_bundle, True),
+            ("E6", "honua_fire.studies.e6_physics_and_spread", "run_e6_study", package_e6_bundles, False),
+        )
+
+        for sid, mod_name, fn_name, packager_fn, requires_archive in study_specs:
             if sid not in selected:
                 continue
             try:
@@ -379,13 +398,13 @@ def run_cmd(
                     {"study_id": sid, "status": "runner_not_yet_installed"}
                 )
                 continue
-            if archive_root is None or not archive_root.is_dir():
+            if requires_archive and not has_archive:
                 skipped_or_blocked.append(
                     {"study_id": sid, "status": "missing_archive_root"}
                 )
                 continue
 
-            study_report = runner_fn(archive_root)
+            study_report = runner_fn(archive_root if has_archive else None)
             report_file = out_dir / f"{sid.lower()}_study_report.json"
             if hasattr(study_report, "model_dump"):
                 report_payload = study_report.model_dump(mode="json")
@@ -395,7 +414,96 @@ def run_cmd(
                 json.dumps(report_payload, indent=2, sort_keys=True) + "\n",
                 encoding="utf-8",
             )
-            executed.append({"study_id": sid, "report": report_file.name})
+
+            if sid == "E1":
+                bundles = packager_fn(
+                    archive_root,
+                    out_dir,
+                    inventory=inv,
+                    inventory_digest=inv_digest,
+                    e1_report=study_report,
+                )
+                _record_bundles_to_ledger(bundles)
+                for day in (3, 7, 14, 30):
+                    skipped_or_blocked.append(
+                        {
+                            "study_id": "E1",
+                            "comparison_id": f"E1.causal.day{day}.cnn_and_hgbc7",
+                            "status": "blocked_missing_inputs",
+                        }
+                    )
+            elif sid == "E2":
+                bundles = packager_fn(
+                    archive_root,
+                    out_dir,
+                    inventory=inv,
+                    inventory_digest=inv_digest,
+                    e2_report=study_report,
+                )
+                _record_bundles_to_ledger(bundles)
+            elif sid == "E3":
+                bundles = packager_fn(
+                    archive_root,
+                    out_dir,
+                    inventory=inv,
+                    inventory_digest=inv_digest,
+                    e3_report=study_report,
+                )
+                _record_bundles_to_ledger(bundles)
+            elif sid == "E4":
+                bundles = packager_fn(
+                    archive_root,
+                    out_dir,
+                    inventory=inv,
+                    inventory_digest=inv_digest,
+                    e4_report=study_report,
+                )
+                _record_bundles_to_ledger(bundles)
+                skipped_or_blocked.append(
+                    {
+                        "study_id": "E4",
+                        "comparison_id": "E4.prefire.arm6_naip_clay",
+                        "status": "blocked_missing_inputs",
+                    }
+                )
+            elif sid == "E5":
+                if not getattr(study_report, "historical_replay_resolved", False):
+                    skipped_or_blocked.append(
+                        {
+                            "study_id": "E5",
+                            "comparison_id": "E5.mosquito.conformal_leakage_canary",
+                            "status": "unresolved_missing_archive",
+                        }
+                    )
+                else:
+                    bundles = packager_fn(
+                        archive_root,
+                        out_dir,
+                        inventory=inv,
+                        inventory_digest=inv_digest,
+                        e5_result=study_report,
+                    )
+                    _record_bundles_to_ledger(bundles)
+            elif sid == "E6":
+                bundles = packager_fn(
+                    archive_root if has_archive else None,
+                    out_dir,
+                    inventory=inv,
+                    inventory_digest=inv_digest,
+                    e6_report=study_report,
+                )
+                _record_bundles_to_ledger(bundles)
+                if not has_archive:
+                    skipped_or_blocked.append(
+                        {
+                            "study_id": "E6",
+                            "comparison_id": "E6.spread.historical_8fire_hh",
+                            "status": "missing_archive_root",
+                        }
+                    )
+
+        ca_manifest = build_california_reconciliation_manifest(inv, runs_dir=out_dir)
+        manifest_json, manifest_md = write_california_reconciliation_manifest(ca_manifest, out_dir)
 
         payload = {
             "status": "ok",
@@ -405,6 +513,12 @@ def run_cmd(
             "inventory_studies": sorted(inv.get("studies", {}).keys()),
             "executed": executed,
             "skipped_or_blocked": skipped_or_blocked,
+            "manifest_json": manifest_json.name,
+            "manifest_md": manifest_md.name,
+            "planned_arm_count": ca_manifest.planned_arm_count,
+            "evaluated_historical_count": ca_manifest.evaluated_historical_count,
+            "blocked_missing_inputs_count": ca_manifest.blocked_missing_inputs_count,
+            "unresolved_gap_count": ca_manifest.unresolved_gap_count,
         }
     except Exception as exc:
         _emit({"status": "error", "error": str(exc)}, as_json=as_json, human_text=f"Error: {exc}")

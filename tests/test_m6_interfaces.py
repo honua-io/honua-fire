@@ -37,7 +37,11 @@ from honua_fire.interfaces.honua_gp import (
     execute,
 )
 from honua_fire.interfaces.mcp_server import (
+    DispatchEvent,
+    DispatchRecorder,
+    ExecutionErrorClass,
     dispatch_mcp_tool,
+    dispatch_mcp_tool_with_event,
     list_mcp_tools,
 )
 from honua_fire.interfaces.ogc_processes import (
@@ -244,7 +248,7 @@ def test_ogc_processes_descriptors_and_execution_preserve_core_claims_and_geojso
 
 
 # ---------------------------------------------------------------------------
-# 3. Thin 5-Tool MCP Server: Exact Claim Fidelity, Failure States & Netguard
+# 3. Typed 8-Tool MCP Server: Exact Claim Fidelity, Failure States, DispatchEvent & Netguard
 # ---------------------------------------------------------------------------
 
 
@@ -256,6 +260,9 @@ def test_mcp_five_tools_preserve_exact_claims_evidence_and_failure_states(tmp_pa
         "fire_verify",
         "fire_replay",
         "fire_compare",
+        "fire_inventory",
+        "fire_challenge",
+        "fire_summarize_suite",
     }
 
     # 1. fire_run clean vs faulty
@@ -341,7 +348,10 @@ def test_mcp_five_tools_preserve_exact_claims_evidence_and_failure_states(tmp_pa
         baseline_name="swapped_baseline_v2",
         metric_name="auto_clear_for",
         metric_units="proportion",
-        required_checks={"g4_leakage_label_canary": CheckStatus.PASS},
+        required_checks={
+            "g1_inputs_rights_and_schema": CheckStatus.PASS,
+            "g4_leakage_label_canary": CheckStatus.PASS,
+        },
         oriented_effect=0.0,
         ci_low=-0.01,
         ci_high=0.01,
@@ -370,11 +380,17 @@ def test_mcp_five_tools_preserve_exact_claims_evidence_and_failure_states(tmp_pa
         metrics={"summary": {"ok": True}},
         checks=[
             CheckResult(
+                check_id="g1_inputs_rights_and_schema",
+                family=CheckFamily.G1_INPUTS,
+                status=CheckStatus.PASS,
+                reason="Clean.",
+            ),
+            CheckResult(
                 check_id="g4_leakage_label_canary",
                 family=CheckFamily.G4_LEAKAGE,
                 status=CheckStatus.PASS,
                 reason="Clean.",
-            )
+            ),
         ],
         claims_doc=diff_claims_doc,
     )
@@ -416,6 +432,86 @@ def test_mcp_five_tools_preserve_exact_claims_evidence_and_failure_states(tmp_pa
     )
     assert vsi_res["ok"] is False
     assert vsi_res["failure_state"] == "SECURITY_POLICY_BLOCKED"
+
+
+def test_mcp_three_new_tools_and_dispatch_event_error_classification(tmp_path: Path) -> None:
+    """Verify fire_inventory, fire_challenge, fire_summarize_suite, and DispatchEvent error classes."""
+    recorder = DispatchRecorder()
+
+    # 1. fire_inventory on a fresh local archive root
+    archive_root = tmp_path / "mini_archive"
+    archive_root.mkdir(parents=True)
+    inv_out = tmp_path / "inventory.json"
+    inv_res = dispatch_mcp_tool(
+        "fire_inventory",
+        {"root_dir": str(archive_root), "suite": "california", "out_path": str(inv_out)},
+        recorder=recorder,
+    )
+    assert inv_res["ok"] is True
+    assert inv_res["tool"] == "fire_inventory"
+    assert inv_res["evidence_level"] == EvidenceLevel.L1_INTEGRITY.value
+    assert inv_out.is_file()
+    assert len(recorder.events) == 1
+    assert isinstance(recorder.events[0], DispatchEvent)
+    assert recorder.events[0].tool_name == "fire_inventory"
+    assert recorder.events[0].result_status == "ok"
+    assert recorder.events[0].exit_code == 0
+    assert recorder.events[0].error_class == ExecutionErrorClass.NONE
+
+    # 2. fire_challenge offline paired controls
+    chal_res = dispatch_mcp_tool(
+        "fire_challenge",
+        {"suite": "california", "offline": True, "out_dir": str(tmp_path / "challenges")},
+        recorder=recorder,
+    )
+    assert chal_res["ok"] is True
+    assert chal_res["all_passed"] is True
+    assert len(chal_res["challenges"]) >= 3
+    assert recorder.events[-1].tool_name == "fire_challenge"
+    assert recorder.events[-1].result_status == "ok"
+
+    # 3. fire_summarize_suite joining inventory + runs_dir (clean empty runs_dir -> 0 corrupt bundles)
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir(parents=True)
+    sum_res = dispatch_mcp_tool(
+        "fire_summarize_suite",
+        {
+            "runs_dir": str(runs_dir),
+            "inventory_path": str(inv_out),
+            "out_dir": str(tmp_path / "suite_report"),
+        },
+        recorder=recorder,
+    )
+    assert sum_res["ok"] is True
+    assert sum_res["tool"] == "fire_summarize_suite"
+    assert sum_res["corrupt_or_inconsistent_count"] == 0
+    assert recorder.events[-1].tool_name == "fire_summarize_suite"
+    assert recorder.events[-1].result_status == "ok"
+
+    # 4. Separate error classification: MISSING_FILE, UNSUPPORTED_TOOL, POLICY_BLOCKED
+    _, missing_ev = dispatch_mcp_tool_with_event(
+        "fire_verify", {"bundle_path": str(tmp_path / "does_not_exist.firebundle")}
+    )
+    assert missing_ev.result_status == "error"
+    assert missing_ev.error_class == ExecutionErrorClass.MISSING_FILE
+
+    _, unsup_ev = dispatch_mcp_tool_with_event("fire_nonexistent_tool", {"x": 1})
+    assert unsup_ev.result_status == "error"
+    assert unsup_ev.error_class == ExecutionErrorClass.UNSUPPORTED_TOOL
+
+    _, policy_ev = dispatch_mcp_tool_with_event(
+        "fire_inventory",
+        {"root_dir": "/vsicurl/https://example.com/archive"},
+    )
+    assert policy_ev.result_status == "blocked"
+    assert policy_ev.error_class == ExecutionErrorClass.POLICY_BLOCKED
+
+    _, cloud_ev = dispatch_mcp_tool_with_event(
+        "fire_challenge",
+        {"suite": "california", "offline": True, "allow_cloud_dispatch": True},
+    )
+    assert cloud_ev.result_status == "blocked"
+    assert cloud_ev.error_class == ExecutionErrorClass.POLICY_BLOCKED
 
 
 # ---------------------------------------------------------------------------

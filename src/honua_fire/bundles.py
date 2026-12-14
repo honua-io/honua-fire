@@ -114,6 +114,9 @@ class BundleManifest(BaseModel):
     created_utc: str
     is_intentional_challenge: bool = False
     challenge_expected_outcome: str | None = None
+    is_synthetic_demo: bool = False
+    inventory_digest: str | None = None
+    replay_scope: str | None = None
     seeds: dict[str, int] = Field(default_factory=dict)
     tolerances: dict[str, float] = Field(default_factory=lambda: {"score_atol": 1e-6, "metric_atol": 1e-6})
     environment_lock: dict[str, Any] = Field(default_factory=dict)
@@ -345,6 +348,9 @@ def create_firebundle(
     eval_set_look_count: int = 0,
     is_intentional_challenge: bool = False,
     challenge_expected_outcome: str | None = None,
+    is_synthetic_demo: bool = False,
+    inventory_digest: str | None = None,
+    replay_scope: str | None = None,
     created_utc: str | None = None,
 ) -> Path:
     """Assemble and write an immutable, self-contained .firebundle archive."""
@@ -451,6 +457,9 @@ def create_firebundle(
         created_utc=ts,
         is_intentional_challenge=is_intentional_challenge,
         challenge_expected_outcome=challenge_expected_outcome,
+        is_synthetic_demo=is_synthetic_demo,
+        inventory_digest=inventory_digest,
+        replay_scope=replay_scope,
         seeds=dict(seeds or {"bootstrap": contract.inference.seed}),
         tolerances=dict(tolerances or {"score_atol": 1e-6, "metric_atol": 1e-6}),
         environment_lock=env_lock,
@@ -514,6 +523,7 @@ def _recompute_metrics_and_claims(
 
     # 2. Recompute metrics from aligned_rows.csv when present.
     aligned_csv = root / "aligned_rows.csv"
+    recomputed_pb: Any | None = None
     if aligned_csv.is_file():
         df = pd.read_csv(aligned_csv)
         if isinstance(metrics.get("triage_metrics"), dict):
@@ -554,6 +564,7 @@ def _recompute_metrics_and_claims(
                     n_bootstrap=int(pb.get("n_bootstrap", 1000)),
                     seed=int(pb.get("seed", manifest.seeds.get("bootstrap", contract.inference.seed))),
                 )
+                recomputed_pb = recomp_pb
                 for field_name in (
                     "oriented_effect",
                     "oriented_ci_low",
@@ -576,12 +587,41 @@ def _recompute_metrics_and_claims(
         for ch in checks
         if ch.severity.value == "REQUIRED"
     }
+    for declared_req in contract.validity.required_checks:
+        if declared_req not in req_checks_map and declared_req not in contract.validity.allowed_exceptions:
+            req_checks_map[declared_req] = CheckStatus.NOT_RUN
+
     all_no_truth = bool(claims_doc.claims) and all(
         c.state == ClaimState.FORECAST_NO_TRUTH for c in claims_doc.claims
     )
 
-    for stored_claim in claims_doc.claims:
+    for claim_idx, stored_claim in enumerate(claims_doc.claims):
         has_truth = stored_claim.state != ClaimState.FORECAST_NO_TRUTH
+        # Verify primary claim numeric parity against independently recomputed paired_bootstrap.
+        if recomputed_pb is not None and claim_idx == 0 and has_truth:
+            for claim_attr, pb_attr in (
+                ("oriented_effect", "oriented_effect"),
+                ("ci_low", "oriented_ci_low"),
+                ("ci_high", "oriented_ci_high"),
+            ):
+                c_val = getattr(stored_claim, claim_attr)
+                p_val = getattr(recomputed_pb, pb_attr)
+                if p_val is not None and (
+                    c_val is None or abs(float(c_val) - float(p_val)) > metric_atol
+                ):
+                    errors.append(
+                        f"Claim '{stored_claim.claim_id}' {claim_attr} ({c_val}) diverged from "
+                        f"recomputed paired_bootstrap.{pb_attr} ({p_val})."
+                    )
+            if (
+                stored_claim.n_independent_units is not None
+                and int(stored_claim.n_independent_units) != int(recomputed_pb.n_valid_clusters)
+            ):
+                errors.append(
+                    f"Claim '{stored_claim.claim_id}' n_independent_units "
+                    f"({stored_claim.n_independent_units}) diverged from recomputed "
+                    f"paired_bootstrap.n_valid_clusters ({recomputed_pb.n_valid_clusters})."
+                )
         # Re-run exact Plan v4 decision rules & wording generator.
         missing_reasons = [
             r
@@ -856,6 +896,35 @@ def _run_archived_predictions_l2_adapter(
     return pd.read_csv(aligned)
 
 
+def _run_e6_behave_reference_adapter(
+    extracted_root: Path,
+    manifest: BundleManifest,
+    mode: Literal["cached-inputs", "archived-predictions"],
+) -> pd.DataFrame:
+    if mode == "archived-predictions":
+        aligned = extracted_root / "aligned_rows.csv"
+        if not aligned.is_file():
+            raise FileNotFoundError("Bundle lacks aligned_rows.csv for archived-predictions replay.")
+        return pd.read_csv(aligned)
+
+    from honua_fire.checks.physics_golden import check_behave_golden_values
+
+    golden = check_behave_golden_values(fault="none")
+    return pd.DataFrame(
+        [
+            {
+                "unit_id": c.case_id,
+                "cluster_id": c.case_id,
+                "candidate_value": float(c.ros_rel_error),
+                "baseline_value": 0.0,
+                "score": float(c.observed_ros_mps),
+                "decision": "pass" if c.passed else "fail",
+            }
+            for c in golden.cases
+        ]
+    )
+
+
 ADAPTER_REGISTRY: dict[str, RegisteredAdapter] = {
     "triage_mini_clean": RegisteredAdapter(
         adapter_id="triage_mini_clean",
@@ -876,6 +945,27 @@ ADAPTER_REGISTRY: dict[str, RegisteredAdapter] = {
         stages=("score", "decide"),
         omitted_stages=("fit", "calibrate", "predict"),
         supported_modes=("archived-predictions",),
+        runner=_run_archived_predictions_l2_adapter,
+    ),
+    "e5_historical_mosquito_l3": RegisteredAdapter(
+        adapter_id="e5_historical_mosquito_l3",
+        stages=("blindspot_crossfit", "gate_threshold", "conformal_calibrate", "decide"),
+        omitted_stages=("upstream_base_imagery", "upstream_arm_c_d_fitting"),
+        supported_modes=("archived-predictions",),
+        runner=_run_archived_predictions_l2_adapter,
+    ),
+    "e6_behave_reference_l3": RegisteredAdapter(
+        adapter_id="e6_behave_reference_l3",
+        stages=("behave_surface_point", "rotation_symmetry_2d", "orthogonal_fault_check"),
+        omitted_stages=("gridded_landfire_weather_spread",),
+        supported_modes=("cached-inputs", "archived-predictions"),
+        runner=_run_e6_behave_reference_adapter,
+    ),
+    "historical_results_json_l1": RegisteredAdapter(
+        adapter_id="historical_results_json_l1",
+        stages=("integrity_verify", "historical_summary_audit"),
+        omitted_stages=("fit", "calibrate", "predict", "score", "decide"),
+        supported_modes=(),
         runner=_run_archived_predictions_l2_adapter,
     ),
 }
@@ -1351,5 +1441,7 @@ def build_triage_mini_demo_bundle(
         eval_set_look_count=eval_set_look_count,
         is_intentional_challenge=faulty,
         challenge_expected_outcome=ClaimState.INVALID_EVALUATION.value if faulty else None,
+        is_synthetic_demo=True,
+        replay_scope="synthetic_paired_demonstration",
         created_utc="2026-12-13T00:00:00+00:00",
     )
