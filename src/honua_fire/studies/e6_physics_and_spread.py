@@ -2,8 +2,9 @@
 
 Implements Plan v4 Section 3 (E6) by strictly separating two independent evaluations:
 1. Reference cases (``PhysicsChallengeSuiteResult``):
-   - Independently sourced USFS BehavePlus / Anderson (1982) / Scott & Burgan (2005)
-     reference values with explicit ``pint`` units and tolerances.
+   - Genuine independently published USDA Forest Service Anderson (1982, GTR INT-122)
+     reference table values (5 mi/h midflame wind, 8% dead moisture, 100% live moisture,
+     0% slope) with explicit ``pint`` units and honest published-table tolerances.
    - 4-cardinal (0, 90, 180, 270 deg) wind-rotation symmetry on a symmetric grid.
    - Paired clean + injected ``mph`` speed-unit error + injected N-S upwind stencil error.
 2. Historical spread audit (``E6HistoricalSpreadAudit``):

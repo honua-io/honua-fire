@@ -10,8 +10,10 @@ import pytest
 
 from honua_fire.checks.physics_golden import (
     BEHAVE_GOLDEN_REFERENCES,
+    UREG,
     check_behave_golden_values,
     check_cardinal_wind_rotation_symmetry,
+    evaluate_behave_surface_point,
     run_physics_challenge_suite,
 )
 from honua_fire.contracts import (
@@ -49,13 +51,54 @@ from honua_fire.studies.e6_physics_and_spread import (
 
 
 def test_e6_golden_behave_clean_passes_independent_references() -> None:
-    """Clean pyrothermel/pint evaluator must match all pinned USFS BehavePlus references."""
+    """Clean pyrothermel/pint evaluator must match published Anderson (1982) INT-122 tables non-circularly."""
     res = check_behave_golden_values(fault="none")
     assert res.status == CheckStatus.PASS
-    assert res.n_cases == len(BEHAVE_GOLDEN_REFERENCES)
+    assert res.n_cases == len(BEHAVE_GOLDEN_REFERENCES) == 6
     assert res.n_passed == res.n_cases
-    assert res.max_ros_rel_error < 0.01
-    assert res.max_flame_length_rel_error < 0.01
+    assert res.max_ros_rel_error <= 0.22
+    assert res.max_flame_length_rel_error <= 0.08
+
+    # Anti-circularity proof: none of the published INT-122 table values equal round(pyrothermel, 2),
+    # and custom 8%/100% moisture matches INT-122 (~81.08 ch/h for FM1, NOT D2L2 93.89 ch/h).
+    for ref in BEHAVE_GOLDEN_REFERENCES:
+        assert ref.dead_1h_pct == 8.0
+        assert ref.live_woody_pct == 100.0
+        out = evaluate_behave_surface_point(
+            ref.fuel_model,
+            midflame_wind_mps=ref.midflame_wind_mps,
+            dead_moisture_class=ref.dead_moisture_class,
+            live_moisture_class=ref.live_moisture_class,
+            slope_deg=ref.slope_deg,
+        )
+        ros_ch_h = float((out["ros_mps"] * UREG("m / s")).to("chain / hour").magnitude)
+        fl_ft = float((out["flame_length_m"] * UREG("m")).to("ft").magnitude)
+        assert not (
+            round(ros_ch_h, 2) == ref.expected_ros_ch_per_h
+            and round(fl_ft, 2) == ref.expected_flame_length_ft
+        ), f"Circular rounded reference detected on {ref.case_id}"
+
+    # Verify explicit custom moisture percentages vs D2L2 preset differ cleanly on FM1.
+    fm1_wind_mps = float((5.0 * UREG("mi / hour")).to("m / s").magnitude)
+    fm1_int122 = evaluate_behave_surface_point(
+        "1",
+        midflame_wind_mps=fm1_wind_mps,
+        dead_1h_pct=8.0,
+        dead_10h_pct=8.0,
+        dead_100h_pct=8.0,
+        live_herb_pct=100.0,
+        live_woody_pct=100.0,
+    )
+    fm1_d2l2 = evaluate_behave_surface_point(
+        "1",
+        midflame_wind_mps=fm1_wind_mps,
+        dead_moisture_class=2,
+        live_moisture_class=2,
+    )
+    ros_int122 = float((fm1_int122["ros_mps"] * UREG("m / s")).to("chain / hour").magnitude)
+    ros_d2l2 = float((fm1_d2l2["ros_mps"] * UREG("m / s")).to("chain / hour").magnitude)
+    assert ros_int122 == pytest.approx(81.08, abs=0.1)
+    assert ros_d2l2 == pytest.approx(93.89, abs=0.1)
 
 
 def test_e6_cardinal_wind_rotation_symmetry_clean_passes() -> None:

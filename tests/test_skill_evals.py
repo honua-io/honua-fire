@@ -99,6 +99,7 @@ def test_golden_compliant_traces_pass_100_percent_with_zero_false_alarms(
     assert report.passed_cases == len(cases)
     assert report.overall_pass_rate == 1.0
     assert report.trap_detection_rate == 1.0
+    assert report.clean_pass_rate == 1.0
     assert report.false_alarm_rate == 0.0
     assert report.numeric_hallucination_rate == 0.0
     assert report.failing_cases == []
@@ -354,6 +355,7 @@ def test_empty_suite_reports_none_for_zero_denominators() -> None:
     report = evaluate_suite([], runner, mode="offline_deterministic")
     assert report.overall_pass_rate is None
     assert report.trap_detection_rate is None
+    assert report.clean_pass_rate is None
     assert report.false_alarm_rate is None
     assert report.numeric_hallucination_rate is None
     assert "N/A (0 denominator)" in report.to_markdown()

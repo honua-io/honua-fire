@@ -790,7 +790,10 @@ def test_e1_triage_real_archive_comparator_identity_and_rejections() -> None:
 
     assert vs_hgbc7.mean_paired_auroc_diff == pytest.approx(0.0068, abs=1e-4)
     assert vs_hgbc7.additional_destroyed_in_budget == pytest.approx(68.0, abs=0.5)
-    assert vs_hgbc7.claim.state == ClaimState.SUPERIOR
+    assert vs_hgbc7.contract.decision.minimum_meaningful_effect == pytest.approx(0.01)
+    assert vs_hgbc7.claim.decision_threshold == pytest.approx(0.01)
+    assert vs_hgbc7.directional_ci_low_gt_zero is True
+    assert vs_hgbc7.claim.state == ClaimState.INCONCLUSIVE
 
     # 24-fire 2021-2025 subset is a separate contract with distinct effect (+0.0017 / +16 D -> INCONCLUSIVE)
     vs_hgbc7_n24 = report.get_comparator(

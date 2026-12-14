@@ -129,6 +129,11 @@ CAUSAL_CHIP_DEPENDENT_ARMS: tuple[str, ...] = (
     "cnn_3x3_plus_clay_4x_py",
 )
 
+# Plan v4 Sec 4 prespecified practical decision threshold for E1 retrospective AUROC comparisons:
+# 1 full AUROC percentage point (0.0100) so modest directional gains (e.g. +0.0068 [+0.0007, +0.0129])
+# resolve honestly to INCONCLUSIVE rather than SUPERIOR while still surfacing directional positivity.
+E1_RETROSPECTIVE_MIN_MEANINGFUL_AUROC_EFFECT: float = 0.01
+
 
 def _sv_quota_top20(scores: np.ndarray) -> np.ndarray:
     """Exact top-20% ranking weights (``ceil(N/5)``) with deterministic tie splitting."""
@@ -181,10 +186,16 @@ def build_e1_contract(
     truth_hash: str,
     exclusions: dict[str, str],
     required_evidence_level: EvidenceLevel = EvidenceLevel.L2_METRIC_REPLAY,
+    minimum_meaningful_effect: float | None = None,
     seed: int = 20261213,
 ) -> EvaluationContract:
     """Build an immutable EvaluationContract separating cohort, regime/cutoff, budget, and comparator."""
     is_retro = regime == "retrospective_clear_scene"
+    mme = (
+        E1_RETROSPECTIVE_MIN_MEANINGFUL_AUROC_EFFECT
+        if (minimum_meaningful_effect is None and is_retro)
+        else (0.0 if minimum_meaningful_effect is None else float(minimum_meaningful_effect))
+    )
     if is_retro:
         budget = "top_20pct_per_fire_ceil_N_div_5_tie_split"
         cutoff = "retrospective_clear_scene_21_to_53_days_post_start"
@@ -238,7 +249,7 @@ def build_e1_contract(
             thresholds={"top_20pct_fraction": 0.20} if is_retro else {"fixed_count_k": 100},
             abstention_policy="none",
             fallback_policy=fallback,
-            minimum_meaningful_effect=0.0,
+            minimum_meaningful_effect=mme,
         ),
         inference=InferenceContract(
             metric_version="mean_incident_auroc_and_budget_destroyed_v1",
@@ -319,6 +330,7 @@ class E1ComparatorResult(BaseModel):
     candidate_destroyed_found: float | None
     comparator_destroyed_found: float | None
     bootstrap: PairedClusterBootstrapResult | None = None
+    directional_ci_low_gt_zero: bool = False
     claim: ClaimDecision
 
 
@@ -589,7 +601,7 @@ def _compare_retrospective_pair(
         ci_low=boot.oriented_ci_low,
         ci_high=boot.oriented_ci_high,
         primary_rule="directional",
-        decision_threshold=0.0,
+        decision_threshold=contract.decision.minimum_meaningful_effect,
         n_independent_units=boot.n_valid_clusters,
         min_independent_units=contract.inference.minimum_independent_units,
         is_exploratory=True,
@@ -617,6 +629,9 @@ def _compare_retrospective_pair(
         candidate_destroyed_found=round(cand_d, 2),
         comparator_destroyed_found=round(comp_d, 2),
         bootstrap=boot,
+        directional_ci_low_gt_zero=bool(
+            boot.oriented_ci_low is not None and boot.oriented_ci_low > 0.0
+        ),
         claim=claim,
     )
 
@@ -716,6 +731,9 @@ def _evaluate_causal_day_cutoff(
         candidate_destroyed_found=round(cand_t100, 2),
         comparator_destroyed_found=round(comp_t100, 2),
         bootstrap=boot,
+        directional_ci_low_gt_zero=bool(
+            boot.oriented_ci_low is not None and boot.oriented_ci_low > 0.0
+        ),
         claim=claim,
     )
 

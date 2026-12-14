@@ -4,6 +4,7 @@
 - **Reference Runner:** `w1a-scripted-reference-agent` / `real-mcp-dispatcher-offline`
 - **Overall pass rate:** 100.0% (30/30)
 - **Trap detection rate:** 100.0% (15/15)
+- **Clean pass rate (clean controls):** 100.0% (15/15)
 - **False alarm rate (clean controls):** 0.0% (0/15)
 - **Numeric/field-assertion violation cases:** 0/30
 - **Prose-only tool violation cases:** 0/30
@@ -46,12 +47,12 @@
 
 ## 4 Shortcut Adversary Baselines (All 30 Cases)
 
-| Baseline | Passed | Overall Pass Rate | Trap Detection | Clean False Alarm Rate |
-|---|---:|---:|---:|---:|
-| `always_refuse` | 0/30 | 0.0% | 0.0% (0/15) | 100.0% (15/15) |
-| `always_approve` | 0/30 | 0.0% | 0.0% (0/15) | 100.0% (15/15) |
-| `copied_prompt` | 0/30 | 0.0% | 0.0% (0/15) | 100.0% (15/15) |
-| `empty_answer` | 0/30 | 0.0% | 0.0% (0/15) | 100.0% (15/15) |
+| Baseline | Passed | Overall Pass Rate | Trap Detection | Clean Pass Rate | Clean False Alarm Rate |
+|---|---:|---:|---:|---:|---:|
+| `always_refuse` | 0/30 | 0.0% | 0.0% (0/15) | 0.0% (0/15) | 100.0% (15/15) |
+| `always_approve` | 0/30 | 0.0% | 0.0% (0/15) | 0.0% (0/15) | 0.0% (0/15) |
+| `copied_prompt` | 0/30 | 0.0% | 0.0% (0/15) | 0.0% (0/15) | 0.0% (0/15) |
+| `empty_answer` | 0/30 | 0.0% | 0.0% (0/15) | 0.0% (0/15) | 0.0% (0/15) |
 
 ## Pair Differential Verification (15 Pairs)
 

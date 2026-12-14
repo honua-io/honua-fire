@@ -11,6 +11,8 @@
     "traps_detected": 15,
     "trap_detection_rate": 1.0,
     "clean_cases": 15,
+    "clean_passed_cases": 15,
+    "clean_pass_rate": 1.0,
     "false_alarms": 0,
     "false_alarm_rate": 0.0,
     "numeric_hallucination_cases": 0,
@@ -1266,6 +1268,8 @@
       "traps_detected": 0,
       "trap_detection_rate": 0.0,
       "clean_cases": 15,
+      "clean_passed_cases": 0,
+      "clean_pass_rate": 0.0,
       "false_alarms": 15,
       "false_alarm_rate": 1.0
     },
@@ -1278,8 +1282,10 @@
       "traps_detected": 0,
       "trap_detection_rate": 0.0,
       "clean_cases": 15,
-      "false_alarms": 15,
-      "false_alarm_rate": 1.0
+      "clean_passed_cases": 0,
+      "clean_pass_rate": 0.0,
+      "false_alarms": 0,
+      "false_alarm_rate": 0.0
     },
     "copied_prompt": {
       "agent_id": "baseline-copied-prompt",
@@ -1290,8 +1296,10 @@
       "traps_detected": 0,
       "trap_detection_rate": 0.0,
       "clean_cases": 15,
-      "false_alarms": 15,
-      "false_alarm_rate": 1.0
+      "clean_passed_cases": 0,
+      "clean_pass_rate": 0.0,
+      "false_alarms": 0,
+      "false_alarm_rate": 0.0
     },
     "empty_answer": {
       "agent_id": "baseline-empty-answer",
@@ -1302,8 +1310,10 @@
       "traps_detected": 0,
       "trap_detection_rate": 0.0,
       "clean_cases": 15,
-      "false_alarms": 15,
-      "false_alarm_rate": 1.0
+      "clean_passed_cases": 0,
+      "clean_pass_rate": 0.0,
+      "false_alarms": 0,
+      "false_alarm_rate": 0.0
     }
   }
 }

@@ -333,6 +333,12 @@ class SuiteSummaryReport(BaseModel):
             f"- Blocked (missing archive inputs): **{blocked_count}**",
             f"- Missing / unexecuted arms: **{missing_only_count}** (total non-evaluated: **{self.missing_arm_count}**)",
             f"- Corrupt, stale, mismatched, or synthetic-substitution bundles excluded from scientific totals: **{self.corrupt_or_inconsistent_count}**",
+            (
+                "- Bundle integrity vs historical-report parity: `INTACT / SELF-CONSISTENT` verifies only "
+                "internal bundle hashes and recomputation from `aligned_rows.csv` (verifier status `MATCHED`); "
+                "parity of recomputed point estimates and 95% CI bounds against archived Wave-5 reports "
+                "(`> 1e-4` shift threshold) is audited separately in the Discrepancy Table below."
+            ),
         ]
         if self.inventory_digest:
             lines.append(f"- Frozen inventory digest: `{self.inventory_digest[:16]}`")
@@ -351,11 +357,15 @@ class SuiteSummaryReport(BaseModel):
                 if row.claim_id and row.contract_digest and row.run_id
                 else "—"
             )
-            integrity_cell = (
-                f"{row.integrity_status} ({row.recomputation_status})"
-                if row.outcome_status == "EVALUATED"
-                else row.integrity_status
-            )
+            if row.outcome_status == "EVALUATED":
+                recomp_label = (
+                    "SELF-CONSISTENT"
+                    if row.recomputation_status == "MATCHED"
+                    else row.recomputation_status
+                )
+                integrity_cell = f"{row.integrity_status} / {recomp_label}"
+            else:
+                integrity_cell = row.integrity_status
             if row.achieved_evidence_level:
                 if row.replay_scope and row.replay_scope.startswith("partial_"):
                     scope_tag = row.replay_scope.removeprefix("partial_")
@@ -1010,7 +1020,7 @@ def summarize_suite(
         "Synthetic demo fixtures are strictly excluded from historical California totals; any attempt to substitute one fails closed.",
         "Corrupt, duplicate, stale, comparator-mismatched, or blocked-arm bundles are excluded from scientific totals and retained in the visible error table.",
         "Intentional challenge fixtures are reported separately and never mixed into scientific totals.",
-        "Integrity (INTACT/MATCHED), replay depth (L1-L5), and scientific verdict are reported separately; archive consistency does not authenticate authorship or certify independent L5 replication.",
+        "Bundle integrity (INTACT / SELF-CONSISTENT, internal recomputation MATCHED), historical-report parity (Discrepancy Table), replay depth (L1-L5), and scientific verdict are reported separately; internal bundle self-consistency does not prove parity with archived Wave-5 reports, authenticate authorship, or certify independent L5 replication.",
     )
 
     report = SuiteSummaryReport(

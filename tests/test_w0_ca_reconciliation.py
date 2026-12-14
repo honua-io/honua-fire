@@ -970,6 +970,22 @@ def test_w0_full_california_archive_reconciliation_18_of_23(tmp_path: Path) -> N
 
     assert by_id["E5.mosquito.conformal_leakage_canary"].achieved_evidence_level == EvidenceLevel.L3_MODEL_REPLAY.value
     assert by_id["E6.reference.behave_and_rotation"].achieved_evidence_level == EvidenceLevel.L3_MODEL_REPLAY.value
+    # E1 retrospective uses prespecified 0.01 AUROC practical MME -> +0.0068 [+0.0007, +0.0129] is INCONCLUSIVE.
+    assert by_id["E1.retro.n38.clay4x_vs_hgbc7"].claim_state == ClaimState.INCONCLUSIVE.value
+    e1_hgbc_meta = read_firebundle_metadata(runs_dir / "e1_retro_n38_clay4x_vs_hgbc7.firebundle")
+    assert e1_hgbc_meta["metrics"]["minimum_meaningful_effect"] == pytest.approx(0.01)
+    assert e1_hgbc_meta["metrics"]["directional_ci_low_gt_zero"] is True
+    assert any("Directional positivity" in lim for lim in e1_hgbc_meta["claims"]["what_this_does_not_show"])
+
+    # Historical Wave-5 parity discrepancies (>1e-4 point or 95% CI shift) MUST appear in Discrepancy Table!
+    disc_by_id = {d.discrepancy_id: d for d in rep.discrepancies}
+    assert "e1-retro-n38-clay4x_vs_hgbc7-hist-parity" in disc_by_id
+    assert "+0.0004" in disc_by_id["e1-retro-n38-clay4x_vs_hgbc7-hist-parity"].historical_reference
+    assert "+0.0007" in disc_by_id["e1-retro-n38-clay4x_vs_hgbc7-hist-parity"].recomputed_value
+    assert "e2-protoa-loeo15-hrrr_vs_gridmet-hist-parity" in disc_by_id
+    assert "e2-protob-f00-hgbr-pooled-rmse" in disc_by_id
+    assert "e4-prefire-canopy-3dep-vs-geometry-hist-parity" in disc_by_id
+    assert "e5-historical-mosquito-peer-leakage" in disc_by_id
 
     # Verify 23-row manifest matches exact counts, replay-depth breakdown, inline partial tag,
     # and E1 causal availability_mode parity.
@@ -983,6 +999,8 @@ def test_w0_full_california_archive_reconciliation_18_of_23(tmp_path: Path) -> N
         row = next(r for r in manifest.rows if r.comparison_id == f"E1.causal.day{day}.clay4x_vs_spectral_linear")
         assert row.availability_mode == AvailabilityMode.MODELLED_LATENCY.value
     rep_md = rep.to_markdown()
+    assert "INTACT / SELF-CONSISTENT" in rep_md
+    assert "internal bundle hashes and recomputation" in rep_md
     assert "L3_MODEL_REPLAY: 2** (1 deterministic/full, 1 partial over fixed upstream scores)" in rep_md
     assert "`L3_MODEL_REPLAY` (partial: `fixed_upstream_scores`; ceiling `L3_MODEL_REPLAY`)" in rep_md
     manifest_md = manifest.to_markdown()

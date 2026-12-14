@@ -15,6 +15,7 @@ Strictly enforces W0 evidence discipline:
 from __future__ import annotations
 
 import json
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -196,6 +197,162 @@ def _study_missing_reasons_by_arm(inventory: dict[str, Any]) -> dict[str, str]:
     return {k: "; ".join(v) for k, v in reasons.items()}
 
 
+HISTORICAL_PARITY_SHIFT_TOL: float = 1e-4
+
+
+def _historical_parity_discrepancy(
+    *,
+    discrepancy_id: str,
+    claim_id: str,
+    historical_source: str,
+    metric_label: str,
+    hist_mean: float,
+    hist_ci_low: float,
+    hist_ci_high: float,
+    recomp_mean: float,
+    recomp_ci_low: float,
+    recomp_ci_high: float,
+    tol: float = HISTORICAL_PARITY_SHIFT_TOL,
+) -> DiscrepancyRecord | None:
+    """Emit a DiscrepancyRecord whenever recomputed point estimate or 95% CI shifts by > tol."""
+    d_mean = abs(float(recomp_mean) - float(hist_mean))
+    d_lo = abs(float(recomp_ci_low) - float(hist_ci_low))
+    d_hi = abs(float(recomp_ci_high) - float(hist_ci_high))
+    if max(d_mean, d_lo, d_hi) <= tol:
+        return None
+    point_shifted = d_mean > tol
+    return DiscrepancyRecord(
+        discrepancy_id=discrepancy_id,
+        claim_id=claim_id,
+        historical_reference=(
+            f"{metric_label} {hist_mean:+.4f}, 95% CI [{hist_ci_low:+.4f}, {hist_ci_high:+.4f}] "
+            f"({historical_source})"
+        ),
+        recomputed_value=(
+            f"{metric_label} {recomp_mean:+.4f}, 95% CI [{recomp_ci_low:+.4f}, {recomp_ci_high:+.4f}] "
+            f"(|d_mean|={d_mean:.4f}, |d_ci_lo|={d_lo:.4f}, |d_ci_hi|={d_hi:.4f})"
+        ),
+        first_divergent_stage=(
+            "point_estimate_recomputation" if point_shifted else "paired_cluster_bootstrap_ci"
+        ),
+        status="open" if point_shifted else "explained",
+        notes=(
+            "Recomputed point estimate diverged by >1e-4 from archived Wave-5 report."
+            if point_shifted
+            else (
+                "Point estimate matches archived Wave-5 report within 1e-4; 95% CI bound shift "
+                "exceeding 1e-4 reflects bootstrap resampling PRNG/iteration differences vs "
+                "honua-fire locked seed=20261213 (n_bootstrap=2000)."
+            )
+        ),
+    )
+
+
+def _extract_e1_historical_retro_contrast(
+    results_json: dict[str, Any],
+    *,
+    cohort_name: str,
+    cand_arm: str,
+    comp_arm: str,
+) -> tuple[float, float, float] | None:
+    arch_key = (
+        "forward_in_time_n38"
+        if cohort_name == "forward_n38"
+        else ("forward_in_time_2021_2025_n24" if cohort_name == "forward_2021_2025_n24" else None)
+    )
+    if arch_key is None:
+        return None
+    epc = results_json.get("extra_paired_contrasts", {}).get(arch_key, {})
+    pc = (
+        results_json.get("retrospective", {})
+        .get("retrospective_39fire", {})
+        .get(arch_key, {})
+        .get("paired_contrasts", {})
+    )
+    fwd_key = f"{cand_arm}_vs_{comp_arm}"
+    rev_key = f"{comp_arm}_vs_{cand_arm}"
+    entry = epc.get(fwd_key) or pc.get(fwd_key)
+    sign = 1.0
+    if entry is None and rev_key in pc:
+        entry = pc[rev_key]
+        sign = -1.0
+    if not isinstance(entry, dict) or "incident_auc" not in entry:
+        return None
+    ia = entry["incident_auc"]
+    mean = sign * float(ia["mean"])
+    lo = sign * float(ia["ci95_lo"]) if sign > 0 else sign * float(ia["ci95_hi"])
+    hi = sign * float(ia["ci95_hi"]) if sign > 0 else sign * float(ia["ci95_lo"])
+    return mean, lo, hi
+
+
+def _extract_e1_historical_causal_contrast(
+    causal_json: dict[str, Any],
+    *,
+    day: int,
+    cand_arm: str,
+    comp_arm: str,
+) -> tuple[float, float, float] | None:
+    blk = (
+        causal_json.get("by_cutoff", {})
+        .get(f"day{day}", {})
+        .get("forward_n38_excl_county", {})
+        .get("paired_contrasts", {})
+    )
+    entry = blk.get(f"{cand_arm}_vs_{comp_arm}")
+    if not isinstance(entry, dict) or "incident_auc" not in entry:
+        return None
+    ia = entry["incident_auc"]
+    return float(ia["mean"]), float(ia["ci95_lo"]), float(ia["ci95_hi"])
+
+
+def _extract_e2_historical_proto_a_contrast(
+    results_json: dict[str, Any],
+    *,
+    comp_kind: str,
+) -> tuple[float, float, float] | None:
+    key_map = {
+        "hourly_hrrr_vs_daily_gridmet": "Hourly_HRRR_Base_vs_Daily_Base",
+        "hrrr_plus_goes_vs_hrrr_base": "Hourly_HRRR_GOES_vs_Hourly_HRRR_Base",
+    }
+    ckey = key_map.get(comp_kind)
+    if not ckey:
+        return None
+    entry = (
+        results_json.get("by_hrrr_product", {})
+        .get("f01", {})
+        .get("protocol_a_loeo", {})
+        .get("hgbr", {})
+        .get("contrasts", {})
+        .get(ckey, {})
+        .get("all", {})
+    )
+    if not isinstance(entry, dict) or "delta_rmse_equal_cluster" not in entry:
+        return None
+    ci = entry.get("ci95_delta_rmse_equal_cluster")
+    if not isinstance(ci, list) or len(ci) != 2:
+        return None
+    return float(entry["delta_rmse_equal_cluster"]), float(ci[0]), float(ci[1])
+
+
+def _extract_e4_historical_arm4_vs_arm1(note_text: str) -> tuple[float, float, float] | None:
+    """Parse Arm 4 vs Arm 1 delta AUROC and 95% CI from p3_prefire_gap/prefire_vulnerability_note.md."""
+    for line in note_text.splitlines():
+        if "| **Arm 4** |" not in line:
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) < 4:
+            continue
+        # Column 3 is "Δ vs. Arm 1 [95% CI] (W/L)", e.g. "+0.0053 [−0.0670, +0.0970] (4/4)"
+        delta_cell = cells[3].replace("−", "-")
+        m = re.search(
+            r"([+-]?\d+\.\d+)\s*\[\s*([+-]?\d+\.\d+)\s*,\s*([+-]?\d+\.\d+)\s*\]",
+            delta_cell,
+        )
+        if m:
+            return float(m.group(1)), float(m.group(2)), float(m.group(3))
+    return None
+
+
 # ---------------------------------------------------------------------------
 # E1 packager (8 historical L2 bundles; 4 causal_chips arms remain blocked)
 # ---------------------------------------------------------------------------
@@ -218,9 +375,20 @@ def package_e1_bundles(
     out_dir.mkdir(parents=True, exist_ok=True)
     ts = created_utc or datetime.now(UTC).isoformat()
 
-    w5_data = archive_root / "w5_decisive_tests" / "damage_39fire_forward" / "data"
+    w5_dir = archive_root / "w5_decisive_tests" / "damage_39fire_forward"
+    w5_data = w5_dir / "data"
     pf38 = pd.read_csv(w5_data / "per_fire_forward_n38.csv").sort_values("fire_key").reset_index(drop=True)
     pf24 = pf38[pf38["year"].astype(int) >= 2021].sort_values("fire_key").reset_index(drop=True)
+    e1_hist_results = (
+        json.loads((w5_dir / "results.json").read_text(encoding="utf-8"))
+        if (w5_dir / "results.json").is_file()
+        else {}
+    )
+    e1_causal_hist_results = (
+        json.loads((w5_data / "causal39_forward_results.json").read_text(encoding="utf-8"))
+        if (w5_data / "causal39_forward_results.json").is_file()
+        else {}
+    )
 
     emitted: list[dict[str, Any]] = []
 
@@ -307,6 +475,22 @@ def package_e1_bundles(
         pb = comp_res.bootstrap
         assert pb is not None
         run_id = f"e1-hist-{comp_id.lower().replace('.', '-')}"
+        mme = float(contract.decision.minimum_meaningful_effect)
+        extra_lims: list[str] = [
+            "Retrospective clear-scene imagery has unknown operational acquisition timing; do not interpret as causal operational lead-time performance.",
+        ]
+        if (
+            pb.oriented_ci_low is not None
+            and pb.oriented_effect is not None
+            and pb.oriented_ci_low > 0.0
+            and mme > 0.0
+            and pb.oriented_ci_low <= mme
+        ):
+            extra_lims.append(
+                f"Directional positivity observed (95% CI lower bound {pb.oriented_ci_low:+.4f} > 0, "
+                f"point estimate {pb.oriented_effect:+.4f} AUROC), but the interval does not clear the "
+                f"prespecified practical minimum meaningful effect of +{mme:.4f} AUROC (1 percentage point)."
+            )
         claim = build_claim_record(
             claim_id=comp_res.claim.claim_id,
             run_id=run_id,
@@ -325,19 +509,45 @@ def package_e1_bundles(
             ci_low=pb.oriented_ci_low,
             ci_high=pb.oriented_ci_high,
             primary_rule="directional",
-            decision_threshold=0.0,
+            decision_threshold=mme,
             n_independent_units=pb.n_valid_clusters,
             min_independent_units=contract.inference.minimum_independent_units,
-            extra_limitations=(
-                "Retrospective clear-scene imagery has unknown operational acquisition timing; do not interpret as causal operational lead-time performance.",
-            ),
+            extra_limitations=tuple(extra_lims),
         )
+        retro_discrepancies: list[DiscrepancyRecord] = []
+        hist_vals = _extract_e1_historical_retro_contrast(
+            e1_hist_results,
+            cohort_name=cohort_name,
+            cand_arm=cand_arm,
+            comp_arm=comp_arm,
+        )
+        if (
+            hist_vals is not None
+            and pb.oriented_effect is not None
+            and pb.oriented_ci_low is not None
+            and pb.oriented_ci_high is not None
+        ):
+            disc = _historical_parity_discrepancy(
+                discrepancy_id=f"{comp_id.lower().replace('.', '-')}-hist-parity",
+                claim_id=claim.claim_id,
+                historical_source="w5_decisive_tests/damage_39fire_forward/results.json & damage_39fire_forward_report.md",
+                metric_label="paired mean AUROC diff",
+                hist_mean=hist_vals[0],
+                hist_ci_low=hist_vals[1],
+                hist_ci_high=hist_vals[2],
+                recomp_mean=pb.oriented_effect,
+                recomp_ci_low=pb.oriented_ci_low,
+                recomp_ci_high=pb.oriented_ci_high,
+            )
+            if disc is not None:
+                retro_discrepancies.append(disc)
         claims_doc = build_claims_document(
             run_id=run_id,
             study_id="E1",
             contract_digest=contract.sha256(),
             evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
             claims=[claim],
+            discrepancies=retro_discrepancies,
         )
         slug = comp_id.lower().replace(".", "_")
         bundle_path = out_dir / f"{slug}.firebundle"
@@ -375,6 +585,10 @@ def package_e1_bundles(
                 "wins": comp_res.wins,
                 "losses": comp_res.losses,
                 "ties": comp_res.ties,
+                "minimum_meaningful_effect": mme,
+                "directional_ci_low_gt_zero": bool(
+                    pb.oriented_ci_low is not None and pb.oriented_ci_low > 0.0
+                ),
                 "coverage_summary": (
                     f"n_fires={comp_res.n_fires} | delta_auroc={comp_res.mean_paired_auroc_diff:+.4f} "
                     f"| extra_destroyed_top20={comp_res.additional_destroyed_in_budget:+.1f}"
@@ -464,12 +678,40 @@ def package_e1_bundles(
                 f"Operational causal Day +{day} fixed-count Top-100 ranking kept strictly separate from retrospective top-20% arms.",
             ),
         )
+        causal_discrepancies: list[DiscrepancyRecord] = []
+        hist_causal = _extract_e1_historical_causal_contrast(
+            e1_causal_hist_results,
+            day=day,
+            cand_arm="clay_4x_plus_spectral_py",
+            comp_arm="spectral_linear_py",
+        )
+        if (
+            hist_causal is not None
+            and pb.oriented_effect is not None
+            and pb.oriented_ci_low is not None
+            and pb.oriented_ci_high is not None
+        ):
+            disc = _historical_parity_discrepancy(
+                discrepancy_id=f"{comp_id.lower().replace('.', '-')}-hist-parity",
+                claim_id=claim.claim_id,
+                historical_source="w5_decisive_tests/damage_39fire_forward/data/causal39_forward_results.json & damage_39fire_forward_report.md",
+                metric_label=f"causal Day +{day} paired mean AUROC diff",
+                hist_mean=hist_causal[0],
+                hist_ci_low=hist_causal[1],
+                hist_ci_high=hist_causal[2],
+                recomp_mean=pb.oriented_effect,
+                recomp_ci_low=pb.oriented_ci_low,
+                recomp_ci_high=pb.oriented_ci_high,
+            )
+            if disc is not None:
+                causal_discrepancies.append(disc)
         claims_doc = build_claims_document(
             run_id=run_id,
             study_id="E1",
             contract_digest=contract.sha256(),
             evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
             claims=[claim],
+            discrepancies=causal_discrepancies,
         )
         rel_inputs = (
             day_rel,
@@ -563,6 +805,11 @@ def package_e2_bundles(
     audit_rel = "w2_coastal_thermal/data/collection_audit.json"
 
     loeo_df = pd.read_csv(archive_root / loeo_rel)
+    e2_hist_results = (
+        json.loads((archive_root / results_rel).read_text(encoding="utf-8"))
+        if (archive_root / results_rel).is_file()
+        else {}
+    )
     ep_ids = sorted(loeo_df["episode_id"].astype(str).unique().tolist())
     y_all = loeo_df["dfmc_10h_pct"].to_numpy(dtype=np.float64)
     ep_arr = loeo_df["episode_id"].astype(str).to_numpy()
@@ -678,12 +925,35 @@ def package_e2_bundles(
                 "Primary contract evaluates strictly causal HRRR f01 HGBR equal-episode RMSE; f00 analysis, Ridge, pooled, coastal subset, and PPEC1 sensitivity are recorded separately in metrics.json.",
             ),
         )
+        proto_a_discrepancies: list[DiscrepancyRecord] = []
+        hist_e2 = _extract_e2_historical_proto_a_contrast(e2_hist_results, comp_kind=comp_kind)
+        if (
+            hist_e2 is not None
+            and pb.native_diff is not None
+            and pb.native_ci_low is not None
+            and pb.native_ci_high is not None
+        ):
+            disc = _historical_parity_discrepancy(
+                discrepancy_id=f"{comp_id.lower().replace('.', '-')}-hist-parity",
+                claim_id=claim.claim_id,
+                historical_source="w5_decisive_tests/dfmc_hourly_weather/results.json & dfmc_hourly_weather_report.md",
+                metric_label="equal-episode delta RMSE (pp)",
+                hist_mean=hist_e2[0],
+                hist_ci_low=hist_e2[1],
+                hist_ci_high=hist_e2[2],
+                recomp_mean=pb.native_diff,
+                recomp_ci_low=pb.native_ci_low,
+                recomp_ci_high=pb.native_ci_high,
+            )
+            if disc is not None:
+                proto_a_discrepancies.append(disc)
         claims_doc = build_claims_document(
             run_id=run_id,
             study_id="E2",
             contract_digest=contract.sha256(),
             evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
             claims=[claim],
+            discrepancies=proto_a_discrepancies,
         )
         metrics_payload: dict[str, Any] = {
             "paired_bootstrap": pb.model_dump(mode="json"),
@@ -1189,12 +1459,37 @@ def package_e4_bundles(
         min_independent_units=contract.inference.minimum_independent_units,
         extra_limitations=tuple(report.caveats),
     )
+    e4_discrepancies: list[DiscrepancyRecord] = []
+    e4_note_path = archive_root / "p3_prefire_gap" / "prefire_vulnerability_note.md"
+    if e4_note_path.is_file():
+        hist_e4 = _extract_e4_historical_arm4_vs_arm1(e4_note_path.read_text(encoding="utf-8"))
+        if (
+            hist_e4 is not None
+            and pb.oriented_effect is not None
+            and pb.oriented_ci_low is not None
+            and pb.oriented_ci_high is not None
+        ):
+            disc = _historical_parity_discrepancy(
+                discrepancy_id="e4-prefire-canopy-3dep-vs-geometry-hist-parity",
+                claim_id=claim.claim_id,
+                historical_source="p3_prefire_gap/prefire_vulnerability_note.md (Sec 3.1 Arm 4 vs Arm 1)",
+                metric_label="new-fold paired mean AUROC diff",
+                hist_mean=hist_e4[0],
+                hist_ci_low=hist_e4[1],
+                hist_ci_high=hist_e4[2],
+                recomp_mean=pb.oriented_effect,
+                recomp_ci_low=pb.oriented_ci_low,
+                recomp_ci_high=pb.oriented_ci_high,
+            )
+            if disc is not None:
+                e4_discrepancies.append(disc)
     claims_doc = build_claims_document(
         run_id=run_id,
         study_id="E4",
         contract_digest=contract.sha256(),
         evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
         claims=[claim],
+        discrepancies=e4_discrepancies,
     )
     bundle_path = out_dir / "e4_prefire_geometry_edge_canopy.firebundle"
     create_firebundle(
@@ -1718,13 +2013,13 @@ def package_e6_bundles(
         population=PopulationContract(
             task="fire_spread_physics",
             endpoint="behave_ros_and_4cardinal_rotation_symmetry",
-            label_version="usfs_behaveplus_anderson1982_sb2005_v1",
+            label_version="usfs_anderson1982_int122_table_v1",
             ordered_unit_ids=case_ids,
             truth_hash=ref_truth_hash,
             eligible_roster=case_ids,
             exclusions={},
-            missing_data_rules="all_6_independent_fuel_models_evaluated",
-            coverage_policy="100pct_pinned_reference_cases",
+            missing_data_rules="all_6_published_int122_fuel_models_evaluated",
+            coverage_policy="100pct_published_int122_reference_cases",
         ),
         time_and_geography=TimeAndGeographyContract(
             scenario="independent_behave_golden_and_rotation_symmetry",
@@ -1733,16 +2028,21 @@ def package_e6_bundles(
             horizon="static_point_and_360s_symmetric_grid",
             product_vintage="pyrothermel_usfs_behave_cpp_and_2d_upwind",
             availability_mode=AvailabilityMode.ARCHIVE_VERIFIED,
-            folds="6_independent_fuel_models_plus_4cardinal_rotations",
+            folds="6_published_anderson1982_int122_models_plus_4cardinal_rotations",
             incident_groups=case_ids,
             spatial_buffers="synthetic_symmetric_51x51_grid",
         ),
         decision=DecisionContract(
             comparator_id=str(ref_planned["comparator"]),
-            comparator_version="anderson1982_sb2005_d2l2_5mph",
-            operating_budget="deterministic_reference_tolerance_2pct",
+            comparator_version="anderson1982_int122_8pct_dead_100pct_live_5mph",
+            operating_budget="published_int122_table_per_case_tolerance_and_15pct_mean_margin",
             tie_rule="deterministic_case_id_order",
-            thresholds={"ros_rel_tol": 0.02, "flame_length_rel_tol": 0.02, "min_rotation_iou": 1.0},
+            thresholds={
+                "max_case_ros_rel_tol": 0.22,
+                "max_case_flame_length_rel_tol": 0.08,
+                "mean_ros_equivalence_margin": 0.15,
+                "min_rotation_iou": 1.0,
+            },
             minimum_meaningful_effect=0.0,
         ),
         inference=InferenceContract(
@@ -1755,7 +2055,7 @@ def package_e6_bundles(
             seed=20261213,
             interval_method="paired_cluster_bootstrap",
             test_family="equivalence",
-            equivalence_margin=0.02,
+            equivalence_margin=0.15,
             minimum_independent_units=5,
         ),
         validity=ValidityContract(
@@ -1776,7 +2076,7 @@ def package_e6_bundles(
             family=CheckFamily.G1_INPUTS,
             status=CheckStatus.PASS,
             severity=CheckSeverity.REQUIRED,
-            reason="Explicit pint SI/USFS unit conversions verified over 6 USFS Anderson (1982) / Scott & Burgan (2005) fuel models.",
+            reason="Explicit pint SI/USFS unit conversions verified over 6 published USDA FS Anderson (1982, GTR INT-122) fuel models at 5 mi/h midflame wind, 8% dead, 100% live moisture.",
         ),
         golden.to_check_result("g2_physics_behave_golden"),
         rotation.to_check_result("g2_physics_wind_rotation_symmetry"),
@@ -1810,7 +2110,7 @@ def package_e6_bundles(
         ci_low=pb_ref.oriented_ci_low,
         ci_high=pb_ref.oriented_ci_high,
         primary_rule="equivalence",
-        equivalence_margin=0.02,
+        equivalence_margin=0.15,
         n_independent_units=pb_ref.n_valid_clusters,
         min_independent_units=5,
         extra_limitations=tuple(ref_suite.caveats),
