@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+*.egg-info/
+
+# Local evaluation ledgers and transient artifacts (keep runs/inventory.json trackable if desired, ignore scratch outputs)
+.honua_fire_ledger.jsonl
+*.firebundle.tmp
+*.tmp
+.DS_Store
+
+# Disallow accidental binary/raw raster dumps or pickle files
+*.tif
+*.tiff
+*.grib2
+*.nc
+*.pkl
+*.pickle
+*.joblib
