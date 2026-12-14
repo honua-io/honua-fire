@@ -329,7 +329,7 @@ def _extract_distribution_license(dist: Any) -> tuple[str, str | None, str]:
 
 
 def _match_bundled_files(files_pattern: str, all_files: Sequence[str]) -> list[str]:
-    """Match a notice file glob (e.g. scipy.libs/libquadmath*.so) against installed wheel files."""
+    """Match a notice file glob (e.g. scipy.libs/libquadmath*.so or libgeos-*.so.*) against wheel files."""
     if not files_pattern:
         return []
     matched: list[str] = []
@@ -337,8 +337,10 @@ def _match_bundled_files(files_pattern: str, all_files: Sequence[str]) -> list[s
         pat = raw_pat.strip()
         if not pat:
             continue
+        match_basename = "/" not in pat
         for rel in all_files:
-            if fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(rel, f"{pat}*"):
+            candidate = rel.rsplit("/", 1)[-1] if match_basename else rel
+            if fnmatch.fnmatch(candidate, pat) or fnmatch.fnmatch(candidate, f"{pat}*"):
                 if rel not in matched:
                     matched.append(rel)
     return sorted(matched)
@@ -365,27 +367,31 @@ def _finalize_bundled_stanza(
     *,
     notice_file: str,
     all_files: Sequence[str],
-) -> dict[str, Any] | None:
-    """Convert one parsed bundled-component stanza into a finding if non-permissive."""
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Convert one parsed bundled-component stanza into (non_permissive_finding_or_none, matched_files)."""
     component = str(stanza.get("component") or "").strip()
     files_pat = str(stanza.get("files_pattern") or "").strip()
     lic = str(stanza.get("license") or "").strip()
     line_num = int(stanza.get("license_line") or stanza.get("line") or 1)
     if not lic and files_pat:
         lic = _infer_body_copyleft_license(stanza.get("body_lines", [])) or ""
+    matched_files = _match_bundled_files(files_pat, all_files) if (files_pat and lic) else []
     if not lic or is_permissive_open_license(lic):
-        return None
+        return None, matched_files
     if not component and not files_pat and not _contains_forbidden_license(lic):
-        return None
-    return {
-        "component": component or files_pat or "bundled_component",
-        "files_pattern": files_pat,
-        "matched_files": _match_bundled_files(files_pat, all_files),
-        "license": lic,
-        "notice_file": notice_file,
-        "line": line_num,
-        "permissive": False,
-    }
+        return None, matched_files
+    return (
+        {
+            "component": component or files_pat or "bundled_component",
+            "files_pattern": files_pat,
+            "matched_files": matched_files,
+            "license": lic,
+            "notice_file": notice_file,
+            "line": line_num,
+            "permissive": False,
+        },
+        matched_files,
+    )
 
 
 def _new_stanza(*, component: str = "", files_pattern: str = "", lic: str = "", line: int) -> dict[str, Any]:
@@ -427,6 +433,37 @@ def _apply_stanza_line(
     return None, current
 
 
+def _parse_bundled_component_notice(
+    text: str,
+    *,
+    notice_file: str,
+    all_files: Sequence[str],
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """Parse DEP-5 / auditwheel-style stanzas, returning (non_permissive_findings, attributed_files)."""
+    findings: list[dict[str, Any]] = []
+    attributed: set[str] = set()
+    current: dict[str, Any] | None = None
+
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        completed, current = _apply_stanza_line(raw_line.strip(), lineno, current)
+        if completed is not None:
+            item, matched = _finalize_bundled_stanza(
+                completed, notice_file=notice_file, all_files=all_files
+            )
+            attributed.update(matched)
+            if item is not None:
+                findings.append(item)
+
+    if current is not None:
+        item, matched = _finalize_bundled_stanza(
+            current, notice_file=notice_file, all_files=all_files
+        )
+        attributed.update(matched)
+        if item is not None:
+            findings.append(item)
+    return findings, attributed
+
+
 def _parse_bundled_component_stanzas(
     text: str,
     *,
@@ -434,20 +471,9 @@ def _parse_bundled_component_stanzas(
     all_files: Sequence[str],
 ) -> list[dict[str, Any]]:
     """Parse DEP-5 / auditwheel-style Name:/Files:/License: bundled component notices."""
-    findings: list[dict[str, Any]] = []
-    current: dict[str, Any] | None = None
-
-    for lineno, raw_line in enumerate(text.splitlines(), start=1):
-        completed, current = _apply_stanza_line(raw_line.strip(), lineno, current)
-        if completed is not None:
-            item = _finalize_bundled_stanza(completed, notice_file=notice_file, all_files=all_files)
-            if item is not None:
-                findings.append(item)
-
-    if current is not None:
-        item = _finalize_bundled_stanza(current, notice_file=notice_file, all_files=all_files)
-        if item is not None:
-            findings.append(item)
+    findings, _ = _parse_bundled_component_notice(
+        text, notice_file=notice_file, all_files=all_files
+    )
     return findings
 
 
@@ -480,13 +506,15 @@ def _inspect_notice_file(
     file_entry: Any,
     rel: str,
     all_files: Sequence[str],
-) -> list[dict[str, Any]]:
-    """Inspect a single dist-info license/notice file for non-permissive bundled components."""
+) -> tuple[bool, list[dict[str, Any]], set[str]]:
+    """Inspect a single dist-info license/notice file; returns (readable, findings, attributed_files)."""
     text = _read_dist_file_text(file_entry)
-    found = (
-        _parse_bundled_component_stanzas(text, notice_file=rel, all_files=all_files)
-        if text
-        else []
+    if text is None:
+        return False, [], set()
+    found, attributed = (
+        _parse_bundled_component_notice(text, notice_file=rel, all_files=all_files)
+        if text.strip()
+        else ([], set())
     )
     basename = rel.rsplit("/", 1)[-1]
     if not found and _COPYLEFT_FILENAME_RE.search(basename):
@@ -501,7 +529,27 @@ def _inspect_notice_file(
                 "permissive": False,
             }
         )
-    return found
+    return True, found, attributed
+
+
+def _resolve_component_inventory_reason(
+    *,
+    has_file_inventory: bool,
+    unreadable_notice_files: Sequence[str],
+    unattributed_shared_libs: Sequence[str],
+    readable_notice_files: int,
+    has_multiline_meta_license: bool,
+) -> str | None:
+    """Return missing/incomplete inventory reason, or None when coverage is complete."""
+    if not has_file_inventory:
+        return "missing_file_inventory"
+    if unreadable_notice_files:
+        return "unreadable_notice_files:" + ",".join(sorted(unreadable_notice_files))
+    if unattributed_shared_libs:
+        return "unattributed_bundled_shared_libraries:" + ",".join(sorted(unattributed_shared_libs))
+    if readable_notice_files == 0 and not has_multiline_meta_license:
+        return "missing_component_notice"
+    return None
 
 
 def inspect_bundled_wheel_components(dist: Any) -> dict[str, Any]:
@@ -510,7 +558,9 @@ def inspect_bundled_wheel_components(dist: Any) -> dict[str, Any]:
     Surfaces non-permissive or copyleft/LGPL bundled components (e.g. ``scipy.libs/libquadmath*.so``
     declared as ``LGPL-2.1-or-later`` inside ``scipy-*.dist-info/LICENSE.txt``) so callers can
     distinguish package-label compliance (``metadata_ok``) from bundled-component compliance
-    (``bundled_components_ok``). Makes no legal determination.
+    (``bundled_components_ok``). Missing or incomplete artifact/notice inventories are reported
+    as unknown (``bundled_components_checked=False``, ``bundled_components_ok=None``) rather than
+    passing silently. Makes no legal determination.
     """
     if isinstance(dist, tuple):
         return {
@@ -518,40 +568,71 @@ def inspect_bundled_wheel_components(dist: Any) -> dict[str, Any]:
             "bundled_components_ok": None,
             "bundled_shared_libraries": [],
             "bundled_component_findings": [],
+            "unattributed_shared_libraries": [],
+            "inventory_missing_reason": "tuple_metadata_only_no_file_inventory",
         }
 
-    raw_files = list(getattr(dist, "files", None) or [])
+    raw_files_attr = getattr(dist, "files", None)
+    raw_files = list(raw_files_attr) if raw_files_attr is not None else []
     all_files = [str(f).replace("\\", "/") for f in raw_files]
     bundled_shared_libs = sorted(f for f in all_files if _SHARED_LIB_RE.search(f))
 
     findings: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str, str]] = set()
-    inspected_notice_files = 0
+    attributed_files: set[str] = set()
+    readable_notice_files = 0
+    unreadable_notice_files: list[str] = []
 
     for f_entry, rel in zip(raw_files, all_files, strict=False):
         if _DIST_INFO_NOTICE_RE.search(rel):
-            inspected_notice_files += 1
-            _append_unique_findings(findings, seen_keys, _inspect_notice_file(f_entry, rel, all_files))
+            readable, found, matched = _inspect_notice_file(f_entry, rel, all_files)
+            if not readable:
+                unreadable_notice_files.append(rel)
+            else:
+                readable_notice_files += 1
+                attributed_files.update(matched)
+                _append_unique_findings(findings, seen_keys, found)
 
     meta = getattr(dist, "metadata", None)
     raw_lic = meta.get("License") if meta is not None else None
-    if raw_lic and "\n" in str(raw_lic):
-        _append_unique_findings(
-            findings,
-            seen_keys,
-            _parse_bundled_component_stanzas(
-                str(raw_lic),
-                notice_file="METADATA:License",
-                all_files=all_files,
-            ),
+    has_multiline_meta_license = bool(raw_lic and "\n" in str(raw_lic))
+    if has_multiline_meta_license:
+        meta_found, meta_matched = _parse_bundled_component_notice(
+            str(raw_lic),
+            notice_file="METADATA:License",
+            all_files=all_files,
         )
+        attributed_files.update(meta_matched)
+        _append_unique_findings(findings, seen_keys, meta_found)
 
-    checked = bool(raw_files) or inspected_notice_files > 0 or (meta is not None)
+    unattributed_shared_libs = sorted(
+        f for f in bundled_shared_libs if f not in attributed_files
+    )
+    missing_reason = _resolve_component_inventory_reason(
+        has_file_inventory=bool(raw_files),
+        unreadable_notice_files=unreadable_notice_files,
+        unattributed_shared_libs=unattributed_shared_libs,
+        readable_notice_files=readable_notice_files,
+        has_multiline_meta_license=has_multiline_meta_license,
+    )
+
+    if missing_reason is not None:
+        return {
+            "bundled_components_checked": False,
+            "bundled_components_ok": False if findings else None,
+            "bundled_shared_libraries": bundled_shared_libs,
+            "bundled_component_findings": findings,
+            "unattributed_shared_libraries": unattributed_shared_libs,
+            "inventory_missing_reason": missing_reason,
+        }
+
     return {
-        "bundled_components_checked": checked,
-        "bundled_components_ok": (len(findings) == 0) if checked else None,
+        "bundled_components_checked": True,
+        "bundled_components_ok": len(findings) == 0,
         "bundled_shared_libraries": bundled_shared_libs,
         "bundled_component_findings": findings,
+        "unattributed_shared_libraries": [],
+        "inventory_missing_reason": None,
     }
 
 
@@ -569,7 +650,8 @@ def assert_software_licenses(
 
     Raises ``LicenseViolationError`` on any blocked package or disallowed/unknown package metadata
     license. When ``strict_bundled_components=True``, also raises ``LicenseViolationError`` if any
-    inspected wheel bundles non-permissive/copyleft components (e.g. LGPL/GPL shared libraries).
+    inspected wheel bundles non-permissive/copyleft components (e.g. LGPL/GPL shared libraries)
+    OR lacks a complete, checkable component inventory/notice (fails closed on unknown coverage).
     """
     blocked_norm = {_normalize_pkg_name(pkg) for pkg in blocked_packages}
     target_dists = (
@@ -598,17 +680,32 @@ def assert_software_licenses(
             continue
 
         bundled = inspect_bundled_wheel_components(dist)
-        if strict_bundled_components and bundled["bundled_components_ok"] is False:
-            finding_desc = "; ".join(
-                f"{f['component']} ({f['license']})" for f in bundled["bundled_component_findings"]
-            )
-            violations.append(
-                f"Package '{name}' has permissive metadata ({canonical}) but bundles non-permissive components: {finding_desc}"
-            )
-            continue
+        if strict_bundled_components:
+            if bundled["bundled_components_ok"] is False:
+                finding_desc = "; ".join(
+                    f"{f['component']} ({f['license']})"
+                    for f in bundled["bundled_component_findings"]
+                )
+                violations.append(
+                    f"Package '{name}' has permissive metadata ({canonical}) but bundles non-permissive components: {finding_desc}"
+                )
+                continue
+            if (
+                not bundled["bundled_components_checked"]
+                or bundled["bundled_components_ok"] is not True
+            ):
+                reason = bundled.get("inventory_missing_reason") or "missing_component_inventory"
+                violations.append(
+                    f"Package '{name}' has permissive metadata ({canonical}) but bundled component inventory/notice is missing or incomplete ({reason}); strict mode fails closed."
+                )
+                continue
 
         if not bundled["bundled_components_checked"]:
-            scope = "metadata_only_uninspected"
+            scope = (
+                "metadata_permissive_bundled_component_findings"
+                if bundled["bundled_components_ok"] is False
+                else "metadata_only_component_inventory_missing"
+            )
         elif bundled["bundled_components_ok"]:
             scope = "metadata_and_bundled_components_permissive"
         else:
@@ -625,6 +722,8 @@ def assert_software_licenses(
                 "bundled_components_ok": bundled["bundled_components_ok"],
                 "bundled_shared_libraries": bundled["bundled_shared_libraries"],
                 "bundled_component_findings": bundled["bundled_component_findings"],
+                "unattributed_shared_libraries": bundled["unattributed_shared_libraries"],
+                "inventory_missing_reason": bundled["inventory_missing_reason"],
                 "compliance_scope": scope,
             }
         )
@@ -651,19 +750,29 @@ def audit_software_licenses(
     )
     bundled_findings: list[dict[str, Any]] = []
     pkgs_with_findings: list[str] = []
+    pkgs_missing_inventory: list[str] = []
     n_checked = 0
     for row in rows:
         if row["bundled_components_checked"]:
             n_checked += 1
+        else:
+            pkgs_missing_inventory.append(str(row["package"]))
         if row["bundled_component_findings"]:
             pkgs_with_findings.append(str(row["package"]))
             for finding in row["bundled_component_findings"]:
                 bundled_findings.append({"package": row["package"], **finding})
+    all_bundled_ok = (
+        len(rows) > 0
+        and len(bundled_findings) == 0
+        and n_checked == len(rows)
+        and all(row["bundled_components_ok"] is True for row in rows)
+    )
     return {
         "metadata_ok": True,
-        "bundled_components_ok": len(bundled_findings) == 0 and n_checked == len(rows),
+        "bundled_components_ok": all_bundled_ok,
         "n_packages": len(rows),
         "n_packages_checked_for_bundled_components": n_checked,
+        "packages_missing_component_inventory": sorted(pkgs_missing_inventory),
         "packages_with_bundled_findings": sorted(pkgs_with_findings),
         "bundled_component_findings": bundled_findings,
         "packages": rows,

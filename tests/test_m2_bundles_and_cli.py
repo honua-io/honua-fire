@@ -252,7 +252,7 @@ def test_compare_accepts_identical_contracts_and_refuses_mismatch_with_diffs(
         run_id="mut-run",
         study_id="E5",
         contract_digest=mut_contract.sha256(),
-        evidence_level=EvidenceLevel.L3_MODEL_REPLAY,
+        evidence_level=EvidenceLevel.L1_INTEGRITY,
         study_status=StudyStatus.EXPLORATORY,
         availability_mode=AvailabilityMode.ARCHIVE_VERIFIED,
         candidate_name="clean_nested_lofo",
@@ -270,7 +270,7 @@ def test_compare_accepts_identical_contracts_and_refuses_mismatch_with_diffs(
         run_id="mut-run",
         study_id="E5",
         contract_digest=mut_contract.sha256(),
-        evidence_level=EvidenceLevel.L3_MODEL_REPLAY,
+        evidence_level=EvidenceLevel.L1_INTEGRITY,
         claims=[mut_claim],
     )
     mut_bundle = create_firebundle(
@@ -278,10 +278,10 @@ def test_compare_accepts_identical_contracts_and_refuses_mismatch_with_diffs(
         contract=mut_contract,
         run_id="mut-run",
         comparison_id="E5.mosquito.conformal_leakage_canary",
-        adapter_id="tabular_archived_predictions_l2",
-        adapter_stages=("score", "decide"),
-        omitted_stages=("fit", "calibrate", "predict"),
-        evidence_level=EvidenceLevel.L3_MODEL_REPLAY,
+        adapter_id="historical_results_json_l1",
+        adapter_stages=("integrity_verify", "historical_summary_audit"),
+        omitted_stages=("fit", "calibrate", "predict", "score", "decide"),
+        evidence_level=EvidenceLevel.L1_INTEGRITY,
         folds={"protocol": "outer"},
         metrics={"coverage_summary": "n=10"},
         checks=[
@@ -649,6 +649,11 @@ def test_forecast_no_truth_bundle_and_replay_divergence_exit_codes(tmp_path: Pat
     meta = read_firebundle_metadata(DEMO_BUNDLE)
     nt_contract_dict = dict(meta["contract"])
     nt_contract_dict["study_id"] = "M5"
+    nt_contract_dict["decision"] = dict(
+        nt_contract_dict["decision"],
+        comparator_id="uniform_collar",
+        candidate_id="gfs_rothermel",
+    )
     nt_contract_dict["time_and_geography"] = dict(
         nt_contract_dict["time_and_geography"],
         availability_mode=AvailabilityMode.MODELLED_LATENCY.value,
@@ -657,6 +662,7 @@ def test_forecast_no_truth_bundle_and_replay_divergence_exit_codes(tmp_path: Pat
         nt_contract_dict["validity"],
         required_checks=["g1"],
     )
+    nt_contract_dict["candidate_features"] = {"candidate_id": "gfs_rothermel"}
     contract = EvaluationContract.model_validate(nt_contract_dict)
     no_truth_claim = build_claim_record(
         claim_id="maui.prospective.spread",
@@ -736,13 +742,26 @@ def test_forecast_no_truth_bundle_and_replay_divergence_exit_codes(tmp_path: Pat
 
 def test_paired_bootstrap_bundle_verification_and_cached_inputs_path_guard(tmp_path: Path) -> None:
     meta = read_firebundle_metadata(DEMO_BUNDLE)
+    clusters = ["fire_1", "fire_2", "fire_3", "fire_4", "fire_5", "fire_6"]
     contract_dict = dict(meta["contract"])
     contract_dict["study_id"] = "E1"
+    contract_dict["population"] = dict(
+        contract_dict["population"],
+        ordered_unit_ids=clusters,
+        unit_id_digest=None,
+    )
+    contract_dict["decision"] = dict(
+        contract_dict["decision"],
+        comparator_id="hgbc_7band",
+        candidate_id="clay_4x",
+    )
     contract_dict["inference"] = dict(
         contract_dict["inference"],
         metric_version="per_fire_auroc",
         units="auroc",
         direction="higher_is_better",
+        alpha=0.05,
+        n_bootstrap=500,
         seed=42,
         minimum_independent_units=5,
     )
@@ -750,9 +769,9 @@ def test_paired_bootstrap_bundle_verification_and_cached_inputs_path_guard(tmp_p
         contract_dict["validity"],
         required_checks=["g1"],
     )
+    contract_dict["candidate_features"] = {"candidate_id": "clay_4x"}
     contract = EvaluationContract.model_validate(contract_dict)
 
-    clusters = ["fire_1", "fire_2", "fire_3", "fire_4", "fire_5", "fire_6"]
     cand = [0.95, 0.92, 0.96, 0.91, 0.94, 0.93]
     base = [0.93, 0.91, 0.94, 0.90, 0.92, 0.91]
     pb = paired_cluster_bootstrap_equal(
@@ -967,6 +986,18 @@ def test_l2_replay_requires_metric_inputs_and_catches_rank_perturbation(tmp_path
     l2_contract = base_contract.model_copy(
         update={
             "study_id": "E1",
+            "population": base_contract.population.model_copy(
+                update={
+                    "ordered_unit_ids": ("u1", "u2", "u3", "u4"),
+                    "unit_id_digest": None,
+                }
+            ),
+            "decision": base_contract.decision.model_copy(
+                update={
+                    "comparator_id": "base",
+                    "candidate_id": "cand",
+                }
+            ),
             "inference": base_contract.inference.model_copy(
                 update={
                     "metric_version": "binary_auroc",
@@ -982,8 +1013,10 @@ def test_l2_replay_requires_metric_inputs_and_catches_rank_perturbation(tmp_path
                     "required_evidence_level": EvidenceLevel.L2_METRIC_REPLAY,
                 }
             ),
+            "candidate_features": {"candidate_id": "cand"},
         }
     )
+    l2_contract = EvaluationContract.model_validate(l2_contract.model_dump())
 
     # 1. Incomplete aligned_rows.csv (unit_id, score, decision only) -> MUST withhold L2!
     weak_rows = pd.DataFrame(
@@ -1195,8 +1228,8 @@ def test_markdown_tables_escape_pipes_and_preserve_exact_column_counts() -> None
         what_this_does_not_show=("Exploratory only.",),
     )
     md = rep.to_markdown()
-    assert "INTACT / L1 DIGEST & CLAIM-RULE ONLY (no aligned rows)" in md
-    assert "INTACT / L2 ALIGNED METRIC/CI MATCHED" in md
+    assert "INTACT / VERIFIER L1 DIGEST & CLAIM-RULE ONLY (no aligned rows)" in md
+    assert "INTACT / VERIFIER L2 ALIGNED METRIC/CI MATCHED" in md
 
     # Verify EVERY rendered Markdown table has exact consistent column count across header, separator & data rows.
     lines = md.splitlines()
@@ -1214,4 +1247,336 @@ def test_markdown_tables_escape_pipes_and_preserve_exact_column_counts() -> None
         else:
             idx += 1
     assert table_count == 4
+
+
+def test_astra_recheck_findings_1_3_4_6_12_unified_verification(tmp_path: Path) -> None:
+    """Regress Astra Re-Check Findings 1, 3, 4, 6 (bundles), and 12 across verify/replay/compare/honua_gp."""
+    from honua_fire.claims import format_ci_label
+    from honua_fire.interfaces.honua_gp import run_core_compare, run_core_replay, run_core_verify
+
+    # Finding 3: Dynamic CI label derives percentage from alpha (never hardcoding 95% CI).
+    assert format_ci_label(0.05) == "95% CI"
+    assert format_ci_label(0.20) == "80% CI"
+    assert format_ci_label(0.10) == "90% CI"
+
+    # Build a clean paired-cluster bundle for regression probes.
+    meta = read_firebundle_metadata(DEMO_BUNDLE)
+    base_contract = EvaluationContract.model_validate(meta["contract"])
+    clusters = [f"fire_{i}" for i in range(6)]
+    cand = [0.85, 0.84, 0.86, 0.83, 0.87, 0.85]
+    base = [0.845, 0.835, 0.855, 0.825, 0.865, 0.845]
+    contract = EvaluationContract.model_validate(
+        {
+            **base_contract.model_dump(mode="json"),
+            "study_id": "E1",
+            "population": {
+                **base_contract.population.model_dump(mode="json"),
+                "ordered_unit_ids": clusters,
+                "unit_id_digest": None,
+            },
+            "decision": {
+                **base_contract.decision.model_dump(mode="json"),
+                "comparator_id": "hgbc_boa_7band",
+                "candidate_id": "clay_4x_plus_spectral",
+                "comparator_aliases": ["hgbc_alias"],
+                "minimum_meaningful_effect": 0.01,
+            },
+            "inference": {
+                **base_contract.inference.model_dump(mode="json"),
+                "metric_version": "mean_incident_auroc",
+                "units": "auroc",
+                "direction": "higher_is_better",
+                "aggregation": "equal_incident_mean",
+                "alpha": 0.05,
+                "n_bootstrap": 400,
+                "seed": 42,
+                "minimum_independent_units": 5,
+            },
+            "validity": {
+                **base_contract.validity.model_dump(mode="json"),
+                "required_checks": ["g1"],
+                "required_evidence_level": "L2_METRIC_REPLAY",
+            },
+            "candidate_features": {"candidate_id": "clay_4x_plus_spectral"},
+        }
+    )
+    # Alpha, n_bootstrap, seed, and candidate_id MUST affect contract.sha256().
+    c_alpha20 = contract.model_copy(update={"inference": contract.inference.model_copy(update={"alpha": 0.20})})
+    c_nboot = contract.model_copy(update={"inference": contract.inference.model_copy(update={"n_bootstrap": 2000})})
+    c_seed = contract.model_copy(update={"inference": contract.inference.model_copy(update={"seed": 123})})
+    assert len({contract.sha256(), c_alpha20.sha256(), c_nboot.sha256(), c_seed.sha256()}) == 4
+
+    pb = paired_cluster_bootstrap_equal(
+        cluster_ids=clusters,
+        candidate_values=cand,
+        baseline_values=base,
+        metric_name="mean_incident_auroc",
+        units="auroc",
+        higher_is_better=True,
+        alpha=0.05,
+        n_bootstrap=400,
+        seed=42,
+    )
+    aligned = pd.DataFrame(
+        {"unit_id": clusters, "cluster_id": clusters, "candidate_value": cand, "baseline_value": base}
+    )
+
+    def _emit(
+        name: str,
+        *,
+        claim_kw: dict[str, object] | None = None,
+        metrics_override: dict[str, object] | None = None,
+        rows: pd.DataFrame | None = aligned,
+        evidence_level: EvidenceLevel = EvidenceLevel.L2_METRIC_REPLAY,
+        use_contract: EvaluationContract = contract,
+    ) -> Path:
+        ckw: dict[str, object] = {
+            "claim_id": "e1.recheck",
+            "run_id": name,
+            "study_id": "E1",
+            "contract_digest": use_contract.sha256(),
+            "evidence_level": evidence_level,
+            "study_status": StudyStatus.EXPLORATORY,
+            "availability_mode": use_contract.time_and_geography.availability_mode,
+            "candidate_name": "clay_4x_plus_spectral",
+            "baseline_name": "hgbc_boa_7band",
+            "metric_name": "mean_incident_auroc",
+            "metric_units": "auroc",
+            "metric_direction": use_contract.inference.direction,
+            "alpha": use_contract.inference.alpha,
+            "required_checks": {"g1": CheckStatus.PASS},
+            "oriented_effect": pb.oriented_effect,
+            "ci_low": pb.oriented_ci_low,
+            "ci_high": pb.oriented_ci_high,
+            "n_independent_units": len(clusters),
+            **decision_kwargs_from_contract(use_contract),
+        }
+        if claim_kw:
+            ckw.update(claim_kw)
+        cl = build_claim_record(**ckw)  # type: ignore[arg-type]
+        return create_firebundle(
+            tmp_path / f"{name}.firebundle",
+            contract=use_contract,
+            run_id=name,
+            comparison_id="E1.recheck",
+            adapter_id="tabular_archived_predictions_l2",
+            adapter_stages=("score", "decide"),
+            omitted_stages=("fit", "calibrate", "predict"),
+            evidence_level=evidence_level,
+            folds={"n": len(clusters)},
+            metrics=(
+                {"paired_bootstrap": pb.model_dump(mode="json")}
+                if metrics_override is None
+                else metrics_override
+            ),
+            checks=[CheckResult(check_id="g1", family=CheckFamily.G1_INPUTS, status=CheckStatus.PASS)],
+            claims_doc=build_claims_document(
+                run_id=name,
+                study_id="E1",
+                contract_digest=use_contract.sha256(),
+                evidence_level=evidence_level,
+                claims=[cl],
+            ),
+            aligned_rows=rows,
+            seeds={"bootstrap": use_contract.inference.seed},
+        )
+
+    # Finding 1a: Threshold regression (0.0 vs 0.01) -> verify, replay, honua_gp ALL reject!
+    mme_bad = _emit("mme_bad", claim_kw={"decision_threshold": 0.0})
+    ver_mme = verify_firebundle(mme_bad)
+    rep_mme = replay_firebundle(mme_bad, mode="archived-predictions", receipt_out=tmp_path / "mme_rec.json")
+    gp_ver = run_core_verify(bundle_path=mme_bad)
+    gp_rep = run_core_replay(bundle_path=mme_bad, mode="archived-predictions", receipt_out=tmp_path / "gp_rec.json")
+    assert ver_mme.ok is False and ver_mme.recomputation_status == "DIVERGED"
+    assert rep_mme.matched is False and rep_mme.verification_ok is False and rep_mme.recomputation_status == "DIVERGED"
+    assert rep_mme.achieved_evidence_level == EvidenceLevel.L1_INTEGRITY
+    assert gp_ver["ok"] is False and gp_ver["claim_state"] == "INVALID_EVALUATION"
+    assert gp_rep["ok"] is False and gp_rep["claim_state"] == "INVALID_EVALUATION" and gp_rep["status"] == "diverged"
+    assert gp_rep["claim_text"].startswith("INVALID_EVALUATION:")
+    assert "lies wholly above" not in gp_rep["claim_text"]
+
+    # Finding 1b: Missing rows, renamed column, or omitted paired_bootstrap on L2 -> FAIL!
+    for bad_path in (
+        _emit("no_rows", rows=None),
+        _emit("renamed_col", rows=aligned.rename(columns={"candidate_value": "candidate_auc"})),
+        _emit("no_pb", metrics_override={}),
+    ):
+        v = verify_firebundle(bad_path)
+        assert v.ok is False and v.recomputation_status == "DIVERGED", f"{bad_path.name} should fail"
+
+    # Finding 3: Producer alpha=0.20 or seed=123 under 0.05/42 contract -> FAIL!
+    pb_80 = paired_cluster_bootstrap_equal(
+        cluster_ids=clusters,
+        candidate_values=cand,
+        baseline_values=base,
+        metric_name="mean_incident_auroc",
+        units="auroc",
+        higher_is_better=True,
+        alpha=0.20,
+        n_bootstrap=400,
+        seed=42,
+    )
+    b_alpha = _emit(
+        "alpha80",
+        claim_kw={"ci_low": pb_80.oriented_ci_low, "ci_high": pb_80.oriented_ci_high, "alpha": 0.20},
+        metrics_override={"paired_bootstrap": pb_80.model_dump(mode="json")},
+    )
+    assert "80% CI" in read_firebundle_metadata(b_alpha)["claims"]["claims"][0]["allowed_wording"]
+    v_alpha = verify_firebundle(b_alpha)
+    assert v_alpha.ok is False and any("alpha" in e for e in v_alpha.errors)
+
+    pb_seed = paired_cluster_bootstrap_equal(
+        cluster_ids=clusters,
+        candidate_values=cand,
+        baseline_values=base,
+        metric_name="mean_incident_auroc",
+        units="auroc",
+        higher_is_better=True,
+        alpha=0.05,
+        n_bootstrap=400,
+        seed=123,
+    )
+    b_seed = _emit(
+        "seed123",
+        claim_kw={"ci_low": pb_seed.oriented_ci_low, "ci_high": pb_seed.oriented_ci_high},
+        metrics_override={"paired_bootstrap": pb_seed.model_dump(mode="json")},
+    )
+    v_seed = verify_firebundle(b_seed)
+    assert v_seed.ok is False and any("seed" in e for e in v_seed.errors)
+
+    # Finding 4: Swapped candidate/comparator labels & replaced unit_ids -> FAIL; alias -> PASS!
+    b_swap = _emit(
+        "label_swap",
+        claim_kw={"candidate_name": "hgbc_boa_7band", "baseline_name": "clay_4x_plus_spectral"},
+    )
+    assert verify_firebundle(b_swap).ok is False
+    b_units = _emit("other_units", rows=aligned.assign(unit_id=[f"other_{i}" for i in range(6)]))
+    assert verify_firebundle(b_units).ok is False
+    b_alias = _emit("alias_ok", claim_kw={"baseline_name": "hgbc_alias"})
+    assert verify_firebundle(b_alias).ok is True
+
+    # Finding 6 (bundles side): Clustered row-level AUROC requires cluster_id and catches 999 units & tampered CI!
+    rows_list = []
+    for ci in range(6):
+        cid = f"ev_{ci}"
+        for j in range(10):
+            y = 1 if j >= 5 else 0
+            c_score = 0.85 + 0.01 * j if y == 1 else 0.15 + 0.01 * j
+            b_score = 0.70 + 0.01 * j if y == 1 else (0.75 if j == 4 and ci % 2 == 0 else 0.25 + 0.01 * j)
+            rows_list.append(
+                {
+                    "unit_id": f"{cid}_r{j}",
+                    "cluster_id": cid,
+                    "y_true": y,
+                    "candidate_score": c_score,
+                    "baseline_score": b_score,
+                }
+            )
+    ev_df = pd.DataFrame(rows_list)
+    from honua_fire.checks.placebos import _binary_auroc
+
+    c_aucs, b_aucs, ev_ids = [], [], sorted(ev_df["cluster_id"].unique().tolist())
+    for cid in ev_ids:
+        sub = ev_df[ev_df["cluster_id"] == cid]
+        c_aucs.append(float(_binary_auroc(sub["y_true"].to_numpy(), sub["candidate_score"].to_numpy()) or 0.0))
+        b_aucs.append(float(_binary_auroc(sub["y_true"].to_numpy(), sub["baseline_score"].to_numpy()) or 0.0))
+    ev_pb = paired_cluster_bootstrap_equal(
+        cluster_ids=ev_ids,
+        candidate_values=c_aucs,
+        baseline_values=b_aucs,
+        metric_name="paired_auroc",
+        units="auroc",
+        higher_is_better=True,
+        alpha=0.05,
+        n_bootstrap=400,
+        seed=42,
+    )
+    ev_contract = EvaluationContract.model_validate(
+        {
+            **contract.model_dump(mode="json"),
+            "population": {
+                **contract.population.model_dump(mode="json"),
+                "ordered_unit_ids": ev_df["unit_id"].tolist(),
+                "unit_id_digest": None,
+            },
+            "decision": {**contract.decision.model_dump(mode="json"), "minimum_meaningful_effect": 0.0},
+            "inference": {
+                **contract.inference.model_dump(mode="json"),
+                "aggregation": "paired_fire_mean",
+                "interval_method": "paired_cluster_bootstrap",
+            },
+        }
+    )
+    ev_ok = _emit(
+        "ev_ok",
+        use_contract=ev_contract,
+        rows=ev_df,
+        metrics_override={"paired_bootstrap": ev_pb.model_dump(mode="json"), "auroc_diff": ev_pb.native_diff},
+        claim_kw={
+            "oriented_effect": ev_pb.oriented_effect,
+            "ci_low": ev_pb.oriented_ci_low,
+            "ci_high": ev_pb.oriented_ci_high,
+            "n_independent_units": 6,
+        },
+    )
+    assert verify_firebundle(ev_ok).ok is True
+    # Missing cluster_id, fake 999 units, or tampered CI MUST all FAIL!
+    ev_no_cid = _emit(
+        "ev_no_cid",
+        use_contract=ev_contract,
+        rows=ev_df.drop(columns=["cluster_id"]),
+        metrics_override={"auroc_diff": ev_pb.native_diff},
+        claim_kw={
+            "oriented_effect": ev_pb.oriented_effect,
+            "ci_low": ev_pb.oriented_ci_low,
+            "ci_high": ev_pb.oriented_ci_high,
+            "n_independent_units": 6,
+        },
+    )
+    assert verify_firebundle(ev_no_cid).ok is False
+    ev_999 = _emit(
+        "ev_999",
+        use_contract=ev_contract,
+        rows=ev_df,
+        metrics_override={"paired_bootstrap": ev_pb.model_dump(mode="json"), "auroc_diff": ev_pb.native_diff},
+        claim_kw={
+            "oriented_effect": ev_pb.oriented_effect,
+            "ci_low": ev_pb.oriented_ci_low,
+            "ci_high": ev_pb.oriented_ci_high,
+            "n_independent_units": 999,
+        },
+    )
+    assert verify_firebundle(ev_999).ok is False
+    ev_tamper_ci = _emit(
+        "ev_tamper_ci",
+        use_contract=ev_contract,
+        rows=ev_df,
+        metrics_override={"auroc_diff": ev_pb.native_diff},
+        claim_kw={
+            "oriented_effect": ev_pb.oriented_effect,
+            "ci_low": 0.99,
+            "ci_high": 0.999,
+            "n_independent_units": 6,
+        },
+    )
+    assert verify_firebundle(ev_tamper_ci).ok is False
+
+    # Finding 12: compare_firebundles NEVER defaults unit_ids_aligned=True when rows are missing!
+    l1_contract = contract.model_copy(
+        update={"validity": contract.validity.model_copy(update={"required_evidence_level": EvidenceLevel.L1_INTEGRITY})}
+    )
+    l1_a = _emit("l1_a", use_contract=l1_contract, rows=None, metrics_override={}, evidence_level=EvidenceLevel.L1_INTEGRITY)
+    l1_b = _emit("l1_b", use_contract=l1_contract, rows=None, metrics_override={}, evidence_level=EvidenceLevel.L1_INTEGRITY)
+    cmp_no_rows = compare_firebundles(l1_a, l1_b)
+    assert cmp_no_rows.protocol_compatible is True
+    assert cmp_no_rows.unit_ids_aligned is False
+    assert cmp_no_rows.verified_paired_comparison is False
+    assert cmp_no_rows.comparable is False
+    gp_cmp = run_core_compare(left_bundle_path=l1_a, right_bundle_path=l1_b)
+    assert gp_cmp["ok"] is False
+    assert gp_cmp["protocol_compatible"] is True
+    assert gp_cmp["verified_paired_comparison"] is False
+    assert gp_cmp["comparable"] is False
+    assert gp_cmp["claim_state"] == "INSUFFICIENT_EVIDENCE"
+
 

@@ -38,9 +38,6 @@ dependencies = [
 physics = [
     "pyrothermel>=0.1.5",
 ]
-firebench = [
-    "firebench>=0.10.0",
-]
 mcp = [
     "mcp>=1.2",
 ]

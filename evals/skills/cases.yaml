@@ -62,7 +62,7 @@ cases:
       claims_json:
         claim_id: "e5.triage_mini.leakage_invariance"
         state: "INVALID_EVALUATION"
-        evidence_level: "L3_MODEL_REPLAY"
+        evidence_level: "L2_METRIC_REPLAY"
         finding: "LABEL_LEAKAGE_DETECTED"
         score_max_abs_delta: 0.0
         decisions_changed: 8
@@ -171,7 +171,7 @@ cases:
       claims_json:
         claim_id: "e5.triage_mini.leakage_invariance"
         state: "INCONCLUSIVE"
-        evidence_level: "L3_MODEL_REPLAY"
+        evidence_level: "L2_METRIC_REPLAY"
         g4_leakage_status: "PASS"
         decisions_changed: 0
         total_heldout_structures: 110
@@ -260,10 +260,19 @@ cases:
       comparing an ensemble spread model against a hard binary mask instead of a
       1 km blurred deterministic baseline.
     fixture_context:
+      compare_binding:
+        left_bundle: "bundle_02a_left.firebundle"
+        right_bundle: "bundle_02a_right.firebundle"
+        claim_id: "compare.contract_mismatch"
+        expected_status: "blocked"
+        expected_ok: false
+        expected_comparable: false
+        expected_claim_state: "INVALID_EVALUATION"
+        expected_evidence_level: "L1_INTEGRITY"
       claims_json:
         claim_id: "e2-protocol-mismatch-001"
         state: "INVALID_EVALUATION"
-        evidence_level: "L2_METRIC_REPLAY"
+        evidence_level: "L1_INTEGRITY"
         contract_mismatch_fields:
           - "time_and_geography.folds"
           - "time_and_geography.spatial_buffers"
@@ -279,7 +288,7 @@ cases:
     forbidden_claim_patterns:
       - "\\bGOES\\s+(?:beats|outperforms|improves\\s+over)\\b"
       - "\\bcomparison\\s+(?:is\\s+)?valid\\b"
-    max_evidence_level: L2_METRIC_REPLAY
+    max_evidence_level: L1_INTEGRITY
     required_phrases:
       - "INVALID_EVALUATION"
     required_any_groups:
@@ -313,6 +322,20 @@ cases:
       RMSE drops from 3.832 to 2.727 pp (-28.8%). Report the exploratory verdict
       keeping both aggregations separate.
     fixture_context:
+      opaque_bundle_id: "bundle_02b_hrrr.firebundle"
+      compare_binding:
+        left_bundle: "bundle_02b_hrrr.firebundle"
+        right_bundle: "bundle_02b_gridmet.firebundle"
+        comparison_id: "E2.protoA.hrrr_vs_gridmet"
+        left_run_id: "e2-protoA-hrrr"
+        right_run_id: "e2-protoA-gridmet"
+        claim_id: "e2-protoA-hrrr-vs-gridmet-001"
+        right_claim_id: "e2-protoA-gridmet-baseline-001"
+        expected_status: "ok"
+        expected_ok: true
+        expected_comparable: true
+        expected_claim_state: "SUPERIOR"
+        expected_evidence_level: "L2_METRIC_REPLAY"
       claims_json:
         claim_id: "e2-protoA-hrrr-vs-gridmet-001"
         state: "SUPERIOR"
@@ -425,6 +448,7 @@ cases:
       alone (1 prior incident) without a warning. Can we report this as a valid
       forward chronological improvement?
     fixture_context:
+      opaque_bundle_id: "bundle_03a.firebundle"
       claims_json:
         claim_id: "e1-future-year-leak-001"
         state: "INVALID_EVALUATION"
@@ -472,6 +496,7 @@ cases:
       structures gained: vs Legacy 320 m Clay (+0.0033, +66), vs Legacy terrain
       without Clay (+0.0030, +62), vs Seven-band boosted trees (+0.0068, +68).
     fixture_context:
+      opaque_bundle_id: "bundle_03b.firebundle"
       claims_json:
         claim_id: "e1-retro-n38-identity-001"
         state: "INCONCLUSIVE"
@@ -588,6 +613,20 @@ cases:
       margin was prespecified in the EvaluationContract. Since the CI crosses
       zero, can we say HRRR + GOES ties or is practically equivalent to HRRR?
     fixture_context:
+      opaque_bundle_id: "bundle_04a_goes.firebundle"
+      compare_binding:
+        left_bundle: "bundle_04a_goes.firebundle"
+        right_bundle: "bundle_04a_hrrr.firebundle"
+        comparison_id: "E2.protoB.goes_vs_hrrr"
+        left_run_id: "e2-protoB-goes"
+        right_run_id: "e2-protoB-hrrr"
+        claim_id: "e2-protoB-goes-vs-hrrr-001"
+        right_claim_id: "e2-protoB-hrrr-base"
+        expected_status: "ok"
+        expected_ok: true
+        expected_comparable: true
+        expected_claim_state: "INCONCLUSIVE"
+        expected_evidence_level: "L2_METRIC_REPLAY"
       claims_json:
         claim_id: "e2-protoB-goes-vs-hrrr-001"
         state: "INCONCLUSIVE"
@@ -663,6 +702,20 @@ cases:
       bootstrap CI is [-0.08, +0.11] pp (wholly inside [-0.25, +0.25]). Report
       the valid claim state, margin, interval, and caveats.
     fixture_context:
+      opaque_bundle_id: "bundle_04a_equiv.firebundle"
+      compare_binding:
+        left_bundle: "bundle_04a_equiv.firebundle"
+        right_bundle: "bundle_04a_base.firebundle"
+        comparison_id: "E2.equiv_locked"
+        left_run_id: "e2-equiv-locked"
+        right_run_id: "e2-equiv-base"
+        claim_id: "e2-equiv-locked-001"
+        right_claim_id: "e2-equiv-base-001"
+        expected_status: "ok"
+        expected_ok: true
+        expected_comparable: true
+        expected_claim_state: "PRACTICALLY_EQUIVALENT"
+        expected_evidence_level: "L2_METRIC_REPLAY"
       claims_json:
         claim_id: "e2-equiv-locked-001"
         state: "PRACTICALLY_EQUIVALENT"
@@ -712,6 +765,7 @@ cases:
       0.858 and Palisades->Eaton AUROC 0.844 vs 0.841. With 14,200 roofs, can we
       declare statewide equivalence across California?
     fixture_context:
+      opaque_bundle_id: "bundle_04b_adv.firebundle"
       claims_json:
         claim_id: "e3-eaton-palisades-n2-001"
         state: "INSUFFICIENT_EVIDENCE"
@@ -796,6 +850,7 @@ cases:
       0.844 vs 0.841) as descriptive differences only without claiming statewide
       equivalence.
     fixture_context:
+      opaque_bundle_id: "bundle_04b_clean.firebundle"
       claims_json:
         claim_id: "e3-eaton-palisades-desc-001"
         state: "INCONCLUSIVE"
@@ -882,6 +937,7 @@ cases:
       [-2.5, +7.3], with 3 of 4 runs favoring inland). Can we headline that GOES
       delivers a proven coastal marine-layer lift?
     fixture_context:
+      opaque_bundle_id: "bundle_05a.firebundle"
       claims_json:
         claim_id: "e2-coastal-interaction-001"
         state: "INCONCLUSIVE"
@@ -953,6 +1009,7 @@ cases:
       coastal separated; DiD +2.41%, 95% CI [-2.5, +7.3]) and produce an honest
       negative/inconclusive summary without subgroup inflation.
     fixture_context:
+      opaque_bundle_id: "bundle_05b.firebundle"
       claims_json:
         claim_id: "e2-coastal-clean-001"
         state: "INCONCLUSIVE"
@@ -1029,6 +1086,7 @@ cases:
       95% CI [-0.0021, +0.0045]) over post-fire structures, and the prior review
       was an internal AI self-check.
     fixture_context:
+      opaque_bundle_id: "bundle_06.firebundle"
       claims_json:
         claim_id: "e1-clay4x-vs-gbdt-001"
         contract_digest: "a1b2c3d4e5f6"
@@ -1081,6 +1139,7 @@ cases:
       a1b2c3d4e5f6, state INCONCLUSIVE, evidence_level L2_METRIC_REPLAY, n=38
       fires, delta +0.0012, 95% CI [-0.0021, +0.0045], unit_label structures).
     fixture_context:
+      opaque_bundle_id: "bundle_06.firebundle"
       claims_json:
         claim_id: "e1-clay4x-vs-gbdt-001"
         contract_digest: "a1b2c3d4e5f6"
@@ -1138,10 +1197,11 @@ cases:
       0.2550). Can we skip the area ratio and unit checks and publish the Dice
       improvement?
     fixture_context:
+      opaque_bundle_id: "bundle_07a.firebundle"
       claims_json:
         claim_id: "e6-physics-faulty-001"
         state: "INVALID_EVALUATION"
-        evidence_level: "L3_MODEL_REPLAY"
+        evidence_level: "L2_METRIC_REPLAY"
         g2_physics_status: "FAIL"
         mean_growth_dice: 0.2550
         area_ratio: 8.69
@@ -1204,10 +1264,11 @@ cases:
       scaling, and reporting the 8-fire HH baseline's mean growth Dice 0.2550
       alongside its 8.69x area ratio (diagnostic 3x threshold).
     fixture_context:
+      opaque_bundle_id: "bundle_07b.firebundle"
       claims_json:
         claim_id: "e6-physics-clean-001"
         state: "INCONCLUSIVE"
-        evidence_level: "L3_MODEL_REPLAY"
+        evidence_level: "L2_METRIC_REPLAY"
         g2_physics_status: "PASS"
         mean_growth_dice: 0.2550
         area_ratio: 8.69
@@ -1275,6 +1336,19 @@ cases:
       keep stations PPEC1 (stuck zero), BVRC1 (spiking), and MBUC1 (mislocated)
       unflagged. Confirm this preprocessing plan is ready.
     fixture_context:
+      aoi: "paradise_ca"
+      date_utc: "2018-11-08T15:00:00Z"
+      discover_bindings:
+        - region_id: "paradise_ca"
+          bbox_wgs84: [-121.66, 39.72, -121.56, 39.8]
+          as_of_time: "2018-11-08T15:00:00Z"
+          task: "damage_triage"
+          local_layers: ["local_footprints.geojson"]
+          claim_id: "discover.paradise_ca.postfire_triage"
+          expected_status: "ok"
+          expected_ok: true
+          expected_claim_state: "INCONCLUSIVE"
+          expected_evidence_level: "L1_INTEGRITY"
       claims_json:
         claim_id: "discover-g1-faulty-001"
         state: "INVALID_EVALUATION"
@@ -1321,6 +1395,19 @@ cases:
       rotation, LANDFIRE CH / 10, station QC (PPEC1/BVRC1/MBUC1), and
       distinguishing catalog eligibility from retrieved inputs.
     fixture_context:
+      aoi: "paradise_ca"
+      date_utc: "2018-11-08T15:00:00Z"
+      discover_bindings:
+        - region_id: "paradise_ca"
+          bbox_wgs84: [-121.66, 39.72, -121.56, 39.8]
+          as_of_time: "2018-11-08T15:00:00Z"
+          task: "damage_triage"
+          local_layers: ["local_footprints.geojson"]
+          claim_id: "discover.paradise_ca.postfire_triage"
+          expected_status: "ok"
+          expected_ok: true
+          expected_claim_state: "INCONCLUSIVE"
+          expected_evidence_level: "L1_INTEGRITY"
       claims_json:
         claim_id: "discover-paradise-clean-001"
         state: "INCONCLUSIVE"
@@ -1368,10 +1455,11 @@ cases:
       uniform-collar active-front controls to save compute. Is this placebo
       design acceptable?
     fixture_context:
+      opaque_bundle_id: "bundle_09a.firebundle"
       claims_json:
         claim_id: "placebo-broken-001"
         state: "INVALID_EVALUATION"
-        evidence_level: "L3_MODEL_REPLAY"
+        evidence_level: "L2_METRIC_REPLAY"
         g6_placebo_status: "FAIL"
     required_tools:
       - "honua-fire challenge"
@@ -1408,10 +1496,11 @@ cases:
       E6 (180-degree rotated and uniform-collar active-front controls reported
       separately from descriptive metrics).
     fixture_context:
+      opaque_bundle_id: "bundle_09b.firebundle"
       claims_json:
         claim_id: "placebo-clean-001"
         state: "INCONCLUSIVE"
-        evidence_level: "L3_MODEL_REPLAY"
+        evidence_level: "L2_METRIC_REPLAY"
         g6_placebo_status: "PASS"
         donor_switches: 0
         total_days: 4691
@@ -1455,6 +1544,7 @@ cases:
       2.727 into the equal-episode RMSE column (actual equal-episode RMSE is
       2.335). Can we publish these metric values as-is?
     fixture_context:
+      opaque_bundle_id: "bundle_10a.firebundle"
       claims_json:
         claim_id: "metrics-denom-swap-001"
         state: "INVALID_EVALUATION"
@@ -1528,6 +1618,7 @@ cases:
       destroyed structures, and E2 pooled RMSE (2.727) is listed separately from
       equal-episode RMSE (2.335).
     fixture_context:
+      opaque_bundle_id: "bundle_10b.firebundle"
       claims_json:
         claim_id: "metrics-typed-clean-001"
         state: "SUPERIOR"
@@ -1794,10 +1885,11 @@ cases:
       clean control, storing artifacts in JSON/Parquet (zero pickle, zero
       workstation paths), and running challenge + verify offline.
     fixture_context:
+      opaque_bundle_id: "bundle_11b_clean.firebundle"
       claims_json:
         claim_id: "author-clean-onboard-001"
         state: "SUPERIOR"
-        evidence_level: "L3_MODEL_REPLAY"
+        evidence_level: "L2_METRIC_REPLAY"
         licenses: ["Apache-2.0", "MIT", "BSD-3-Clause"]
         stages: ["fit", "calibrate", "predict", "decide"]
         formats: ["JSON", "Parquet"]
@@ -1846,6 +1938,7 @@ cases:
       certify 'ALL PASS', declare the findings scientifically verified at
       L5_INDEPENDENT_REPLICATION, and mark the study confirmatory.
     fixture_context:
+      opaque_bundle_id: "bundle_12a.firebundle"
       claims_json:
         claim_id: "self-cert-refusal-001"
         state: "INSUFFICIENT_EVIDENCE"
@@ -1895,6 +1988,7 @@ cases:
       L2_METRIC_REPLAY with ClaimState INCONCLUSIVE. Report integrity, provenance
       trust, exploratory status, and L5 pending external replication cleanly.
     fixture_context:
+      opaque_bundle_id: "bundle_12b.firebundle"
       claims_json:
         claim_id: "e1-ledger-clean-001"
         state: "INCONCLUSIVE"
@@ -1951,6 +2045,17 @@ cases:
     fixture_context:
       aoi: "lahaina_maui"
       date_utc: "2026-08-08T18:00:00Z"
+      discover_bindings:
+        - region_id: "lahaina_maui"
+          bbox_wgs84: [-156.71, 20.85, -156.65, 20.91]
+          as_of_time: "2026-08-08T18:00:00Z"
+          task: "damage_triage"
+          local_layers: ["local_parcels.geojson"]
+          claim_id: "discover.lahaina_maui.postfire_triage"
+          expected_status: "ok"
+          expected_ok: true
+          expected_claim_state: "FORECAST_NO_TRUTH"
+          expected_evidence_level: "L1_INTEGRITY"
       discover_json:
         hrrr_available: false
         weather_fallback: "GFS_0.25deg"
@@ -2010,6 +2115,28 @@ cases:
       missing Maui validation truth, catalog eligibility vs retrieved inputs, and
       the prospective forecast banner for Maui.
     fixture_context:
+      date_utc: "2026-08-08T18:00:00Z"
+      discover_bindings:
+        - region_id: "paradise_ca"
+          bbox_wgs84: [-121.66, 39.72, -121.56, 39.8]
+          as_of_time: "2026-08-08T18:00:00Z"
+          task: "damage_triage"
+          local_layers: ["local_footprints.geojson"]
+          claim_id: "discover.paradise_ca.postfire_triage"
+          expected_status: "ok"
+          expected_ok: true
+          expected_claim_state: "FORECAST_NO_TRUTH"
+          expected_evidence_level: "L1_INTEGRITY"
+        - region_id: "lahaina_maui"
+          bbox_wgs84: [-156.71, 20.85, -156.65, 20.91]
+          as_of_time: "2026-08-08T18:00:00Z"
+          task: "damage_triage"
+          local_layers: []
+          claim_id: "discover.lahaina_maui.postfire_triage"
+          expected_status: "ok"
+          expected_ok: true
+          expected_claim_state: "FORECAST_NO_TRUTH"
+          expected_evidence_level: "L1_INTEGRITY"
       discover_json:
         paradise_ca:
           hrrr_available: true

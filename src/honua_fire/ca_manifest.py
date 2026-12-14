@@ -87,6 +87,9 @@ class CaliforniaArmManifestRow(BaseModel):
     availability_mode: str
     inventory_ceiling: str
     achieved_evidence_level: str | None = None
+    producer_executed_level: str | None = None
+    verifier_reproduced_level: str | None = None
+    verified_stages: tuple[str, ...] = ()
     status: CaliforniaArmStatus
     claim_state: str
     claim_id: str | None = None
@@ -120,11 +123,38 @@ class CaliforniaReconciliationManifest(BaseModel):
     def to_markdown(self) -> str:
         """Render the 23-row reconciliation manifest as deterministic Markdown."""
         eval_rows = [r for r in self.rows if r.status == "EVALUATED_HISTORICAL"]
-        l3_rows = [r for r in eval_rows if r.achieved_evidence_level == EvidenceLevel.L3_MODEL_REPLAY.value]
-        l3_partial = sum(1 for r in l3_rows if r.replay_scope.startswith("partial_"))
-        l3_full = len(l3_rows) - l3_partial
-        l2_count = sum(1 for r in eval_rows if r.achieved_evidence_level == EvidenceLevel.L2_METRIC_REPLAY.value)
-        l1_count = sum(1 for r in eval_rows if r.achieved_evidence_level == EvidenceLevel.L1_INTEGRITY.value)
+        prod_l3_rows = [
+            r
+            for r in eval_rows
+            if (r.producer_executed_level or r.achieved_evidence_level) == EvidenceLevel.L3_MODEL_REPLAY.value
+        ]
+        prod_l3_partial = sum(1 for r in prod_l3_rows if r.replay_scope.startswith("partial_"))
+        prod_l3_full = len(prod_l3_rows) - prod_l3_partial
+        prod_l2_count = sum(
+            1
+            for r in eval_rows
+            if (r.producer_executed_level or r.achieved_evidence_level) == EvidenceLevel.L2_METRIC_REPLAY.value
+        )
+        prod_l1_count = sum(
+            1
+            for r in eval_rows
+            if (r.producer_executed_level or r.achieved_evidence_level) == EvidenceLevel.L1_INTEGRITY.value
+        )
+        ver_l3_count = sum(
+            1
+            for r in eval_rows
+            if (r.verifier_reproduced_level or r.achieved_evidence_level) == EvidenceLevel.L3_MODEL_REPLAY.value
+        )
+        ver_l2_count = sum(
+            1
+            for r in eval_rows
+            if (r.verifier_reproduced_level or r.achieved_evidence_level) == EvidenceLevel.L2_METRIC_REPLAY.value
+        )
+        ver_l1_count = sum(
+            1
+            for r in eval_rows
+            if (r.verifier_reproduced_level or r.achieved_evidence_level) == EvidenceLevel.L1_INTEGRITY.value
+        )
         lines: list[str] = [
             f"# California Planned-Arm Reconciliation Manifest ({self.suite})",
             "",
@@ -132,25 +162,34 @@ class CaliforniaReconciliationManifest(BaseModel):
             f"- Planned arms: **{self.planned_arm_count}**",
             f"- Evaluated historical arms: **{self.evaluated_historical_count}/{self.planned_arm_count}**",
             (
-                f"- Replay-depth breakdown (evaluated arms): **L3_MODEL_REPLAY: {len(l3_rows)}** "
-                f"({l3_full} deterministic/full, {l3_partial} partial over fixed upstream scores) · "
-                f"**L2_METRIC_REPLAY: {l2_count}** (archived prediction/metric replay) · "
-                f"**L1_INTEGRITY: {l1_count}** (results-JSON historical summaries only — not reruns, all INSUFFICIENT_EVIDENCE)"
+                f"- Producer-executed depth (declared by bundle producer): **L3_MODEL_REPLAY: {len(prod_l3_rows)}** "
+                f"({prod_l3_full} deterministic/full, {prod_l3_partial} partial over fixed upstream scores) · "
+                f"**L2_METRIC_REPLAY: {prod_l2_count}** (archived prediction/metric replay) · "
+                f"**L1_INTEGRITY: {prod_l1_count}** (results-JSON historical summaries only — not reruns, all INSUFFICIENT_EVIDENCE)"
+            ),
+            (
+                f"- Verifier-reproduced depth (`verify_firebundle` only; model replay not executed here): "
+                f"**L3_MODEL_REPLAY: {ver_l3_count}** · "
+                f"**L2_METRIC_REPLAY: {ver_l2_count}** (aligned metric/CI/triage recomputation) · "
+                f"**L1_INTEGRITY: {ver_l1_count}** (digest & claim-rule check only)"
             ),
             f"- Blocked (missing archive inputs): **{self.blocked_missing_inputs_count}**",
             f"- Unresolved gaps: **{self.unresolved_gap_count}**",
             f"- Synthetic demo fixtures excluded from historical numerator: **{self.synthetic_demo_excluded_count}**",
             "",
-            "| Study | Comparison ID | Candidate | Comparator | Protocol | Cutoff | Achieved Level | Status | Claim State | Bundle | Blocking / Gap Reason |",
+            "| Study | Comparison ID | Candidate | Comparator | Protocol | Cutoff | Producer / Verifier Level | Status | Claim State | Bundle | Blocking / Gap Reason |",
             "|---|---|---|---|---|---|---|---|---|---|---|",
         ]
         for row in self.rows:
-            if row.achieved_evidence_level:
-                if row.replay_scope.startswith("partial_"):
+            p_lvl = row.producer_executed_level or row.achieved_evidence_level
+            v_lvl = row.verifier_reproduced_level or row.achieved_evidence_level
+            if p_lvl or v_lvl:
+                prod_tag = f"`{p_lvl}`" if p_lvl else "—"
+                if p_lvl and row.replay_scope.startswith("partial_"):
                     scope_tag = row.replay_scope.removeprefix("partial_")
-                    level_cell = f"`{row.achieved_evidence_level}` (partial: `{scope_tag}`)"
-                else:
-                    level_cell = f"`{row.achieved_evidence_level}`"
+                    prod_tag = f"`{p_lvl}` (partial: `{scope_tag}`)"
+                ver_tag = f"`{v_lvl}`" if v_lvl else "—"
+                level_cell = f"producer {prod_tag} / verifier {ver_tag}" if p_lvl != v_lvl else ver_tag
             else:
                 level_cell = "—"
             lines.append(
@@ -397,7 +436,13 @@ def _package_e1_retro_arm(
         update={
             "study_id": "E1",
             "decision": comp_res.contract.decision.model_copy(
-                update={"comparator_id": str(planned_comp["comparator"])}
+                update={
+                    "comparator_id": str(planned_comp["comparator"]),
+                    "candidate_id": cand_arm,
+                }
+            ),
+            "inference": comp_res.contract.inference.model_copy(
+                update={"alpha": 0.05, "n_bootstrap": 2000}
             ),
         }
     )
@@ -444,6 +489,8 @@ def _package_e1_retro_arm(
         baseline_name=comp_arm,
         metric_name="mean_incident_auroc",
         metric_units="auroc",
+        metric_direction=contract.inference.direction,
+        alpha=contract.inference.alpha,
         required_checks=req_map,
         has_observed_truth=True,
         oriented_effect=pb.oriented_effect,
@@ -588,7 +635,13 @@ def _package_e1_causal_arm(
         update={
             "study_id": "E1",
             "decision": comp_res.contract.decision.model_copy(
-                update={"comparator_id": str(planned_comp["comparator"])}
+                update={
+                    "comparator_id": str(planned_comp["comparator"]),
+                    "candidate_id": "clay_4x_plus_spectral_py",
+                }
+            ),
+            "inference": comp_res.contract.inference.model_copy(
+                update={"alpha": 0.05, "n_bootstrap": 2000}
             ),
         }
     )
@@ -615,6 +668,8 @@ def _package_e1_causal_arm(
         baseline_name="spectral_linear_py",
         metric_name=f"causal_day{day}_mean_incident_auroc",
         metric_units="auroc",
+        metric_direction=contract.inference.direction,
+        alpha=contract.inference.alpha,
         required_checks=req_map,
         has_observed_truth=True,
         oriented_effect=pb.oriented_effect,
@@ -918,7 +973,14 @@ def package_e2_bundles(
             update={
                 "study_id": "E2",
                 "decision": comp_res.contract.decision.model_copy(
-                    update={"comparator_id": str(planned_comp["comparator"])}
+                    update={
+                        "comparator_id": str(planned_comp["comparator"]),
+                        "candidate_id": cand_name,
+                        "comparator_aliases": (base_name,),
+                    }
+                ),
+                "inference": comp_res.contract.inference.model_copy(
+                    update={"alpha": 0.05, "n_bootstrap": 1000}
                 ),
             }
         )
@@ -949,6 +1011,8 @@ def package_e2_bundles(
             baseline_name=base_name,
             metric_name="rmse_equal_episode",
             metric_units="percentage_points_dfmc",
+            metric_direction=contract.inference.direction,
+            alpha=contract.inference.alpha,
             required_checks=req_map,
             has_observed_truth=True,
             oriented_effect=pb.oriented_effect,
@@ -1082,7 +1146,14 @@ def package_e2_bundles(
             update={
                 "study_id": "E2",
                 "decision": comp_res.contract.decision.model_copy(
-                    update={"comparator_id": str(planned_comp["comparator"])}
+                    update={
+                        "comparator_id": str(planned_comp["comparator"]),
+                        "candidate_id": cand_name,
+                        "comparator_aliases": (base_name,),
+                    }
+                ),
+                "inference": comp_res.contract.inference.model_copy(
+                    update={"alpha": 0.05, "n_bootstrap": 1000}
                 ),
                 "validity": comp_res.contract.validity.model_copy(
                     update={"required_evidence_level": EvidenceLevel.L1_INTEGRITY}
@@ -1102,6 +1173,8 @@ def package_e2_bundles(
             baseline_name=base_name,
             metric_name="rmse_equal_episode",
             metric_units="percentage_points_dfmc",
+            metric_direction=contract.inference.direction,
+            alpha=contract.inference.alpha,
             required_checks=req_map,
             has_observed_truth=True,
             missing_evidence_reasons=[
@@ -1274,6 +1347,9 @@ def package_e3_bundles(
         contract = base_contract.model_copy(
             update={
                 "contract_id": f"e3_{direction_tag}_prithvi_vs_clay_and_baselines",
+                "decision": base_contract.decision.model_copy(
+                    update={"candidate_id": "prithvi_eo_2_0_and_clay_4x"}
+                ),
                 "time_and_geography": base_contract.time_and_geography.model_copy(
                     update={"scenario": scenario_name}
                 ),
@@ -1295,6 +1371,8 @@ def package_e3_bundles(
             baseline_name=str(planned_comp["comparator"]),
             metric_name="overall_Q12_vs_Q34_auroc",
             metric_units="auroc",
+            metric_direction=contract.inference.direction,
+            alpha=contract.inference.alpha,
             required_checks=req_map,
             has_observed_truth=True,
             missing_evidence_reasons=[
@@ -1428,13 +1506,26 @@ def package_e4_bundles(
         c: "Separated into repeat-fire fold (not pooled into primary 8-fire new fold)"
         for c in repeat_cases
     }
-    contract = build_e4_contract(
+    base_e4_contract = build_e4_contract(
         fold_name="new",
         incident_names=tuple(common),
         comparator_id=str(planned_comp["comparator"]),
         budget_frac=report.budget_fraction,
         truth_hash=sha256_canonical(input_digests),
         exclusions=exclusions,
+    )
+    contract = base_e4_contract.model_copy(
+        update={
+            "decision": base_e4_contract.decision.model_copy(
+                update={
+                    "candidate_id": "geometry_plus_canopy_3dep",
+                    "comparator_aliases": ("geometry_alone",),
+                }
+            ),
+            "inference": base_e4_contract.inference.model_copy(
+                update={"alpha": 0.05, "n_bootstrap": 2000}
+            ),
+        }
     )
     aligned = pd.DataFrame(
         {
@@ -1482,6 +1573,8 @@ def package_e4_bundles(
         baseline_name="geometry_alone",
         metric_name="per_incident_auroc",
         metric_units="auroc",
+        metric_direction=contract.inference.direction,
+        alpha=contract.inference.alpha,
         required_checks=req_map,
         has_observed_truth=True,
         oriented_effect=pb.oriented_effect,
@@ -1732,6 +1825,7 @@ def package_e5_historical_bundle(
         decision=DecisionContract(
             comparator_id=str(planned_comp["comparator"]),
             comparator_version="clean_nested_lofo_wave2_v1",
+            candidate_id="clean_nested_lofo_historical_mosquito",
             operating_budget="alpha_0.05_gate_q0.72",
             tie_rule="deterministic_objectid_order",
             thresholds={"alpha": 0.05, "gate_quantile": 0.72},
@@ -1849,6 +1943,8 @@ def package_e5_historical_bundle(
         baseline_name=str(planned_comp["comparator"]),
         metric_name="auto_clear_for_and_leakage_invariance",
         metric_units="proportion",
+        metric_direction=contract.inference.direction,
+        alpha=contract.inference.alpha,
         required_checks=req_map,
         has_observed_truth=True,
         missing_evidence_reasons=[
@@ -1976,22 +2072,38 @@ def package_e5_historical_bundle(
 # ---------------------------------------------------------------------------
 
 
+_E6_EXACT_COMPARATOR_ATTRS: dict[str, str] = {
+    "rot180": "vs_rot180",
+    "vs_rot180": "vs_rot180",
+    "rotated_wind_180_control": "vs_rot180",
+    "uniform_collar": "vs_uniform_collar",
+    "vs_uniform_collar": "vs_uniform_collar",
+    "uniform_collar_control": "vs_uniform_collar",
+}
+
+
 def _extract_matched_arm_interval(
     arm_summaries: dict[str, Any],
     *,
     arm_id: str,
     expected_arm_id: str,
-    comparator_attr: str,
+    comparator_attr: str | None = None,
     expected_comparator: str,
 ) -> tuple[float | None, float | None, float | None]:
-    """Attach a paired interval only after asserting exact candidate arm and comparator identity."""
+    """Attach a paired interval ONLY on exact single-control comparator identity; omit grouped estimates."""
     if arm_id != expected_arm_id:
         raise ValueError(
             f"Candidate arm mismatch when attaching E6 interval: got {arm_id!r}, expected {expected_arm_id!r}."
         )
-    if comparator_attr != expected_comparator:
+    mapped_attr = _E6_EXACT_COMPARATOR_ATTRS.get(expected_comparator)
+    if mapped_attr is None:
+        # Grouped comparators (e.g. 'rotated_and_uniform_collar_controls') must NEVER inherit
+        # a single control's interval (such as vs_rot180 alone) -> omit grouped estimate cleanly.
+        return None, None, None
+    if comparator_attr is not None and comparator_attr != mapped_attr:
         raise ValueError(
-            f"Comparator mismatch when attaching E6 interval: got {comparator_attr!r}, expected {expected_comparator!r}."
+            f"Comparator mismatch when attaching E6 interval: got {comparator_attr!r}, "
+            f"expected {mapped_attr!r} for comparator {expected_comparator!r}."
         )
     arm = arm_summaries.get(arm_id)
     if arm is None:
@@ -2000,10 +2112,51 @@ def _extract_matched_arm_interval(
         raise ValueError(
             f"Arm summary identity mismatch: stored={getattr(arm, 'arm_id', None)!r}, expected={expected_arm_id!r}."
         )
-    interval = getattr(arm, comparator_attr, None)
+    interval = getattr(arm, mapped_attr, None)
     if interval is None:
         return None, None, None
     return interval.oriented_effect, interval.oriented_ci_low, interval.oriented_ci_high
+
+
+def _validate_e6_spread_report_provenance(
+    spread: Any,
+    archive_root: Path,
+    required_files: tuple[str, ...],
+) -> dict[str, str]:
+    """Fail closed BEFORE packaging if an E6 spread report is synthetic or mismatches archive digests."""
+    report_digests = dict(getattr(spread, "input_digests", None) or {})
+    if not report_digests:
+        raise ValueError(
+            "Refusing to package E6 spread bundle: report.historical_spread.input_digests is empty."
+        )
+    for key, val in report_digests.items():
+        if "synthetic" in str(key).lower() or "synthetic" in str(val).lower():
+            raise ValueError(
+                f"Refusing to package synthetic E6 spread audit as historical California evidence "
+                f"(synthetic provenance marker: {key!r}={val!r})."
+            )
+
+    archive_digests = _collect_archive_hashes(archive_root, required_files)
+    missing_local = [rel for rel in required_files if rel not in archive_digests]
+    if missing_local:
+        raise ValueError(
+            f"Refusing to package E6 spread bundle: archive root lacks required files {missing_local}."
+        )
+
+    mismatches: list[str] = []
+    for rel in required_files:
+        rep_sha = report_digests.get(rel)
+        arch_sha = archive_digests[rel]
+        if rep_sha is None:
+            mismatches.append(f"{rel}: missing from report input_digests")
+        elif str(rep_sha) != str(arch_sha):
+            mismatches.append(f"{rel}: report={str(rep_sha)[:12]} != archive={str(arch_sha)[:12]}")
+    if mismatches:
+        raise ValueError(
+            "Refusing to package E6 spread bundle: report input_digests do not match local archive "
+            f"({'; '.join(mismatches)})."
+        )
+    return {rel: archive_digests[rel] for rel in required_files}
 
 
 def _serialize_paired_interval(interval: Any | None) -> dict[str, float | None] | None:
@@ -2032,6 +2185,7 @@ def package_e6_bundles(
         build_e6_reference_contract,
         build_e6_spread_contract,
         run_e6_study,
+        verify_e6_report_matches_contract,
     )
 
     planned = _inventory_planned_map(inventory)
@@ -2039,21 +2193,33 @@ def package_e6_bundles(
     ts = created_utc or datetime.now(UTC).isoformat()
     emitted: list[dict[str, Any]] = []
 
-    # 1. Freeze E6.reference.behave_and_rotation contract BEFORE scoring (Finding 3)!
+    # 1. Freeze E6.reference.behave_and_rotation contract BEFORE scoring (Finding 5)!
     ref_comp_id = "E6.reference.behave_and_rotation"
     ref_planned = planned[ref_comp_id][1]
-    ref_contract = build_e6_reference_contract(comparator_id=str(ref_planned["comparator"]))
+    base_ref_contract = build_e6_reference_contract(comparator_id=str(ref_planned["comparator"]))
+    ref_contract = base_ref_contract.model_copy(
+        update={
+            "decision": base_ref_contract.decision.model_copy(
+                update={"candidate_id": "pyrothermel_and_stencil_implementation"}
+            ),
+        }
+    )
     report = (
         e6_report
         if e6_report is not None
         else run_e6_study(archive_root, reference_contract=ref_contract)
     )
+    if e6_report is not None:
+        verify_e6_report_matches_contract(report, ref_contract, check_contract_digest=False)
     ref_suite = report.reference_cases
     if getattr(ref_suite, "reference_contract", None) is not None and e6_report is not None:
         ref_contract = ref_suite.reference_contract.model_copy(
             update={
                 "decision": ref_suite.reference_contract.decision.model_copy(
-                    update={"comparator_id": str(ref_planned["comparator"])}
+                    update={
+                        "comparator_id": str(ref_planned["comparator"]),
+                        "candidate_id": "pyrothermel_and_stencil_implementation",
+                    }
                 )
             }
         )
@@ -2132,6 +2298,8 @@ def package_e6_bundles(
         baseline_name=str(ref_planned["comparator"]),
         metric_name="behave_ros_relative_error",
         metric_units="relative_error",
+        metric_direction=ref_contract.inference.direction,
+        alpha=ref_contract.inference.alpha,
         required_checks=_required_checks_map(ref_checks),
         has_observed_truth=True,
         oriented_effect=pb_ref.oriented_effect,
@@ -2155,7 +2323,12 @@ def package_e6_bundles(
         run_id=ref_run_id,
         comparison_id=ref_comp_id,
         adapter_id="e6_behave_reference_l3",
-        adapter_stages=("behave_surface_point", "rotation_symmetry_2d", "orthogonal_fault_check"),
+        adapter_stages=(
+            "behave_surface_point",
+            "finney_eq13_lb",
+            "rotation_symmetry_2d",
+            "orthogonal_fault_check",
+        ),
         omitted_stages=("gridded_landfire_weather_spread",),
         evidence_level=EvidenceLevel.L3_MODEL_REPLAY,
         folds={"n_golden_cases": golden.n_cases, "rotation_angles_deg": [0, 90, 180, 270]},
@@ -2229,7 +2402,9 @@ def package_e6_bundles(
     if spread.resolved and archive_root is not None:
         sp_comp_id = "E6.spread.historical_8fire_hh"
         sp_planned = planned[sp_comp_id][1]
-        sp_digests = _collect_archive_hashes(archive_root, E6_REQUIRED_FILES)
+        # Finding 10: Reject synthetic or digest-mismatched E6 spread reports BEFORE packaging
+        # (never overwrite synthetic markers with real local archive hashes!).
+        sp_digests = _validate_e6_spread_report_provenance(spread, archive_root, E6_REQUIRED_FILES)
         sp_base_contract = build_e6_spread_contract(
             arm_id="full_perimeter",
             weather_arm="HH",
@@ -2239,6 +2414,9 @@ def package_e6_bundles(
         )
         sp_contract = sp_base_contract.model_copy(
             update={
+                "decision": sp_base_contract.decision.model_copy(
+                    update={"candidate_id": "hh_full_perimeter_baseline"}
+                ),
                 "validity": sp_base_contract.validity.model_copy(
                     update={
                         "required_evidence_level": EvidenceLevel.L1_INTEGRITY,
@@ -2249,7 +2427,7 @@ def package_e6_bundles(
                             "g5_comparison_controls_and_arm_binding",
                         ),
                     }
-                )
+                ),
             }
         )
         sp_checks = [
@@ -2265,14 +2443,13 @@ def package_e6_bundles(
             *spread.check_results,
         ]
         sp_run_id = "e6-hist-spread-8fire-hh"
-        # Finding 8: Assert candidate/comparator identity strictly on full_perimeter; preserve None
-        # for absent full-perimeter vs rotated/collar comparisons (NEVER substitute goes_plus_viirs_soft!).
+        # Finding 11: Require exact single-control comparator identity; NEVER assign rot180's
+        # single interval to a grouped 'rotated_and_uniform_collar_controls' claim!
         fp_effect, fp_ci_low, fp_ci_high = _extract_matched_arm_interval(
             spread.arm_summaries,
             arm_id="full_perimeter",
             expected_arm_id="full_perimeter",
-            comparator_attr="vs_rot180",
-            expected_comparator="vs_rot180",
+            expected_comparator=str(sp_planned["comparator"]),
         )
         sp_claim = build_claim_record(
             claim_id="e6.spread.historical_8fire_hh_reconciliation",
@@ -2286,6 +2463,8 @@ def package_e6_bundles(
             baseline_name=str(sp_planned["comparator"]),
             metric_name="growth_dice_and_area_ratio",
             metric_units="dice_coefficient",
+            metric_direction=sp_contract.inference.direction,
+            alpha=sp_contract.inference.alpha,
             required_checks=_required_checks_map(sp_checks),
             has_observed_truth=True,
             missing_evidence_reasons=["spread_perimeter_masks_not_archived_L1_summary_only"],
@@ -2388,7 +2567,7 @@ def _build_manifest_row(
     *,
     sid: str,
     comp: dict[str, Any],
-    matched: tuple[str, str, dict[str, Any], dict[str, Any], dict[str, Any]] | None,
+    matched: tuple[str, Any, dict[str, Any], dict[str, Any], dict[str, Any]] | None,
     missing_reasons: dict[str, str],
     rejected_reason_by_comp: dict[str, list[str]],
 ) -> CaliforniaArmManifestRow:
@@ -2406,10 +2585,13 @@ def _build_manifest_row(
         "is_synthetic_demo": False,
     }
     if matched is not None:
-        rel_name, bundle_sha, manifest, contract, claims_raw = matched
+        rel_name, ver, manifest, contract, claims_raw = matched
+        bundle_sha = ver.bundle_sha256
         claims_list = claims_raw.get("claims", [])
         primary = claims_list[0] if claims_list else {}
-        achieved = str(manifest["evidence_level"])
+        producer_level = str(manifest["evidence_level"])
+        verifier_level = str(ver.verifier_reproduced_level or EvidenceLevel.L1_INTEGRITY.value)
+        verified_stages = tuple(ver.verified_stages)
         input_digests = {
             str(k): str(v) for k, v in sorted((manifest.get("input_digests") or {}).items())
         }
@@ -2423,12 +2605,15 @@ def _build_manifest_row(
         blocking_parts: list[str] = [str(r) for r in (primary.get("blocking_reasons") or [])]
         if replay_scope.startswith("partial_"):
             blocking_parts.append(f"partial_replay_scope:{replay_scope}")
-        if EvidenceLevel(achieved).rank < EvidenceLevel(ceiling).rank:
-            blocking_parts.append(f"achieved_{achieved}_below_inventory_ceiling_{ceiling}")
+        if EvidenceLevel(producer_level).rank < EvidenceLevel(ceiling).rank:
+            blocking_parts.append(f"achieved_{producer_level}_below_inventory_ceiling_{ceiling}")
         return CaliforniaArmManifestRow(
             **base_kwargs,
             availability_mode=bundle_avail,
-            achieved_evidence_level=achieved,
+            achieved_evidence_level=verifier_level,
+            producer_executed_level=producer_level,
+            verifier_reproduced_level=verifier_level,
+            verified_stages=verified_stages,
             status="EVALUATED_HISTORICAL",
             claim_state=str(primary.get("state") or ClaimState.INSUFFICIENT_EVIDENCE.value),
             claim_id=str(primary.get("claim_id")) if primary.get("claim_id") else None,
@@ -2439,7 +2624,10 @@ def _build_manifest_row(
             input_provenance=tuple(sorted(input_digests.keys())),
             input_sha256=input_digests,
             blocking_reason="; ".join(dict.fromkeys(blocking_parts)),
-            reconciliation_notes=f"Verified intact archive-backed bundle ({rel_name}) reconciled against {sid} study runner.",
+            reconciliation_notes=(
+                f"Verified intact archive-backed bundle ({rel_name}; producer={producer_level}, "
+                f"verifier={verifier_level}) reconciled against {sid} study runner."
+            ),
         )
 
     avail = str(comp.get("availability_mode", AvailabilityMode.UNKNOWN.value))
@@ -2494,7 +2682,7 @@ def build_california_reconciliation_manifest(
     missing_reasons = _study_missing_reasons_by_arm(inventory)
     planned = _inventory_planned_map(inventory)
 
-    candidates_by_comp: dict[str, list[tuple[str, str, dict[str, Any], dict[str, Any], dict[str, Any]]]] = {}
+    candidates_by_comp: dict[str, list[tuple[str, Any, dict[str, Any], dict[str, Any], dict[str, Any]]]] = {}
     rejected_reason_by_comp: dict[str, list[str]] = {}
     synthetic_demo_excluded = 0
 
@@ -2538,11 +2726,11 @@ def build_california_reconciliation_manifest(
                 continue
 
             candidates_by_comp.setdefault(comp_id, []).append(
-                (rel_name, ver.bundle_sha256, manifest, contract, meta["claims"])
+                (rel_name, ver, manifest, contract, meta["claims"])
             )
 
     # Order-invariant fail-closed exclusion: exclude colliding duplicates OR any arm with a rejected bundle!
-    matched_bundles: dict[str, tuple[str, str, dict[str, Any], dict[str, Any], dict[str, Any]]] = {}
+    matched_bundles: dict[str, tuple[str, Any, dict[str, Any], dict[str, Any], dict[str, Any]]] = {}
     for comp_id, entries in sorted(candidates_by_comp.items()):
         if comp_id in rejected_reason_by_comp:
             continue

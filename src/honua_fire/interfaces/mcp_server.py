@@ -392,13 +392,13 @@ def _classify_payload_status(
     ):
         return "error", 1, ExecutionErrorClass.MISSING_FILE, joined_errors or "Missing input file."
 
-    if failure_state == "CONTRACT_MISMATCH":
-        return "blocked", 3, ExecutionErrorClass.NONE, joined_errors or "Contract mismatch."
+    if failure_state in {"CONTRACT_MISMATCH", "UNALIGNED_OR_MISSING_ROWS"}:
+        return "blocked", 3, ExecutionErrorClass.NONE, joined_errors or str(failure_state)
 
     if failure_state == "INTEGRITY_FAILURE":
         return "blocked", 4, ExecutionErrorClass.NONE, joined_errors or "Bundle integrity failure."
 
-    if failure_state in {"REPLAY_DIVERGENCE", "REPLAY_REFUSED"}:
+    if failure_state in {"REPLAY_DIVERGENCE", "REPLAY_REFUSED", "RECOMPUTATION_DIVERGED"}:
         return "blocked", 5, ExecutionErrorClass.NONE, joined_errors or str(failure_state)
 
     if payload.get("ok") is False:
@@ -415,8 +415,12 @@ def _build_structured_evidence(payload: Mapping[str, Any]) -> dict[str, Any]:
         "tool",
         "action",
         "ok",
+        "status",
         "evidence_id",
         "evidence_level",
+        "producer_executed_level",
+        "verifier_reproduced_level",
+        "verified_stages",
         "claim_id",
         "claim_state",
         "claim_text",
@@ -430,7 +434,10 @@ def _build_structured_evidence(payload: Mapping[str, Any]) -> dict[str, Any]:
         "contract_digest",
         "run_id",
         "study_id",
+        "comparison_id",
         "comparable",
+        "protocol_compatible",
+        "verified_paired_comparison",
         "differences",
         "left_digest",
         "right_digest",
@@ -462,6 +469,7 @@ def _build_structured_evidence(payload: Mapping[str, Any]) -> dict[str, Any]:
         "challenge_rows",
         "error_rows",
         "bundle_summaries",
+        "errors",
         "error",
     )
     out: dict[str, Any] = {}
@@ -702,12 +710,32 @@ def fire_replay(
             bbox_wgs84=bbox_wgs84,
         )
         enriched: dict[str, Any] = {"tool": "fire_replay", **res}
+        receipt = res.get("receipt") if isinstance(res.get("receipt"), Mapping) else {}
+        replay_ok = (
+            res.get("ok") is True
+            and receipt.get("matched") is True
+            and receipt.get("verification_ok", True) is True
+        )
+        if not replay_ok:
+            divs = receipt.get("divergences") or res.get("errors") or []
+            div_text = "; ".join(str(d) for d in divs) if isinstance(divs, Sequence) and not isinstance(divs, (str, bytes)) else str(divs)
+            enriched["ok"] = False
+            enriched["status"] = res.get("status") if res.get("status") in {"diverged", "integrity_failed"} else "diverged"
+            enriched["recomputation_status"] = res.get("recomputation_status") or "DIVERGED"
+            enriched["evidence_level"] = EvidenceLevel.L1_INTEGRITY.value
+            enriched["claim_state"] = ClaimState.INVALID_EVALUATION.value
+            enriched["failure_state"] = res.get("failure_state") or "REPLAY_DIVERGENCE"
+            if not str(enriched.get("claim_text") or "").startswith("INVALID_EVALUATION"):
+                enriched["claim_text"] = (
+                    f"INVALID_EVALUATION: replay verification diverged — {div_text or enriched['failure_state']}"
+                )
         src = Path(bundle_path)
         if src.is_file():
             meta = read_firebundle_metadata(src)
             enriched["metrics"] = meta.get("metrics", {})
             enriched["manifest"] = {
                 "adapter_id": meta["manifest"].get("adapter_id"),
+                "comparison_id": meta["manifest"].get("comparison_id"),
                 "omitted_stages": meta["manifest"].get("omitted_stages", []),
                 "eval_set_look_count": meta["manifest"].get("eval_set_look_count", 0),
             }
@@ -739,6 +767,7 @@ def fire_compare(
         if res.get("comparable") and Path(left_bundle_path).is_file():
             left_meta = read_firebundle_metadata(Path(left_bundle_path))
             enriched["metrics"] = left_meta.get("metrics", {})
+            enriched["comparison_id"] = left_meta.get("manifest", {}).get("comparison_id")
         return enriched
     except (NetworkPolicyError, SecurityError) as exc:
         return _policy_error_payload(
@@ -933,23 +962,26 @@ def fire_challenge(
             if not bpath.is_file():
                 raise FileNotFoundError(f"Challenge bundle does not exist: {bpath.name}")
             ver = verify_firebundle(bpath)
-            if ver.integrity_status != "INTACT":
+            if not ver.ok:
+                is_tampered = ver.integrity_status != "INTACT"
                 return {
                     "tool": "fire_challenge",
                     "ok": False,
+                    "status": "integrity_failed" if is_tampered else "diverged",
                     "action": "challenge",
                     "suite": suite.lower(),
                     "offline": offline,
-                    "evidence_id": f"challenge-tampered-{bpath.name}",
+                    "evidence_id": f"challenge-{'tampered' if is_tampered else 'diverged'}-{bpath.name}",
                     "evidence_level": EvidenceLevel.L1_INTEGRITY.value,
-                    "claim_id": "challenge.integrity_failure",
+                    "claim_id": "challenge.integrity_failure" if is_tampered else "challenge.recomputation_diverged",
                     "claim_state": ClaimState.INVALID_EVALUATION.value,
                     "claim_text": (
-                        f"INVALID_EVALUATION: challenge target '{bpath.name}' failed integrity verification."
+                        f"INVALID_EVALUATION: challenge target '{bpath.name}' failed "
+                        f"{'integrity' if is_tampered else 'verification'} ({'; '.join(ver.errors)})."
                     ),
                     "limitations": [ver.provenance_note],
-                    "checks_not_run": ["challenge_checks_skipped_due_to_integrity_failure"],
-                    "failure_state": "INTEGRITY_FAILURE",
+                    "checks_not_run": ["challenge_checks_skipped_due_to_verification_failure"],
+                    "failure_state": "INTEGRITY_FAILURE" if is_tampered else "RECOMPUTATION_DIVERGED",
                     "errors": list(ver.errors),
                     "cloud_policy": cloud_policy,
                 }
@@ -1211,7 +1243,7 @@ def fire_summarize_suite(
         bundle_summaries: list[dict[str, Any]] = []
         for bf in sorted(runs_path.glob("*.firebundle")):
             ver = verify_firebundle(bf)
-            if ver.integrity_status == "INTACT":
+            if ver.ok:
                 meta = read_firebundle_metadata(bf)
                 claims_list = meta["claims"].get("claims", [])
                 first_claim = claims_list[0] if claims_list else {}
@@ -1221,7 +1253,8 @@ def fire_summarize_suite(
                         "study_id": meta["manifest"].get("study_id"),
                         "claim_id": first_claim.get("claim_id"),
                         "claim_state": first_claim.get("state"),
-                        "evidence_level": meta["manifest"].get("evidence_level"),
+                        "evidence_level": getattr(ver, "verifier_reproduced_level", None)
+                        or meta["manifest"].get("evidence_level"),
                         "metrics": meta.get("metrics", {}),
                     }
                 )

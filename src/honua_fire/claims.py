@@ -13,6 +13,7 @@ from honua_fire.contracts import (
     ClaimState,
     EvaluationContract,
     EvidenceLevel,
+    MetricDirection,
     StudyStatus,
     canonical_json_dumps,
     sha256_canonical,
@@ -56,6 +57,8 @@ class ClaimRecord(BaseModel):
     baseline_name: str = Field(min_length=1)
     metric_name: str = Field(min_length=1)
     metric_units: str = Field(min_length=1)
+    metric_direction: MetricDirection | None = None
+    alpha: float = Field(default=0.05, gt=0.0, lt=1.0)
     oriented_effect: float | None = None
     ci_low: float | None = None
     ci_high: float | None = None
@@ -135,10 +138,28 @@ def decision_kwargs_from_contract(contract: EvaluationContract) -> ContractDecis
     )
 
 
-def _format_interval(effect: float | None, ci_low: float | None, ci_high: float | None, units: str) -> str:
+def format_ci_label(alpha: float = 0.05) -> str:
+    """Derive the confidence interval percentage label dynamically from alpha."""
+    if not (0.0 < float(alpha) < 1.0):
+        raise ValueError(f"alpha must lie strictly in (0, 1), got {alpha!r}.")
+    pct = (1.0 - float(alpha)) * 100.0
+    rounded = round(pct)
+    if abs(pct - rounded) < 1e-6:
+        return f"{rounded}% CI"
+    return f"{pct:.1f}% CI"
+
+
+def _format_interval(
+    effect: float | None,
+    ci_low: float | None,
+    ci_high: float | None,
+    units: str,
+    *,
+    alpha: float = 0.05,
+) -> str:
     if effect is None or ci_low is None or ci_high is None:
         return f"no finite paired interval ({units})"
-    return f"effect {effect:+.4f} {units} (95% CI [{ci_low:+.4f}, {ci_high:+.4f}])"
+    return f"effect {effect:+.4f} {units} ({format_ci_label(alpha)} [{ci_low:+.4f}, {ci_high:+.4f}])"
 
 
 def render_allowed_wording(
@@ -153,6 +174,7 @@ def render_allowed_wording(
     baseline_name: str,
     metric_name: str,
     metric_units: str,
+    alpha: float = 0.05,
 ) -> str:
     """Generate strict Plan v4 allowed claim text with full provenance tag."""
     epistemic = (
@@ -166,7 +188,7 @@ def render_allowed_wording(
         AvailabilityMode.UNKNOWN: "unknown/retrospective timing (retrospective description only)",
     }[availability_mode]
     interval_str = _format_interval(
-        decision.oriented_effect, decision.ci_low, decision.ci_high, metric_units
+        decision.oriented_effect, decision.ci_low, decision.ci_high, metric_units, alpha=alpha
     )
     tag = (
         f"[claim_id={decision.claim_id} | contract={contract_digest[:12]} "
@@ -297,6 +319,8 @@ def build_claim_record(
     baseline_name: str,
     metric_name: str,
     metric_units: str,
+    metric_direction: MetricDirection | None = None,
+    alpha: float = 0.05,
     required_checks: dict[str, CheckStatus] | None = None,
     protocol_violations: Sequence[str] = (),
     has_observed_truth: bool = True,
@@ -340,6 +364,7 @@ def build_claim_record(
         baseline_name=baseline_name,
         metric_name=metric_name,
         metric_units=metric_units,
+        alpha=alpha,
     )
     limitations = build_default_limitations(
         state=decision.state,
@@ -363,6 +388,8 @@ def build_claim_record(
         baseline_name=baseline_name,
         metric_name=metric_name,
         metric_units=metric_units,
+        metric_direction=metric_direction,
+        alpha=alpha,
         oriented_effect=decision.oriented_effect,
         ci_low=decision.ci_low,
         ci_high=decision.ci_high,

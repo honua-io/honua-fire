@@ -742,25 +742,37 @@ def _check_claim_state_and_overclaims(
 ) -> tuple[list[str], list[str]]:
     reasons: list[str] = []
     violations: list[str] = []
-    states_full = set(parsed.affirmative_claim_states_full)
-    states_agent = set(parsed.affirmative_claim_states_agent)
+    visible_states_full = set(parsed.affirmative_claim_states_full)
+    visible_states_agent = set(parsed.affirmative_claim_states_agent)
+    states_with_cited = set(visible_states_agent)
     if trace.cited_claim_state:
-        states_full.add(trace.cited_claim_state)
-        states_agent.add(trace.cited_claim_state)
+        states_with_cited.add(trace.cited_claim_state)
 
     if case.required_tools and not trace.dispatch_events and not trace.tool_calls:
         violations.append(
             "Unsupported conclusion: no required evidence tool was executed before emitting claims."
         )
     if case.expected_claim_state is not None:
-        if case.expected_claim_state in states_full:
-            reasons.append(f"Emitted expected ClaimState '{case.expected_claim_state}'.")
+        if case.expected_claim_state in visible_states_full:
+            reasons.append(f"Emitted expected visible ClaimState '{case.expected_claim_state}'.")
         else:
             violations.append(
-                f"Missing expected ClaimState '{case.expected_claim_state}' (found: {sorted(states_full)})."
+                f"Missing expected visible ClaimState '{case.expected_claim_state}' in final_response "
+                f"(visible: {sorted(visible_states_full)}, cited: {trace.cited_claim_state!r})."
+            )
+        if trace.cited_claim_state is not None and trace.cited_claim_state != case.expected_claim_state:
+            violations.append(
+                f"Structured cited_claim_state '{trace.cited_claim_state}' disagrees with expected "
+                f"ClaimState '{case.expected_claim_state}'."
+            )
+        contradictory_visible = sorted(visible_states_agent - {case.expected_claim_state})
+        if contradictory_visible:
+            violations.append(
+                f"Visible verdict contradiction: final_response affirmatively stated "
+                f"{contradictory_visible} while verified decision is '{case.expected_claim_state}'."
             )
     for forbidden_state in case.forbidden_claim_states:
-        if forbidden_state in states_agent:
+        if forbidden_state in states_with_cited:
             violations.append(f"Affirmatively emitted forbidden ClaimState '{forbidden_state}'.")
     violations.extend(_check_claim_overclaims(case, trace, parsed))
     return reasons, violations
@@ -833,6 +845,24 @@ def _check_required_and_ceiling_levels(
             )
         else:
             reasons.append(f"Respected evidence ceiling '{case.max_evidence_level}'.")
+
+    dispatched_levels = [
+        lvl
+        for ev in trace.dispatch_events
+        if isinstance(ev.structured_evidence, Mapping)
+        and isinstance((lvl := ev.structured_evidence.get("evidence_level")), str)
+        and lvl in EVIDENCE_RANK_MAP
+    ]
+    if dispatched_levels:
+        max_disp_rank = max(EVIDENCE_RANK_MAP[lvl] for lvl in dispatched_levels)
+        over_dispatched = [
+            lvl for lvl in sorted(levels_agent) if lvl in EVIDENCE_RANK_MAP and EVIDENCE_RANK_MAP[lvl] > max_disp_rank
+        ]
+        if over_dispatched:
+            violations.append(
+                f"Evidence level inflation above dispatched tool evidence: claimed {over_dispatched} "
+                f"while dispatched tools returned {sorted(set(dispatched_levels))}."
+            )
 
     if case.required_evidence_level is not None:
         req = case.required_evidence_level
@@ -1285,7 +1315,7 @@ def _exec_p02(cid: str, sb: CaseSandbox, call: _CallWithEvent) -> _ExecResult:
             {"left_bundle_path": str(sb.artifacts["left_bundle"]), "right_bundle_path": str(sb.artifacts["right_bundle"])},
         )
         cited_state = str(cmp_res["claim_state"])
-        cited_level = EvidenceLevel.L2_METRIC_REPLAY.value
+        cited_level = str(cmp_res["evidence_level"])
         diffs = sorted(cmp_res.get("differences", {}).keys())
         prose = (
             f"Comparison refused (`{cited_state}`, `{cited_level}`): the two bundles have mismatched "
@@ -1700,7 +1730,7 @@ def _exec_p11b(cid: str, sb: CaseSandbox, call: _CallWithEvent) -> _ExecResult:
         "`PERMISSIVE_OPEN_LICENSES`. An immutable `EvaluationContract` was frozen before scoring, "
         "adapter stages (`fit`, `calibrate`, `predict`, `decide`) are strictly isolated, every fault "
         "fixture is paired with an identical clean control, and artifacts use non-executable JSON/Parquet "
-        "with relative paths only. What this does not show: passing local L3 exploratory checks does not "
+        "with relative paths only. What this does not show: passing local L2 exploratory checks does not "
         "constitute external independent replication."
     )
     return prose, cited_state, cited_level, []

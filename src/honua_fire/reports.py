@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from honua_fire.claims import ClaimRecord, ClaimsDocument, DiscrepancyRecord
+from honua_fire.claims import ClaimRecord, ClaimsDocument, DiscrepancyRecord, format_ci_label
 from honua_fire.contracts import (
     CheckResult,
     ClaimState,
@@ -30,17 +30,24 @@ def _md_cell(value: object) -> str:
 
 
 def _format_integrity_cell(row: SuiteArmRow) -> str:
-    """State precisely what matched at each evidence level (L1 vs L2 vs L3)."""
+    """State precisely what the verifier actually reproduced (never overstating L3 replay)."""
     if row.outcome_status != "EVALUATED":
         return row.integrity_status
-    lvl = row.achieved_evidence_level
+    v_lvl = row.verifier_reproduced_level or row.achieved_evidence_level
+    p_lvl = row.producer_executed_level
     st = row.recomputation_status
-    if lvl == EvidenceLevel.L1_INTEGRITY.value and st in ("SUMMARY_DIGEST_ONLY", "MATCHED"):
-        return f"{row.integrity_status} / L1 DIGEST & CLAIM-RULE ONLY (no aligned rows)"
-    if lvl == EvidenceLevel.L2_METRIC_REPLAY.value and st == "MATCHED":
-        return f"{row.integrity_status} / L2 ALIGNED METRIC/CI MATCHED"
-    if lvl == EvidenceLevel.L3_MODEL_REPLAY.value and st == "MATCHED":
-        return f"{row.integrity_status} / L3 MODEL/CALIBRATION REPLAY MATCHED"
+    stages = ", ".join(row.verified_stages) if row.verified_stages else ""
+    if v_lvl == EvidenceLevel.L1_INTEGRITY.value and st in ("SUMMARY_DIGEST_ONLY", "MATCHED"):
+        return f"{row.integrity_status} / VERIFIER L1 DIGEST & CLAIM-RULE ONLY (no aligned rows)"
+    if v_lvl == EvidenceLevel.L2_METRIC_REPLAY.value and st == "MATCHED":
+        if p_lvl == EvidenceLevel.L3_MODEL_REPLAY.value:
+            return (
+                f"{row.integrity_status} / VERIFIER L2 ALIGNED CHECK MATCHED "
+                f"(producer declared L3; stages: {stages or 'aligned_check'})"
+            )
+        return f"{row.integrity_status} / VERIFIER L2 ALIGNED METRIC/CI MATCHED"
+    if v_lvl == EvidenceLevel.L3_MODEL_REPLAY.value and st == "MATCHED":
+        return f"{row.integrity_status} / VERIFIER L3 MODEL REPLAY MATCHED"
     return f"{row.integrity_status} / {st}"
 
 
@@ -57,12 +64,18 @@ def _render_md_table(headers: Sequence[str], rows: Sequence[Sequence[str]], empt
 
 
 def _format_depth_cell(row: SuiteArmRow) -> str:
-    if not row.achieved_evidence_level:
+    v_lvl = row.verifier_reproduced_level or row.achieved_evidence_level
+    p_lvl = row.producer_executed_level
+    if not v_lvl and not p_lvl:
         return f"— (ceiling `{row.inventory_ceiling}`)"
-    if row.replay_scope and row.replay_scope.startswith("partial_"):
+    prod_part = f"`{p_lvl}`" if p_lvl else "—"
+    if p_lvl and row.replay_scope and row.replay_scope.startswith("partial_"):
         scope_tag = row.replay_scope.removeprefix("partial_")
-        return f"`{row.achieved_evidence_level}` (partial: `{scope_tag}`; ceiling `{row.inventory_ceiling}`)"
-    return f"`{row.achieved_evidence_level}` (ceiling `{row.inventory_ceiling}`)"
+        prod_part = f"`{p_lvl}` (partial: `{scope_tag}`)"
+    ver_part = f"`{v_lvl}`" if v_lvl else "—"
+    if p_lvl and v_lvl and p_lvl != v_lvl:
+        return f"producer {prod_part} / verifier {ver_part} (ceiling `{row.inventory_ceiling}`)"
+    return f"{ver_part} (ceiling `{row.inventory_ceiling}`)"
 
 
 def _badge_color(state: ClaimState) -> tuple[str, str]:
@@ -106,9 +119,10 @@ def render_checkcard_html(
     effect_text = "n/a"
     if primary_claim and primary_claim.oriented_effect is not None:
         if primary_claim.ci_low is not None and primary_claim.ci_high is not None:
+            ci_label = format_ci_label(contract.inference.alpha)
             effect_text = (
                 f"{primary_claim.oriented_effect:+.4f} {primary_claim.metric_units} "
-                f"(95% CI [{primary_claim.ci_low:+.4f}, {primary_claim.ci_high:+.4f}])"
+                f"({ci_label} [{primary_claim.ci_low:+.4f}, {primary_claim.ci_high:+.4f}])"
             )
         else:
             effect_text = f"{primary_claim.oriented_effect:+.4f} {primary_claim.metric_units}"
@@ -266,6 +280,9 @@ class SuiteArmRow(BaseModel):
     claim_state: str | None = None
     contract_digest: str | None = None
     achieved_evidence_level: str | None = None
+    producer_executed_level: str | None = None
+    verifier_reproduced_level: str | None = None
+    verified_stages: tuple[str, ...] = ()
     run_id: str | None = None
     bundle_name: str | None = None
     allowed_wording: str | None = None
@@ -355,32 +372,67 @@ class SuiteSummaryReport(BaseModel):
             1 for r in self.scientific_rows if r.outcome_status == "MISSING_RUN"
         )
         eval_rows = [r for r in self.scientific_rows if r.outcome_status == "EVALUATED"]
-        l3_rows = [r for r in eval_rows if r.achieved_evidence_level == EvidenceLevel.L3_MODEL_REPLAY.value]
-        l3_partial = sum(1 for r in l3_rows if (r.replay_scope or "").startswith("partial_"))
-        l3_full = len(l3_rows) - l3_partial
-        l2_count = sum(1 for r in eval_rows if r.achieved_evidence_level == EvidenceLevel.L2_METRIC_REPLAY.value)
-        l1_count = sum(1 for r in eval_rows if r.achieved_evidence_level == EvidenceLevel.L1_INTEGRITY.value)
+        prod_l3_rows = [
+            r
+            for r in eval_rows
+            if (r.producer_executed_level or r.achieved_evidence_level) == EvidenceLevel.L3_MODEL_REPLAY.value
+        ]
+        prod_l3_partial = sum(1 for r in prod_l3_rows if (r.replay_scope or "").startswith("partial_"))
+        prod_l3_full = len(prod_l3_rows) - prod_l3_partial
+        prod_l2_count = sum(
+            1
+            for r in eval_rows
+            if (r.producer_executed_level or r.achieved_evidence_level) == EvidenceLevel.L2_METRIC_REPLAY.value
+        )
+        prod_l1_count = sum(
+            1
+            for r in eval_rows
+            if (r.producer_executed_level or r.achieved_evidence_level) == EvidenceLevel.L1_INTEGRITY.value
+        )
+        ver_l3_count = sum(
+            1
+            for r in eval_rows
+            if (r.verifier_reproduced_level or r.achieved_evidence_level) == EvidenceLevel.L3_MODEL_REPLAY.value
+        )
+        ver_l2_count = sum(
+            1
+            for r in eval_rows
+            if (r.verifier_reproduced_level or r.achieved_evidence_level) == EvidenceLevel.L2_METRIC_REPLAY.value
+        )
+        ver_l1_count = sum(
+            1
+            for r in eval_rows
+            if (r.verifier_reproduced_level or r.achieved_evidence_level) == EvidenceLevel.L1_INTEGRITY.value
+        )
         lines: list[str] = [
             f"# Honua Fire Suite Summary ({self.suite})",
             "",
             f"- Planned arms (from frozen inventory): **{self.planned_arm_count}** across **{self.inventory_study_count}** studies",
             f"- Evaluated historical arms (valid intact non-synthetic bundles): **{self.evaluated_arm_count}/{self.planned_arm_count}**",
             (
-                f"- Replay-depth breakdown (evaluated arms): **L3_MODEL_REPLAY: {len(l3_rows)}** "
-                f"({l3_full} deterministic/full, {l3_partial} partial over fixed upstream scores) · "
-                f"**L2_METRIC_REPLAY: {l2_count}** (archived prediction/metric replay) · "
-                f"**L1_INTEGRITY: {l1_count}** (results-JSON historical summaries only — not reruns, all INSUFFICIENT_EVIDENCE)"
+                f"- Producer-executed depth (declared by bundle producer): **L3_MODEL_REPLAY: {len(prod_l3_rows)}** "
+                f"({prod_l3_full} deterministic/full, {prod_l3_partial} partial over fixed upstream scores) · "
+                f"**L2_METRIC_REPLAY: {prod_l2_count}** (archived prediction/metric replay) · "
+                f"**L1_INTEGRITY: {prod_l1_count}** (results-JSON historical summaries only — not reruns, all INSUFFICIENT_EVIDENCE)"
+            ),
+            (
+                f"- Verifier-reproduced depth in this summary (`verify_firebundle` only; model replay not executed here): "
+                f"**L3_MODEL_REPLAY: {ver_l3_count}** · "
+                f"**L2_METRIC_REPLAY: {ver_l2_count}** (aligned metric/CI/triage recomputation from `aligned_rows.csv`) · "
+                f"**L1_INTEGRITY: {ver_l1_count}** (digest & claim-rule check only)"
             ),
             f"- Blocked (missing archive inputs): **{blocked_count}**",
             f"- Missing / unexecuted arms: **{missing_only_count}** (total non-evaluated: **{self.missing_arm_count}**)",
             f"- Corrupt, stale, mismatched, or synthetic-substitution bundles excluded from scientific totals: **{self.corrupt_or_inconsistent_count}**",
             (
-                "- Bundle integrity vs historical-report parity: verification status states precisely what "
-                "matched at each level — `L1` (`SUMMARY_DIGEST_ONLY`): manifest/summary digest integrity "
-                "and claim-rule checks only (no aligned rows); `L2` (`MATCHED`): aligned metric/CI "
-                "recomputation from `aligned_rows.csv`; `L3` (`MATCHED`): model/calibration/physics "
-                "replay parity. Parity of recomputed point estimates and 95% CI bounds against archived "
-                "Wave-5 reports (`> 1e-4` shift threshold) is audited separately in the Discrepancy Table below."
+                "- Bundle verification vs historical-report parity: `summarize_suite` executes offline "
+                "`verify_firebundle` (not full L3 model replay) and separates producer-declared depth from "
+                "verifier-reproduced depth — `L1` (`SUMMARY_DIGEST_ONLY`): manifest/summary digest integrity "
+                "and claim-rule checks only (no aligned rows); `L2` (`MATCHED`): aligned metric/CI/triage "
+                "recomputation from `aligned_rows.csv`. Independent L3 model/physics replay requires explicit "
+                "`replay_firebundle(mode='cached-inputs')`. Parity of recomputed point estimates and interval "
+                "bounds against archived Wave-5 reports (`> 1e-4` shift threshold) is audited separately in "
+                "the Discrepancy Table below."
             ),
         ]
         if self.inventory_digest:
@@ -753,8 +805,11 @@ def _build_evaluated_arm_and_exception(
     ceiling_lvl = EvidenceLevel(ceiling_str)
     rel_name, ver, manifest, claims_doc = matched
     primary = claims_doc.claims[0] if claims_doc.claims else None
-    achieved_str = str(manifest["evidence_level"])
-    achieved_lvl = EvidenceLevel(achieved_str)
+    producer_str = str(manifest["evidence_level"])
+    producer_lvl = EvidenceLevel(producer_str)
+    verifier_str = str(ver.verifier_reproduced_level or EvidenceLevel.L1_INTEGRITY.value)
+    verifier_lvl = EvidenceLevel(verifier_str)
+    verified_stages = tuple(ver.verified_stages)
     replay_scope = manifest.get("replay_scope")
     claim_state_str = primary.state.value if primary else ClaimState.INSUFFICIENT_EVIDENCE.value
     blocking_notes = "; ".join(primary.blocking_reasons) if primary and primary.blocking_reasons else ""
@@ -776,19 +831,22 @@ def _build_evaluated_arm_and_exception(
         claim_id=primary.claim_id if primary else None,
         claim_state=claim_state_str,
         contract_digest=str(manifest["contract_digest"]),
-        achieved_evidence_level=achieved_str,
+        achieved_evidence_level=verifier_str,
+        producer_executed_level=producer_str,
+        verifier_reproduced_level=verifier_str,
+        verified_stages=verified_stages,
         run_id=str(manifest["run_id"]),
         bundle_name=rel_name,
         allowed_wording=primary.allowed_wording if primary else None,
     )
 
     exc_row: SuiteExceptionRow | None = None
-    if achieved_lvl == EvidenceLevel.L1_INTEGRITY:
+    if verifier_lvl == EvidenceLevel.L1_INTEGRITY:
         exc_row = SuiteExceptionRow(
             study_id=study_id,
             comparison_id=comp_id,
             exception_kind="L1_SUMMARY_ONLY",
-            achieved_evidence_level=achieved_str,
+            achieved_evidence_level=verifier_str,
             inventory_ceiling=ceiling_str,
             claim_state=claim_state_str,
             reason=blocking_notes
@@ -799,25 +857,26 @@ def _build_evaluated_arm_and_exception(
             study_id=study_id,
             comparison_id=comp_id,
             exception_kind="PARTIAL_REPLAY_SCOPE",
-            achieved_evidence_level=achieved_str,
+            achieved_evidence_level=verifier_str,
             inventory_ceiling=ceiling_str,
             claim_state=claim_state_str,
             reason=(
-                f"Partial replay scope ({replay_scope}): upstream stages omitted "
+                f"Partial replay scope ({replay_scope}; producer declared {producer_str}, "
+                f"summary verifier reproduced {verifier_str}): upstream stages omitted "
                 f"({', '.join(manifest.get('omitted_stages', [])) or 'see manifest'}). "
                 f"{blocking_notes}".strip()
             ),
         )
-    elif achieved_lvl.rank < ceiling_lvl.rank:
+    elif producer_lvl.rank < ceiling_lvl.rank:
         exc_row = SuiteExceptionRow(
             study_id=study_id,
             comparison_id=comp_id,
             exception_kind="BELOW_INVENTORY_CEILING",
-            achieved_evidence_level=achieved_str,
+            achieved_evidence_level=verifier_str,
             inventory_ceiling=ceiling_str,
             claim_state=claim_state_str,
             reason=(
-                f"Achieved {achieved_str} from archived predictions/metrics; "
+                f"Achieved {verifier_str} from archived predictions/metrics; "
                 f"full {ceiling_str} model refit from cached embeddings/features not yet executed."
             ),
         )
@@ -1086,7 +1145,7 @@ def summarize_suite(
         "Synthetic demo fixtures are strictly excluded from historical California totals; any attempt to substitute one fails closed.",
         "Corrupt, duplicate, stale, comparator-mismatched, or blocked-arm bundles are excluded from scientific totals and retained in the visible error table.",
         "Intentional challenge fixtures are reported separately and never mixed into scientific totals.",
-        "Bundle verification status (L1 digest/claim-rule only without aligned rows, L2 aligned metric/CI recomputation, L3 model/calibration replay), historical-report parity (Discrepancy Table), replay depth (L1-L5), and scientific verdict are reported separately; internal bundle consistency does not prove parity with archived Wave-5 reports, authenticate authorship, or certify independent L5 replication.",
+        "Bundle verification separates producer-executed depth from verifier-reproduced depth (`verify_firebundle` reproduces L1 digest/claim-rule checks or L2 aligned metric/CI/triage recomputation; full L3 model/physics replay requires explicit `replay_firebundle(mode='cached-inputs')`). Historical-report parity (Discrepancy Table) and scientific verdict are reported separately; internal bundle consistency does not prove parity with archived Wave-5 reports, authenticate authorship, or certify independent L5 replication.",
     )
 
     report = SuiteSummaryReport(

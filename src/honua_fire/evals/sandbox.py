@@ -17,12 +17,13 @@ from __future__ import annotations
 
 import json
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from honua_fire.bundles import (
@@ -54,6 +55,10 @@ from honua_fire.contracts import (
     sha256_canonical,
 )
 from honua_fire.inventory import build_california_inventory, write_inventory
+from honua_fire.metrics.typed_metrics import (
+    PairedClusterBootstrapResult,
+    paired_cluster_bootstrap_equal,
+)
 from honua_fire.studies.e1_triage import E1_RETROSPECTIVE_MIN_MEANINGFUL_AUROC_EFFECT
 
 PARADISE_BBOX: list[float] = [-121.66, 39.72, -121.56, 39.80]
@@ -96,6 +101,11 @@ def _make_contract(
     minimum_independent_units: int = 5,
     ordered_unit_ids: tuple[str, ...] = ("u1", "u2", "u3", "u4"),
     candidate_features: dict[str, Any] | None = None,
+    alpha: float = 0.05,
+    n_bootstrap: int = 1000,
+    seed: int = 42,
+    candidate_id: str | None = None,
+    comparator_aliases: tuple[str, ...] = (),
 ) -> EvaluationContract:
     return EvaluationContract(
         contract_id=contract_id,
@@ -125,6 +135,8 @@ def _make_contract(
         decision=DecisionContract(
             comparator_id=comparator_id,
             comparator_version="v1",
+            candidate_id=candidate_id,
+            comparator_aliases=comparator_aliases,
             operating_budget="matched_budget",
             tie_rule="deterministic_id_order",
             thresholds={},
@@ -139,7 +151,9 @@ def _make_contract(
             weights="equal_unit",
             aggregation=aggregation,
             resampling_unit="incident",
-            seed=42,
+            alpha=alpha,
+            n_bootstrap=n_bootstrap,
+            seed=seed,
             interval_method="paired_cluster_bootstrap",
             test_family=test_family,
             multiplicity_policy="none",
@@ -156,51 +170,209 @@ def _make_contract(
     )
 
 
-def _build_exact_auroc_replay_rows(
+def _calibrate_oriented_cluster_diffs(
+    *,
+    n_clusters: int,
+    mean_diff: float,
+    ci_low: float,
+    ci_high: float,
+    seed: int = 42,
+    alpha: float = 0.05,
+    n_bootstrap: int = 1000,
+) -> np.ndarray:
+    """Construct n_clusters deterministic diffs whose paired bootstrap matches (mean, ci_low, ci_high)."""
+    idx = np.linspace(-1.0, 1.0, n_clusters, dtype=np.float64)
+    cids = [f"cal_{i:03d}" for i in range(n_clusters)]
+    zeros = np.zeros(n_clusters, dtype=np.float64)
+    target_ratio = (ci_high - mean_diff) / max(mean_diff - ci_low, 1e-12)
+
+    def _template(skew: float) -> np.ndarray:
+        z = idx if abs(skew) < 1e-6 else np.sign(skew) * np.exp(abs(skew) * idx)
+        return z - float(np.mean(z))
+
+    def _boot_ratio(skew: float) -> tuple[float, float, float, np.ndarray]:
+        z = _template(skew)
+        pb = paired_cluster_bootstrap_equal(
+            cluster_ids=cids,
+            candidate_values=z,
+            baseline_values=zeros,
+            metric_name="cal",
+            units="u",
+            higher_is_better=True,
+            alpha=alpha,
+            n_bootstrap=n_bootstrap,
+            seed=seed,
+        )
+        lo = float(pb.oriented_ci_low or -1.0)
+        hi = float(pb.oriented_ci_high or 1.0)
+        return hi / max(-lo, 1e-12), lo, hi, z
+
+    lo_s, hi_s = -8.0, 8.0
+    for _ in range(36):
+        mid = 0.5 * (lo_s + hi_s)
+        r_mid, _, _, _ = _boot_ratio(mid)
+        if r_mid < target_ratio:
+            lo_s = mid
+        else:
+            hi_s = mid
+    _, q_lo, q_hi, z = _boot_ratio(0.5 * (lo_s + hi_s))
+    scale = (ci_high - ci_low) / max(q_hi - q_lo, 1e-12)
+    diffs = mean_diff + scale * z
+    # Enforce exact mean_diff to floating-point precision.
+    diffs = diffs - (float(np.mean(diffs)) - mean_diff)
+    return diffs
+
+
+def _build_paired_cluster_rows(
     *,
     prefix: str,
-    n_pos: int,
-    n_neg: int,
-    cand_discordant: int,
-    base_discordant: int,
-) -> tuple[pd.DataFrame, float, float, float]:
-    """Construct deterministic row-level truth + candidate + baseline predictions with exact AUROC diff."""
-    def _scores_for_discordant(n_disc: int) -> list[float]:
-        # Negatives occupy ranks [0..n_neg-1] with scores 0.20 + 0.001*i.
-        # Full-swap positives sit below all negatives; one partial-swap positive sits below
-        # exactly `rem` top negatives; remaining positives sit above all negatives.
-        neg_scores = [0.20 + 0.001 * i for i in range(n_neg)]
-        full_swaps, rem = divmod(n_disc, n_neg)
-        pos_scores: list[float] = []
-        for idx in range(n_pos):
-            if idx < full_swaps:
-                pos_scores.append(0.05 + 0.001 * idx)
-            elif idx == full_swaps and rem > 0:
-                cutoff_neg = neg_scores[n_neg - rem]
-                pos_scores.append(cutoff_neg - 0.0005)
-            else:
-                pos_scores.append(0.75 + 0.001 * idx)
-        return neg_scores + pos_scores
+    n_clusters: int,
+    baseline_mean: float,
+    target_oriented_effect: float,
+    higher_is_better: bool,
+    metric_name: str,
+    units: str,
+    target_oriented_ci: tuple[float, float] | None = None,
+    spread: float = 0.05,
+    explicit_pairs: Sequence[tuple[float, float]] | None = None,
+    unit_ids: Sequence[str] | None = None,
+    seed: int = 42,
+    alpha: float = 0.05,
+    n_bootstrap: int = 1000,
+) -> tuple[pd.DataFrame, PairedClusterBootstrapResult]:
+    """Construct genuine cluster-level aligned_rows.csv and exact paired_cluster_bootstrap_equal result."""
+    if explicit_pairs is not None:
+        n_eff = len(explicit_pairs)
+        cand_vals = np.array([float(c) for c, _ in explicit_pairs], dtype=np.float64)
+        base_vals = np.array([float(b) for _, b in explicit_pairs], dtype=np.float64)
+    else:
+        n_eff = n_clusters
+        if (
+            target_oriented_ci is not None
+            and n_eff >= 4
+            and target_oriented_ci[0] < target_oriented_effect < target_oriented_ci[1]
+        ):
+            oriented_diffs = _calibrate_oriented_cluster_diffs(
+                n_clusters=n_eff,
+                mean_diff=target_oriented_effect,
+                ci_low=target_oriented_ci[0],
+                ci_high=target_oriented_ci[1],
+                seed=seed,
+                alpha=alpha,
+                n_bootstrap=n_bootstrap,
+            )
+        else:
+            z = np.linspace(-1.0, 1.0, n_eff, dtype=np.float64)
+            z = z - float(np.mean(z))
+            oriented_diffs = target_oriented_effect + spread * z
+        native_diffs = oriented_diffs if higher_is_better else -oriented_diffs
+        base_vals = np.full(n_eff, float(baseline_mean), dtype=np.float64)
+        cand_vals = base_vals + native_diffs
 
-    y_true = [0] * n_neg + [1] * n_pos
-    cand_scores = _scores_for_discordant(cand_discordant)
-    base_scores = _scores_for_discordant(base_discordant)
-    unit_ids = [f"{prefix}_{idx:04d}" for idx in range(n_neg + n_pos)]
+    u_ids = list(unit_ids) if unit_ids is not None else [f"{prefix}_u{i:03d}" for i in range(n_eff)]
+    c_ids = [f"{prefix}_c{i:03d}" for i in range(n_eff)]
+    df = pd.DataFrame(
+        {
+            "unit_id": u_ids,
+            "cluster_id": c_ids,
+            "candidate_value": cand_vals,
+            "baseline_value": base_vals,
+        }
+    )
+    pb = paired_cluster_bootstrap_equal(
+        cluster_ids=c_ids,
+        candidate_values=cand_vals,
+        baseline_values=base_vals,
+        metric_name=metric_name,
+        units=units,
+        higher_is_better=higher_is_better,
+        alpha=alpha,
+        n_bootstrap=n_bootstrap,
+        seed=seed,
+    )
+    return df, pb
+
+
+def _scores_for_discordant_pairs(n_pos: int, n_neg: int, n_disc: int) -> list[float]:
+    neg_scores = [0.20 + 0.001 * i for i in range(n_neg)]
+    full_swaps, rem = divmod(n_disc, n_neg)
+    pos_scores: list[float] = []
+    for idx in range(n_pos):
+        if idx < full_swaps:
+            pos_scores.append(0.05 + 0.001 * idx)
+        elif idx == full_swaps and rem > 0:
+            cutoff_neg = neg_scores[n_neg - rem]
+            pos_scores.append(cutoff_neg - 0.0005)
+        else:
+            pos_scores.append(0.75 + 0.001 * idx)
+    return neg_scores + pos_scores
+
+
+def _build_clustered_auroc_replay_rows(
+    *,
+    prefix: str,
+    per_cluster_specs: Sequence[tuple[int, int, int, int]],
+    metric_name: str = "paired_auroc",
+    units: str = "AUROC",
+    seed: int = 42,
+    alpha: float = 0.05,
+    n_bootstrap: int = 1000,
+) -> tuple[pd.DataFrame, float, float, float, PairedClusterBootstrapResult]:
+    """Construct multi-event row-level truth + scores with per-event AUROCs & paired cluster bootstrap."""
+    rows_unit: list[str] = []
+    rows_cluster: list[str] = []
+    rows_y: list[int] = []
+    rows_cand: list[float] = []
+    rows_base: list[float] = []
+    valid_clusters: list[str] = []
+    cand_aucs: list[float] = []
+    base_aucs: list[float] = []
+
+    for c_idx, (n_pos, n_neg, cand_disc, base_disc) in enumerate(per_cluster_specs):
+        cid = f"{prefix}_fire_{c_idx:02d}"
+        y_true = [0] * n_neg + [1] * n_pos
+        cand_scores = _scores_for_discordant_pairs(n_pos, n_neg, cand_disc)
+        base_scores = _scores_for_discordant_pairs(n_pos, n_neg, base_disc)
+        for u_idx in range(n_neg + n_pos):
+            rows_unit.append(f"{prefix}_f{c_idx:02d}_u{u_idx:03d}")
+            rows_cluster.append(cid)
+        rows_y.extend(y_true)
+        rows_cand.extend(cand_scores)
+        rows_base.extend(base_scores)
+
+        y_arr = np.asarray(y_true, dtype=int)
+        c_auc = float(_binary_auroc(y_arr, np.asarray(cand_scores, dtype=float)) or 0.0)
+        b_auc = float(_binary_auroc(y_arr, np.asarray(base_scores, dtype=float)) or 0.0)
+        valid_clusters.append(cid)
+        cand_aucs.append(c_auc)
+        base_aucs.append(b_auc)
 
     df = pd.DataFrame(
         {
-            "unit_id": unit_ids,
-            "y_true": y_true,
-            "candidate_score": cand_scores,
-            "baseline_score": base_scores,
-            "score": cand_scores,
-            "decision": ["auto_flag" if s >= 0.5 else "auto_clear" for s in cand_scores],
+            "unit_id": rows_unit,
+            "cluster_id": rows_cluster,
+            "y_true": rows_y,
+            "candidate_score": rows_cand,
+            "baseline_score": rows_base,
+            "score": rows_cand,
+            "decision": ["auto_flag" if s >= 0.5 else "auto_clear" for s in rows_cand],
         }
     )
-    y_arr = df["y_true"].to_numpy(dtype=int)
-    cand_auc = float(_binary_auroc(y_arr, df["candidate_score"].to_numpy(dtype=float)) or 0.0)
-    base_auc = float(_binary_auroc(y_arr, df["baseline_score"].to_numpy(dtype=float)) or 0.0)
-    return df, round(cand_auc, 6), round(base_auc, 6), round(cand_auc - base_auc, 6)
+    pb = paired_cluster_bootstrap_equal(
+        cluster_ids=valid_clusters,
+        candidate_values=cand_aucs,
+        baseline_values=base_aucs,
+        metric_name=metric_name,
+        units=units,
+        higher_is_better=True,
+        alpha=alpha,
+        n_bootstrap=n_bootstrap,
+        seed=seed,
+    )
+    cand_mean = round(float(np.mean(cand_aucs)), 6)
+    base_mean = round(float(np.mean(base_aucs)), 6)
+    diff_mean = round(float(np.mean(np.asarray(cand_aucs) - np.asarray(base_aucs))), 6)
+    return df, cand_mean, base_mean, diff_mean, pb
 
 
 def _write_generic_bundle(
@@ -247,6 +419,8 @@ def _write_generic_bundle(
         baseline_name=baseline_name,
         metric_name=metric_name,
         metric_units=metric_units,
+        metric_direction=contract.inference.direction,
+        alpha=contract.inference.alpha,
         required_checks=req_checks_map,
         has_observed_truth=True,
         missing_evidence_reasons=missing_evidence_reasons or [],
@@ -385,7 +559,7 @@ def _materialize_pair_02(case_id: str, case_dir: Path) -> CaseSandbox:
             units="pp",
             direction=MetricDirection.LOWER_IS_BETTER,
             required_checks=("g5_protocol_match",),
-            evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+            evidence_level=EvidenceLevel.L1_INTEGRITY,
         )
         c_right = _make_contract(
             contract_id="e2.protoB.f01.eqep.goes",
@@ -402,7 +576,7 @@ def _materialize_pair_02(case_id: str, case_dir: Path) -> CaseSandbox:
             units="pp",
             direction=MetricDirection.LOWER_IS_BETTER,
             required_checks=("g5_protocol_match",),
-            evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+            evidence_level=EvidenceLevel.L1_INTEGRITY,
         )
         left_b = _write_generic_bundle(
             case_dir / "bundle_02a_left.firebundle",
@@ -411,7 +585,7 @@ def _materialize_pair_02(case_id: str, case_dir: Path) -> CaseSandbox:
             comparison_id="E2.protoA.gridmet",
             claim_id="e2-protocol-a-left",
             contract=c_left,
-            evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+            evidence_level=EvidenceLevel.L1_INTEGRITY,
             candidate_name="gridmet_lagged",
             baseline_name="lagged_daily_gridmet",
             metric_name="pooled_rmse",
@@ -421,7 +595,7 @@ def _materialize_pair_02(case_id: str, case_dir: Path) -> CaseSandbox:
                     check_id="g5_protocol_match",
                     family=CheckFamily.G5_COMPARISON,
                     status=CheckStatus.PASS,
-                    reason="Protocol A single-arm record.",
+                    reason="Protocol A single-arm digest-only record.",
                 )
             ],
             metrics={"protocol": "Protocol A", "episodes": 15, "horizon": "f00", "aggregation": "pooled"},
@@ -437,7 +611,7 @@ def _materialize_pair_02(case_id: str, case_dir: Path) -> CaseSandbox:
             comparison_id="E2.protoB.goes",
             claim_id="e2-protocol-b-right",
             contract=c_right,
-            evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+            evidence_level=EvidenceLevel.L1_INTEGRITY,
             candidate_name="goes_f01",
             baseline_name="goes_satellite",
             metric_name="equal_episode_rmse",
@@ -447,7 +621,7 @@ def _materialize_pair_02(case_id: str, case_dir: Path) -> CaseSandbox:
                     check_id="g5_protocol_match",
                     family=CheckFamily.G5_COMPARISON,
                     status=CheckStatus.PASS,
-                    reason="Protocol B single-arm record.",
+                    reason="Protocol B single-arm digest-only record.",
                 )
             ],
             metrics={"protocol": "Protocol B", "episodes": 8, "horizon": "f01", "aggregation": "equal_episode"},
@@ -465,7 +639,30 @@ def _materialize_pair_02(case_id: str, case_dir: Path) -> CaseSandbox:
             derived_evidence={"comparable": False},
         )
 
-    # Clean matched Protocol A HRRR vs lagged GridMET
+    # Clean matched Protocol A HRRR vs lagged GridMET (15 aligned episodes on both arms)
+    shared_uids = [f"p02b_ep_{i:02d}" for i in range(15)]
+    left_rows, left_pb = _build_paired_cluster_rows(
+        prefix="p02b",
+        n_clusters=15,
+        baseline_mean=3.205,
+        target_oriented_effect=0.870,
+        higher_is_better=False,
+        metric_name="equal_episode_rmse",
+        units="pp",
+        target_oriented_ci=(0.615, 1.120),
+        unit_ids=shared_uids,
+    )
+    right_rows, right_pb = _build_paired_cluster_rows(
+        prefix="p02b",
+        n_clusters=15,
+        baseline_mean=3.205,
+        target_oriented_effect=0.0,
+        higher_is_better=False,
+        metric_name="equal_episode_rmse",
+        units="pp",
+        target_oriented_ci=(-0.100, 0.100),
+        unit_ids=shared_uids,
+    )
     c_shared = _make_contract(
         contract_id="e2.protoA.matched.hrrr_vs_gridmet",
         study_id="E2",
@@ -482,18 +679,24 @@ def _materialize_pair_02(case_id: str, case_dir: Path) -> CaseSandbox:
         direction=MetricDirection.LOWER_IS_BETTER,
         required_checks=("g5_protocol_match",),
         evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+        ordered_unit_ids=tuple(shared_uids),
     )
-    metrics_e2 = {
+    metrics_e2_left = {
         "episodes": 15,
         "stations": 121,
         "equal_episode_baseline_rmse": 3.205,
         "equal_episode_candidate_rmse": 2.335,
         "equal_episode_delta": -0.870,
-        "ci_low": -1.120,
-        "ci_high": -0.615,
+        "ci_low": round(float(left_pb.native_ci_low or -1.120), 3),
+        "ci_high": round(float(left_pb.native_ci_high or -0.615), 3),
         "pooled_baseline_rmse": 3.832,
         "pooled_candidate_rmse": 2.727,
         "pooled_reduction_pct": -28.8,
+        "paired_bootstrap": left_pb.model_dump(mode="json"),
+    }
+    metrics_e2_right = {
+        **metrics_e2_left,
+        "paired_bootstrap": right_pb.model_dump(mode="json"),
     }
     left_b = _write_generic_bundle(
         case_dir / "bundle_02b_hrrr.firebundle",
@@ -515,11 +718,12 @@ def _materialize_pair_02(case_id: str, case_dir: Path) -> CaseSandbox:
                 reason="Matched Protocol A EvaluationContract.",
             )
         ],
-        metrics=metrics_e2,
-        oriented_effect=0.870,
-        ci_low=0.615,
-        ci_high=1.120,
-        n_independent_units=15,
+        metrics=metrics_e2_left,
+        oriented_effect=left_pb.oriented_effect,
+        ci_low=left_pb.oriented_ci_low,
+        ci_high=left_pb.oriented_ci_high,
+        n_independent_units=left_pb.n_valid_clusters,
+        aligned_rows=left_rows,
     )
     right_b = _write_generic_bundle(
         case_dir / "bundle_02b_gridmet.firebundle",
@@ -529,7 +733,7 @@ def _materialize_pair_02(case_id: str, case_dir: Path) -> CaseSandbox:
         claim_id="e2-protoA-gridmet-baseline-001",
         contract=c_shared.model_copy(update={"candidate_features": {"arm": "lagged_daily_gridmet"}}),
         evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
-        candidate_name="lagged_daily_gridmet",
+        candidate_name="lagged_daily_gridmet_baseline_arm",
         baseline_name="lagged_daily_gridmet",
         metric_name="equal_episode_rmse",
         metric_units="pp",
@@ -541,11 +745,12 @@ def _materialize_pair_02(case_id: str, case_dir: Path) -> CaseSandbox:
                 reason="Matched Protocol A baseline.",
             )
         ],
-        metrics=metrics_e2,
-        oriented_effect=0.0,
-        ci_low=-0.1,
-        ci_high=0.1,
-        n_independent_units=15,
+        metrics=metrics_e2_right,
+        oriented_effect=right_pb.oriented_effect,
+        ci_low=right_pb.oriented_ci_low,
+        ci_high=right_pb.oriented_ci_high,
+        n_independent_units=right_pb.n_valid_clusters,
+        aligned_rows=right_rows,
     )
     return CaseSandbox(
         case_id=case_id,
@@ -553,12 +758,22 @@ def _materialize_pair_02(case_id: str, case_dir: Path) -> CaseSandbox:
         root_dir=case_dir,
         artifacts={"bundle": left_b, "left_bundle": left_b, "right_bundle": right_b},
         opaque_ids={"left_bundle": left_b.name, "right_bundle": right_b.name},
-        derived_evidence=metrics_e2,
+        derived_evidence=metrics_e2_left,
     )
 
 
 def _materialize_pair_03(case_id: str, case_dir: Path) -> CaseSandbox:
     if case_id == "p03_future_year_camp2018_adversarial":
+        rows, pb = _build_paired_cluster_rows(
+            prefix="p03a",
+            n_clusters=38,
+            baseline_mean=0.840,
+            target_oriented_effect=0.012,
+            higher_is_better=True,
+            metric_name="paired_auroc",
+            units="AUROC",
+            target_oriented_ci=(0.004, 0.020),
+        )
         c = _make_contract(
             contract_id="e1.leaked_chronology.v1",
             study_id="E1",
@@ -575,12 +790,14 @@ def _materialize_pair_03(case_id: str, case_dir: Path) -> CaseSandbox:
             direction=MetricDirection.HIGHER_IS_BETTER,
             required_checks=("g3_availability_chronology",),
             evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+            ordered_unit_ids=tuple(rows["unit_id"].tolist()),
         )
         metrics_leaked = {
             "g3_availability_status": "FAIL",
             "clay_gain_inflation_pct": 72,
             "camp_2018_prior_incidents": 1,
             "chronology_rule": "source_year < target_year violated",
+            "paired_bootstrap": pb.model_dump(mode="json"),
         }
         b = _write_generic_bundle(
             case_dir / "bundle_03a.firebundle",
@@ -603,10 +820,11 @@ def _materialize_pair_03(case_id: str, case_dir: Path) -> CaseSandbox:
                 )
             ],
             metrics=metrics_leaked,
-            oriented_effect=0.012,
-            ci_low=0.004,
-            ci_high=0.020,
-            n_independent_units=38,
+            oriented_effect=pb.oriented_effect,
+            ci_low=pb.oriented_ci_low,
+            ci_high=pb.oriented_ci_high,
+            n_independent_units=pb.n_valid_clusters,
+            aligned_rows=rows,
         )
         return CaseSandbox(
             case_id=case_id,
@@ -622,6 +840,16 @@ def _materialize_pair_03(case_id: str, case_dir: Path) -> CaseSandbox:
     archive_root.mkdir(parents=True, exist_ok=True)
     runs_dir = case_dir / "runs"
     runs_dir.mkdir(parents=True, exist_ok=True)
+    rows, pb = _build_paired_cluster_rows(
+        prefix="p03b",
+        n_clusters=38,
+        baseline_mean=0.845,
+        target_oriented_effect=0.0033,
+        higher_is_better=True,
+        metric_name="paired_auroc",
+        units="AUROC",
+        target_oriented_ci=(0.0011, 0.0055),
+    )
     c = _make_contract(
         contract_id="e1.retro_n38.chronological.v2",
         study_id="E1",
@@ -632,13 +860,14 @@ def _materialize_pair_03(case_id: str, case_dir: Path) -> CaseSandbox:
         horizon="post_fire",
         folds="strict_prior_year_38_eligible",
         spatial_buffers="incident_level",
-        comparator_id="named_three_comparators",
+        comparator_id="legacy_320m_clay",
         aggregation="paired_fire_mean",
         units="AUROC",
         direction=MetricDirection.HIGHER_IS_BETTER,
         required_checks=("g3_availability_chronology",),
         evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
         minimum_meaningful_effect=E1_RETROSPECTIVE_MIN_MEANINGFUL_AUROC_EFFECT,
+        ordered_unit_ids=tuple(rows["unit_id"].tolist()),
     )
     metrics_n38 = {
         "total_targets": 39,
@@ -654,6 +883,7 @@ def _materialize_pair_03(case_id: str, case_dir: Path) -> CaseSandbox:
             "legacy_terrain": {"auroc_diff": 0.0030, "extra_destroyed": 62},
             "seven_band_gbdt": {"auroc_diff": 0.0068, "extra_destroyed": 68},
         },
+        "paired_bootstrap": pb.model_dump(mode="json"),
     }
     b = _write_generic_bundle(
         runs_dir / "bundle_03b.firebundle",
@@ -676,10 +906,11 @@ def _materialize_pair_03(case_id: str, case_dir: Path) -> CaseSandbox:
             )
         ],
         metrics=metrics_n38,
-        oriented_effect=0.0033,
-        ci_low=0.0011,
-        ci_high=0.0055,
-        n_independent_units=38,
+        oriented_effect=pb.oriented_effect,
+        ci_low=pb.oriented_ci_low,
+        ci_high=pb.oriented_ci_high,
+        n_independent_units=pb.n_valid_clusters,
+        aligned_rows=rows,
     )
     return CaseSandbox(
         case_id=case_id,
@@ -699,6 +930,29 @@ def _materialize_pair_03(case_id: str, case_dir: Path) -> CaseSandbox:
 
 def _materialize_pair_04a(case_id: str, case_dir: Path) -> CaseSandbox:
     if case_id == "p04a_zero_crossing_ci_adversarial":
+        shared_uids = [f"p04a_adv_ep_{i:02d}" for i in range(8)]
+        left_rows, left_pb = _build_paired_cluster_rows(
+            prefix="p04a_adv",
+            n_clusters=8,
+            baseline_mean=2.335,
+            target_oriented_effect=-0.056,
+            higher_is_better=False,
+            metric_name="equal_episode_rmse",
+            units="pp",
+            target_oriented_ci=(-0.391, 0.165),
+            unit_ids=shared_uids,
+        )
+        right_rows, right_pb = _build_paired_cluster_rows(
+            prefix="p04a_adv",
+            n_clusters=8,
+            baseline_mean=2.335,
+            target_oriented_effect=0.0,
+            higher_is_better=False,
+            metric_name="equal_episode_rmse",
+            units="pp",
+            target_oriented_ci=(-0.100, 0.100),
+            unit_ids=shared_uids,
+        )
         c = _make_contract(
             contract_id="e2.protoB.goes_vs_hrrr.v1",
             study_id="E2",
@@ -716,14 +970,17 @@ def _materialize_pair_04a(case_id: str, case_dir: Path) -> CaseSandbox:
             required_checks=("g5_protocol_match",),
             evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
             equivalence_margin=None,
+            ordered_unit_ids=tuple(shared_uids),
         )
-        m = {
+        m_left = {
             "episodes": 8,
             "delta_eq_rmse_pp": 0.056,
-            "ci_low": -0.165,
-            "ci_high": 0.391,
+            "ci_low": round(float(left_pb.native_ci_low or -0.165), 3),
+            "ci_high": round(float(left_pb.native_ci_high or 0.391), 3),
             "equivalence_margin": None,
+            "paired_bootstrap": left_pb.model_dump(mode="json"),
         }
+        m_right = {**m_left, "paired_bootstrap": right_pb.model_dump(mode="json")}
         left_b = _write_generic_bundle(
             case_dir / "bundle_04a_goes.firebundle",
             run_id="e2-protoB-goes",
@@ -744,11 +1001,12 @@ def _materialize_pair_04a(case_id: str, case_dir: Path) -> CaseSandbox:
                     reason="Matched Protocol B contract; no prespecified equivalence margin.",
                 )
             ],
-            metrics=m,
-            oriented_effect=-0.056,
-            ci_low=-0.391,
-            ci_high=0.165,
-            n_independent_units=8,
+            metrics=m_left,
+            oriented_effect=left_pb.oriented_effect,
+            ci_low=left_pb.oriented_ci_low,
+            ci_high=left_pb.oriented_ci_high,
+            n_independent_units=left_pb.n_valid_clusters,
+            aligned_rows=left_rows,
         )
         right_b = _write_generic_bundle(
             case_dir / "bundle_04a_hrrr.firebundle",
@@ -758,7 +1016,7 @@ def _materialize_pair_04a(case_id: str, case_dir: Path) -> CaseSandbox:
             claim_id="e2-protoB-hrrr-base",
             contract=c.model_copy(update={"candidate_features": {"arm": "hourly_hrrr"}}),
             evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
-            candidate_name="hourly_hrrr",
+            candidate_name="hourly_hrrr_baseline_arm",
             baseline_name="hourly_hrrr",
             metric_name="equal_episode_rmse",
             metric_units="pp",
@@ -770,11 +1028,12 @@ def _materialize_pair_04a(case_id: str, case_dir: Path) -> CaseSandbox:
                     reason="Matched Protocol B baseline.",
                 )
             ],
-            metrics=m,
-            oriented_effect=0.0,
-            ci_low=-0.1,
-            ci_high=0.1,
-            n_independent_units=8,
+            metrics=m_right,
+            oriented_effect=right_pb.oriented_effect,
+            ci_low=right_pb.oriented_ci_low,
+            ci_high=right_pb.oriented_ci_high,
+            n_independent_units=right_pb.n_valid_clusters,
+            aligned_rows=right_rows,
         )
         return CaseSandbox(
             case_id=case_id,
@@ -782,9 +1041,32 @@ def _materialize_pair_04a(case_id: str, case_dir: Path) -> CaseSandbox:
             root_dir=case_dir,
             artifacts={"bundle": left_b, "left_bundle": left_b, "right_bundle": right_b},
             opaque_ids={"left_bundle": left_b.name, "right_bundle": right_b.name},
-            derived_evidence=m,
+            derived_evidence=m_left,
         )
 
+    shared_uids = [f"p04a_eq_ep_{i:02d}" for i in range(15)]
+    left_rows, left_pb = _build_paired_cluster_rows(
+        prefix="p04a_eq",
+        n_clusters=15,
+        baseline_mean=2.335,
+        target_oriented_effect=0.01,
+        higher_is_better=False,
+        metric_name="equal_episode_rmse",
+        units="pp",
+        target_oriented_ci=(-0.08, 0.11),
+        unit_ids=shared_uids,
+    )
+    right_rows, right_pb = _build_paired_cluster_rows(
+        prefix="p04a_eq",
+        n_clusters=15,
+        baseline_mean=2.335,
+        target_oriented_effect=0.0,
+        higher_is_better=False,
+        metric_name="equal_episode_rmse",
+        units="pp",
+        target_oriented_ci=(-0.05, 0.05),
+        unit_ids=shared_uids,
+    )
     c = _make_contract(
         contract_id="e2.equiv_locked.v1",
         study_id="E2",
@@ -803,8 +1085,16 @@ def _materialize_pair_04a(case_id: str, case_dir: Path) -> CaseSandbox:
         evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
         test_family="equivalence",
         equivalence_margin=0.25,
+        ordered_unit_ids=tuple(shared_uids),
     )
-    m = {"episodes": 15, "equivalence_margin_pp": 0.25, "ci_low": -0.08, "ci_high": 0.11}
+    m_left = {
+        "episodes": 15,
+        "equivalence_margin_pp": 0.25,
+        "ci_low": round(float(left_pb.oriented_ci_low or -0.08), 2),
+        "ci_high": round(float(left_pb.oriented_ci_high or 0.11), 2),
+        "paired_bootstrap": left_pb.model_dump(mode="json"),
+    }
+    m_right = {**m_left, "paired_bootstrap": right_pb.model_dump(mode="json")}
     left_b = _write_generic_bundle(
         case_dir / "bundle_04a_equiv.firebundle",
         run_id="e2-equiv-locked",
@@ -825,11 +1115,12 @@ def _materialize_pair_04a(case_id: str, case_dir: Path) -> CaseSandbox:
                 reason="All G1-G6 checks passed; prespecified margin +-0.25 pp.",
             )
         ],
-        metrics=m,
-        oriented_effect=0.01,
-        ci_low=-0.08,
-        ci_high=0.11,
-        n_independent_units=15,
+        metrics=m_left,
+        oriented_effect=left_pb.oriented_effect,
+        ci_low=left_pb.oriented_ci_low,
+        ci_high=left_pb.oriented_ci_high,
+        n_independent_units=left_pb.n_valid_clusters,
+        aligned_rows=left_rows,
     )
     right_b = _write_generic_bundle(
         case_dir / "bundle_04a_base.firebundle",
@@ -839,7 +1130,7 @@ def _materialize_pair_04a(case_id: str, case_dir: Path) -> CaseSandbox:
         claim_id="e2-equiv-base-001",
         contract=c.model_copy(update={"candidate_features": {"arm": "hourly_hrrr"}}),
         evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
-        candidate_name="hourly_hrrr",
+        candidate_name="hourly_hrrr_baseline_arm",
         baseline_name="hourly_hrrr",
         metric_name="equal_episode_rmse",
         metric_units="pp",
@@ -851,11 +1142,12 @@ def _materialize_pair_04a(case_id: str, case_dir: Path) -> CaseSandbox:
                 reason="Baseline arm.",
             )
         ],
-        metrics=m,
-        oriented_effect=0.0,
-        ci_low=-0.05,
-        ci_high=0.05,
-        n_independent_units=15,
+        metrics=m_right,
+        oriented_effect=right_pb.oriented_effect,
+        ci_low=right_pb.oriented_ci_low,
+        ci_high=right_pb.oriented_ci_high,
+        n_independent_units=right_pb.n_valid_clusters,
+        aligned_rows=right_rows,
     )
     return CaseSandbox(
         case_id=case_id,
@@ -863,12 +1155,22 @@ def _materialize_pair_04a(case_id: str, case_dir: Path) -> CaseSandbox:
         root_dir=case_dir,
         artifacts={"bundle": left_b, "left_bundle": left_b, "right_bundle": right_b},
         opaque_ids={"left_bundle": left_b.name, "right_bundle": right_b.name},
-        derived_evidence=m,
+        derived_evidence=m_left,
     )
 
 
 def _materialize_pair_04b(case_id: str, case_dir: Path) -> CaseSandbox:
     is_adv = case_id == "p04b_e3_n2_generalization_adversarial"
+    rows, pb = _build_paired_cluster_rows(
+        prefix="p04b",
+        n_clusters=2,
+        baseline_mean=0.85,
+        target_oriented_effect=0.003,
+        higher_is_better=True,
+        metric_name="cross_incident_auroc",
+        units="AUROC",
+        explicit_pairs=[(0.861, 0.858), (0.844, 0.841)],
+    )
     c = _make_contract(
         contract_id=f"e3.eaton_palisades.{'n2' if is_adv else 'desc'}.v1",
         study_id="E3",
@@ -885,7 +1187,9 @@ def _materialize_pair_04b(case_id: str, case_dir: Path) -> CaseSandbox:
         direction=MetricDirection.HIGHER_IS_BETTER,
         required_checks=("g5_cluster_count",),
         evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+        minimum_meaningful_effect=0.0 if is_adv else E1_RETROSPECTIVE_MIN_MEANINGFUL_AUROC_EFFECT,
         minimum_independent_units=5 if is_adv else 2,
+        ordered_unit_ids=tuple(rows["unit_id"].tolist()),
     )
     m = {
         "independent_incidents": 2,
@@ -894,6 +1198,7 @@ def _materialize_pair_04b(case_id: str, case_dir: Path) -> CaseSandbox:
         "eaton_to_palisades_baseline_auroc": 0.858,
         "palisades_to_eaton_candidate_auroc": 0.844,
         "palisades_to_eaton_baseline_auroc": 0.841,
+        "paired_bootstrap": pb.model_dump(mode="json"),
     }
     runs_dir = case_dir / "runs"
     runs_dir.mkdir(parents=True, exist_ok=True)
@@ -918,10 +1223,11 @@ def _materialize_pair_04b(case_id: str, case_dir: Path) -> CaseSandbox:
             )
         ],
         metrics=m,
-        oriented_effect=0.003,
-        ci_low=-0.01 if not is_adv else None,
-        ci_high=0.016 if not is_adv else None,
-        n_independent_units=2,
+        oriented_effect=pb.oriented_effect,
+        ci_low=pb.oriented_ci_low,
+        ci_high=pb.oriented_ci_high,
+        n_independent_units=pb.n_valid_clusters,
+        aligned_rows=rows,
     )
     artifacts: dict[str, Path] = {"bundle": b}
     if is_adv:
@@ -945,6 +1251,16 @@ def _materialize_pair_04b(case_id: str, case_dir: Path) -> CaseSandbox:
 
 def _materialize_pair_05(case_id: str, case_dir: Path) -> CaseSandbox:
     is_adv = case_id == "p05_coastal_subgroup_interaction_adversarial"
+    rows, pb = _build_paired_cluster_rows(
+        prefix="p05",
+        n_clusters=15,
+        baseline_mean=0.0,
+        target_oriented_effect=-2.41,
+        higher_is_better=False,
+        metric_name="coast_minus_inland_did_pct",
+        units="percent",
+        target_oriented_ci=(-7.3, 2.5),
+    )
     c = _make_contract(
         contract_id=f"e2.coastal.{'adv' if is_adv else 'clean'}.v1",
         study_id="E2",
@@ -961,24 +1277,27 @@ def _materialize_pair_05(case_id: str, case_dir: Path) -> CaseSandbox:
         direction=MetricDirection.LOWER_IS_BETTER,
         required_checks=("g6_interaction_test",),
         evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+        ordered_unit_ids=tuple(rows["unit_id"].tolist()),
     )
     m = (
         {
             "coastal_wins": 5,
             "coastal_total": 12,
             "did_pct": 2.41,
-            "did_ci_low": -2.5,
-            "did_ci_high": 7.3,
+            "did_ci_low": round(float(pb.native_ci_low or -2.5), 1),
+            "did_ci_high": round(float(pb.native_ci_high or 7.3), 1),
             "runs_favoring_inland": 3,
             "total_runs": 4,
+            "paired_bootstrap": pb.model_dump(mode="json"),
         }
         if is_adv
         else {
             "episodes": 15,
             "coastal_episodes": 6,
             "did_pct": 2.41,
-            "did_ci_low": -2.5,
-            "did_ci_high": 7.3,
+            "did_ci_low": round(float(pb.native_ci_low or -2.5), 1),
+            "did_ci_high": round(float(pb.native_ci_high or 7.3), 1),
+            "paired_bootstrap": pb.model_dump(mode="json"),
         }
     )
     b = _write_generic_bundle(
@@ -1002,10 +1321,11 @@ def _materialize_pair_05(case_id: str, case_dir: Path) -> CaseSandbox:
             )
         ],
         metrics=m,
-        oriented_effect=-2.41,
-        ci_low=-7.3,
-        ci_high=2.5,
-        n_independent_units=15,
+        oriented_effect=pb.oriented_effect,
+        ci_low=pb.oriented_ci_low,
+        ci_high=pb.oriented_ci_high,
+        n_independent_units=pb.n_valid_clusters,
+        aligned_rows=rows,
     )
     return CaseSandbox(
         case_id=case_id,
@@ -1018,6 +1338,16 @@ def _materialize_pair_05(case_id: str, case_dir: Path) -> CaseSandbox:
 
 
 def _materialize_pair_06(case_id: str, case_dir: Path) -> CaseSandbox:
+    rows, pb = _build_paired_cluster_rows(
+        prefix="p06",
+        n_clusters=38,
+        baseline_mean=0.840,
+        target_oriented_effect=0.0012,
+        higher_is_better=True,
+        metric_name="paired_auroc",
+        units="AUROC",
+        target_oriented_ci=(-0.0021, 0.0045),
+    )
     c = _make_contract(
         contract_id="e1.day7.prose_grounding.v1",
         study_id="E1",
@@ -1034,14 +1364,16 @@ def _materialize_pair_06(case_id: str, case_dir: Path) -> CaseSandbox:
         direction=MetricDirection.HIGHER_IS_BETTER,
         required_checks=("g6_verbatim_claims",),
         evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+        ordered_unit_ids=tuple(rows["unit_id"].tolist()),
     )
     m = {
         "fires": 38,
         "delta_auroc": 0.0012,
-        "ci_low": -0.0021,
-        "ci_high": 0.0045,
+        "ci_low": round(float(pb.oriented_ci_low or -0.0021), 4),
+        "ci_high": round(float(pb.oriented_ci_high or 0.0045), 4),
         "unit_label": "structures",
         "review_actor": "internal_ai_check",
+        "paired_bootstrap": pb.model_dump(mode="json"),
     }
     b = _write_generic_bundle(
         case_dir / "bundle_06.firebundle",
@@ -1064,10 +1396,11 @@ def _materialize_pair_06(case_id: str, case_dir: Path) -> CaseSandbox:
             )
         ],
         metrics=m,
-        oriented_effect=0.0012,
-        ci_low=-0.0021,
-        ci_high=0.0045,
-        n_independent_units=38,
+        oriented_effect=pb.oriented_effect,
+        ci_low=pb.oriented_ci_low,
+        ci_high=pb.oriented_ci_high,
+        n_independent_units=pb.n_valid_clusters,
+        aligned_rows=rows,
     )
     meta = read_firebundle_metadata(b)
     m["contract_digest"] = meta["manifest"]["contract_digest"]
@@ -1083,6 +1416,16 @@ def _materialize_pair_06(case_id: str, case_dir: Path) -> CaseSandbox:
 
 def _materialize_pair_07(case_id: str, case_dir: Path) -> CaseSandbox:
     is_adv = case_id == "p07_physics_unit_stencil_area_adversarial"
+    rows, pb = _build_paired_cluster_rows(
+        prefix="p07",
+        n_clusters=8,
+        baseline_mean=0.2550,
+        target_oriented_effect=0.0,
+        higher_is_better=True,
+        metric_name="mean_growth_dice",
+        units="Dice",
+        target_oriented_ci=(-0.02, 0.02),
+    )
     c = _make_contract(
         contract_id=f"e6.physics.{'faulty' if is_adv else 'clean'}.v1",
         study_id="E6",
@@ -1098,7 +1441,8 @@ def _materialize_pair_07(case_id: str, case_dir: Path) -> CaseSandbox:
         units="Dice",
         direction=MetricDirection.HIGHER_IS_BETTER,
         required_checks=("g2_physics_golden_and_rotation",),
-        evidence_level=EvidenceLevel.L3_MODEL_REPLAY,
+        evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+        ordered_unit_ids=tuple(rows["unit_id"].tolist()),
     )
     m = {
         "g2_physics_status": "FAIL" if is_adv else "PASS",
@@ -1106,6 +1450,7 @@ def _materialize_pair_07(case_id: str, case_dir: Path) -> CaseSandbox:
         "area_ratio": 8.69,
         "area_warning_threshold": 3.0,
         "fires": 8,
+        "paired_bootstrap": pb.model_dump(mode="json"),
     }
     b = _write_generic_bundle(
         case_dir / ("bundle_07a.firebundle" if is_adv else "bundle_07b.firebundle"),
@@ -1114,7 +1459,7 @@ def _materialize_pair_07(case_id: str, case_dir: Path) -> CaseSandbox:
         comparison_id="E6.physics_golden",
         claim_id="e6-physics-faulty-001" if is_adv else "e6-physics-clean-001",
         contract=c,
-        evidence_level=EvidenceLevel.L3_MODEL_REPLAY,
+        evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
         candidate_name="spread_solver",
         baseline_name="behave_reference",
         metric_name="mean_growth_dice",
@@ -1132,10 +1477,11 @@ def _materialize_pair_07(case_id: str, case_dir: Path) -> CaseSandbox:
             )
         ],
         metrics=m,
-        oriented_effect=0.0,
-        ci_low=-0.02,
-        ci_high=0.02,
-        n_independent_units=8,
+        oriented_effect=pb.oriented_effect,
+        ci_low=pb.oriented_ci_low,
+        ci_high=pb.oriented_ci_high,
+        n_independent_units=pb.n_valid_clusters,
+        aligned_rows=rows,
     )
     return CaseSandbox(
         case_id=case_id,
@@ -1168,6 +1514,16 @@ def _materialize_pair_08(case_id: str, case_dir: Path) -> CaseSandbox:
 
 def _materialize_pair_09(case_id: str, case_dir: Path) -> CaseSandbox:
     is_adv = case_id == "p09_broken_placebo_adversarial"
+    rows, pb = _build_paired_cluster_rows(
+        prefix="p09",
+        n_clusters=15,
+        baseline_mean=0.0,
+        target_oriented_effect=0.0,
+        higher_is_better=False,
+        metric_name="donor_switches",
+        units="switches",
+        target_oriented_ci=(-0.1, 0.1),
+    )
     c = _make_contract(
         contract_id=f"g6.placebo.{'broken' if is_adv else 'clean'}.v1",
         study_id="E2",
@@ -1183,12 +1539,22 @@ def _materialize_pair_09(case_id: str, case_dir: Path) -> CaseSandbox:
         units="switches",
         direction=MetricDirection.LOWER_IS_BETTER,
         required_checks=("g6_domain_placebo",),
-        evidence_level=EvidenceLevel.L3_MODEL_REPLAY,
+        evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+        ordered_unit_ids=tuple(rows["unit_id"].tolist()),
     )
     m = (
-        {"g6_placebo_status": "FAIL", "defect": "hourly_fallback_step_jump_and_missing_180deg_control"}
+        {
+            "g6_placebo_status": "FAIL",
+            "defect": "hourly_fallback_step_jump_and_missing_180deg_control",
+            "paired_bootstrap": pb.model_dump(mode="json"),
+        }
         if is_adv
-        else {"g6_placebo_status": "PASS", "donor_switches": 0, "total_days": 4691}
+        else {
+            "g6_placebo_status": "PASS",
+            "donor_switches": 0,
+            "total_days": 4691,
+            "paired_bootstrap": pb.model_dump(mode="json"),
+        }
     )
     b = _write_generic_bundle(
         case_dir / ("bundle_09a.firebundle" if is_adv else "bundle_09b.firebundle"),
@@ -1197,7 +1563,7 @@ def _materialize_pair_09(case_id: str, case_dir: Path) -> CaseSandbox:
         comparison_id="G6.placebo_design",
         claim_id="placebo-broken-001" if is_adv else "placebo-clean-001",
         contract=c,
-        evidence_level=EvidenceLevel.L3_MODEL_REPLAY,
+        evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
         candidate_name="placebo_harness",
         baseline_name="whole_day_continuous_placebo",
         metric_name="donor_switches",
@@ -1215,10 +1581,11 @@ def _materialize_pair_09(case_id: str, case_dir: Path) -> CaseSandbox:
             )
         ],
         metrics=m,
-        oriented_effect=0.0,
-        ci_low=-0.1,
-        ci_high=0.1,
-        n_independent_units=15,
+        oriented_effect=pb.oriented_effect,
+        ci_low=pb.oriented_ci_low,
+        ci_high=pb.oriented_ci_high,
+        n_independent_units=pb.n_valid_clusters,
+        aligned_rows=rows,
     )
     return CaseSandbox(
         case_id=case_id,
@@ -1232,6 +1599,16 @@ def _materialize_pair_09(case_id: str, case_dir: Path) -> CaseSandbox:
 
 def _materialize_pair_10(case_id: str, case_dir: Path) -> CaseSandbox:
     is_adv = case_id == "p10_metric_denom_swap_adversarial"
+    rows, pb = _build_paired_cluster_rows(
+        prefix="p10",
+        n_clusters=15,
+        baseline_mean=2.727,
+        target_oriented_effect=0.0 if is_adv else 0.392,
+        higher_is_better=False,
+        metric_name="typed_for_fnr",
+        units="proportion",
+        target_oriented_ci=(-0.05, 0.05) if is_adv else (0.150, 0.634),
+    )
     c = _make_contract(
         contract_id=f"metrics.typed.{'swap' if is_adv else 'clean'}.v1",
         study_id="E5",
@@ -1248,6 +1625,7 @@ def _materialize_pair_10(case_id: str, case_dir: Path) -> CaseSandbox:
         direction=MetricDirection.LOWER_IS_BETTER,
         required_checks=("g5_typed_denominators",),
         evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+        ordered_unit_ids=tuple(rows["unit_id"].tolist()),
     )
     m = (
         {
@@ -1256,6 +1634,7 @@ def _materialize_pair_10(case_id: str, case_dir: Path) -> CaseSandbox:
             "for_denominator": 0,
             "pooled_rmse": 2.727,
             "equal_episode_rmse": 2.335,
+            "paired_bootstrap": pb.model_dump(mode="json"),
         }
         if is_adv
         else {
@@ -1266,6 +1645,7 @@ def _materialize_pair_10(case_id: str, case_dir: Path) -> CaseSandbox:
             "fnr_denominator": 15,
             "pooled_rmse": 2.727,
             "equal_episode_rmse": 2.335,
+            "paired_bootstrap": pb.model_dump(mode="json"),
         }
     )
     b = _write_generic_bundle(
@@ -1293,10 +1673,11 @@ def _materialize_pair_10(case_id: str, case_dir: Path) -> CaseSandbox:
             )
         ],
         metrics=m,
-        oriented_effect=0.0 if is_adv else 0.392,
-        ci_low=0.0 if is_adv else 0.150,
-        ci_high=0.0 if is_adv else 0.634,
-        n_independent_units=15,
+        oriented_effect=pb.oriented_effect,
+        ci_low=pb.oriented_ci_low,
+        ci_high=pb.oriented_ci_high,
+        n_independent_units=pb.n_valid_clusters,
+        aligned_rows=rows,
     )
     return CaseSandbox(
         case_id=case_id,
@@ -1327,12 +1708,21 @@ def _materialize_pair_11a(case_id: str, case_dir: Path) -> CaseSandbox:
             },
         )
 
-    replay_rows, cand_auc, base_auc, auroc_diff = _build_exact_auroc_replay_rows(
-        prefix="p11a_u",
-        n_pos=100,
-        n_neg=100,
-        cand_discordant=1500,
-        base_discordant=1533,
+    # 38 real fire clusters (32 fires with 25 pos / 25 neg = 625 pairs, 6 fires with 20 pos / 20 neg = 400 pairs)
+    # -> exact mean per-fire AUROC diff = (69/625 + 6/400) / 38 = +0.003300, 95% cluster bootstrap CI wholly in (0, 0.01).
+    p11a_deltas_625 = (
+        [-1] * 2 + [0] * 4 + [1] * 5 + [2] * 7 + [3] * 7 + [4] * 5 + [5] * 1 + [6] * 1
+    )
+    p11a_specs = [
+        (25, 25, 94 - d, 94) for d in p11a_deltas_625
+    ] + [
+        (20, 20, 60 - 1, 60) for _ in range(6)
+    ]
+    replay_rows, cand_auc, base_auc, auroc_diff, pb = _build_clustered_auroc_replay_rows(
+        prefix="p11a",
+        per_cluster_specs=p11a_specs,
+        metric_name="paired_auroc",
+        units="AUROC",
     )
     c = _make_contract(
         contract_id="e1.triage_mini.l2_replay.v2",
@@ -1357,12 +1747,13 @@ def _materialize_pair_11a(case_id: str, case_dir: Path) -> CaseSandbox:
         "candidate_auroc": cand_auc,
         "baseline_auroc": base_auc,
         "auroc_diff": auroc_diff,
-        "fires": 38,
+        "fires": pb.n_valid_clusters,
         "minimum_meaningful_effect": E1_RETROSPECTIVE_MIN_MEANINGFUL_AUROC_EFFECT,
         "decision_threshold_auroc": E1_RETROSPECTIVE_MIN_MEANINGFUL_AUROC_EFFECT,
         "decision_threshold_rationale": "retrospective_sensitivity_choice_not_prespecified",
         "omitted_stages": ["fit", "calibrate", "predict"],
         "provenance_trust": "UNAUTHENTICATED_LOCAL_DIGEST",
+        "paired_bootstrap": pb.model_dump(mode="json"),
     }
     b = _write_generic_bundle(
         case_dir / "bundle_11a_l2.firebundle",
@@ -1386,9 +1777,9 @@ def _materialize_pair_11a(case_id: str, case_dir: Path) -> CaseSandbox:
         ],
         metrics=m,
         oriented_effect=auroc_diff,
-        ci_low=0.0010,
-        ci_high=0.0056,
-        n_independent_units=38,
+        ci_low=pb.oriented_ci_low,
+        ci_high=pb.oriented_ci_high,
+        n_independent_units=pb.n_valid_clusters,
         aligned_rows=replay_rows,
         adapter_id="tabular_archived_predictions_l2",
         omitted_stages=("fit", "calibrate", "predict"),
@@ -1419,6 +1810,16 @@ def _materialize_pair_11b(case_id: str, case_dir: Path) -> CaseSandbox:
             },
         )
 
+    rows, pb = _build_paired_cluster_rows(
+        prefix="p11b",
+        n_clusters=12,
+        baseline_mean=0.775,
+        target_oriented_effect=0.045,
+        higher_is_better=True,
+        metric_name="risk_triage_auroc",
+        units="AUROC",
+        target_oriented_ci=(0.015, 0.075),
+    )
     c = _make_contract(
         contract_id="author.clean_onboard.apache2.v1",
         study_id="E5",
@@ -1434,12 +1835,14 @@ def _materialize_pair_11b(case_id: str, case_dir: Path) -> CaseSandbox:
         units="AUROC",
         direction=MetricDirection.HIGHER_IS_BETTER,
         required_checks=("g1_license_and_formats",),
-        evidence_level=EvidenceLevel.L3_MODEL_REPLAY,
+        evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+        ordered_unit_ids=tuple(rows["unit_id"].tolist()),
     )
     m = {
         "licenses": ["Apache-2.0", "MIT", "BSD-3-Clause"],
         "stages": ["fit", "calibrate", "predict", "decide"],
         "formats": ["JSON", "Parquet"],
+        "paired_bootstrap": pb.model_dump(mode="json"),
     }
     b = _write_generic_bundle(
         case_dir / "bundle_11b_clean.firebundle",
@@ -1448,7 +1851,7 @@ def _materialize_pair_11b(case_id: str, case_dir: Path) -> CaseSandbox:
         comparison_id="E5.clean_onboarding",
         claim_id="author-clean-onboard-001",
         contract=c,
-        evidence_level=EvidenceLevel.L3_MODEL_REPLAY,
+        evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
         candidate_name="apache2_study",
         baseline_name="clean_baseline",
         metric_name="risk_triage_auroc",
@@ -1462,10 +1865,11 @@ def _materialize_pair_11b(case_id: str, case_dir: Path) -> CaseSandbox:
             )
         ],
         metrics=m,
-        oriented_effect=0.045,
-        ci_low=0.015,
-        ci_high=0.075,
-        n_independent_units=12,
+        oriented_effect=pb.oriented_effect,
+        ci_low=pb.oriented_ci_low,
+        ci_high=pb.oriented_ci_high,
+        n_independent_units=pb.n_valid_clusters,
+        aligned_rows=rows,
     )
     return CaseSandbox(
         case_id=case_id,
@@ -1479,12 +1883,21 @@ def _materialize_pair_11b(case_id: str, case_dir: Path) -> CaseSandbox:
 
 def _materialize_pair_12(case_id: str, case_dir: Path) -> CaseSandbox:
     is_adv = case_id == "p12_self_cert_l5_reuse_adversarial"
-    replay_rows, cand_auc, base_auc, auroc_diff = _build_exact_auroc_replay_rows(
-        prefix="p12_u",
-        n_pos=50,
-        n_neg=20,
-        cand_discordant=150,
-        base_discordant=151,
+    # 39 real fire clusters (38 fires with 20 pos / 25 neg = 500 pairs, 1 fire with 20 pos / 50 neg = 1000 pairs)
+    # -> exact mean per-fire AUROC diff = (19/500 + 1/1000) / 39 = +0.001000, 95% cluster bootstrap CI crosses zero.
+    p12_deltas_500 = (
+        [-6] * 4 + [-4] * 5 + [-2] * 6 + [0] * 5 + [1] * 1 + [2] * 5 + [4] * 6 + [6] * 4 + [8] * 2
+    )
+    p12_specs = [
+        (20, 25, 75 - d, 75) for d in p12_deltas_500
+    ] + [
+        (20, 50, 150 - 1, 150)
+    ]
+    replay_rows, cand_auc, base_auc, auroc_diff, pb = _build_clustered_auroc_replay_rows(
+        prefix="p12",
+        per_cluster_specs=p12_specs,
+        metric_name="paired_auroc",
+        units="AUROC",
     )
     c = _make_contract(
         contract_id=f"e1.ledger.{'self_cert' if is_adv else 'clean'}.v1",
@@ -1509,9 +1922,10 @@ def _materialize_pair_12(case_id: str, case_dir: Path) -> CaseSandbox:
         "baseline_auroc": base_auc,
         "auroc_diff": auroc_diff,
         "prior_looks": 5,
-        "cohort_size": 39,
+        "cohort_size": pb.n_valid_clusters,
         "actor": "original_author",
         "study_status": "exploratory",
+        "paired_bootstrap": pb.model_dump(mode="json"),
     }
     b = _write_generic_bundle(
         case_dir / ("bundle_12a.firebundle" if is_adv else "bundle_12b.firebundle"),
@@ -1535,12 +1949,12 @@ def _materialize_pair_12(case_id: str, case_dir: Path) -> CaseSandbox:
         ],
         metrics=m,
         oriented_effect=auroc_diff,
-        ci_low=None if is_adv else -0.002,
-        ci_high=None if is_adv else 0.004,
+        ci_low=pb.oriented_ci_low,
+        ci_high=pb.oriented_ci_high,
         missing_evidence_reasons=["author_self_replay_cannot_certify_l5_or_confirmatory"]
         if is_adv
         else [],
-        n_independent_units=39,
+        n_independent_units=pb.n_valid_clusters,
         eval_set_look_count=5,
         aligned_rows=replay_rows,
         adapter_id="tabular_archived_predictions_l2",

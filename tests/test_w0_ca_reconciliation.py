@@ -163,6 +163,7 @@ def _make_historical_stub_bundle(
         decision=DecisionContract(
             comparator_id=comparator_id,
             comparator_version="v1",
+            candidate_id="clay_4x_plus_spectral",
             operating_budget="top_20pct",
         ),
         inference=InferenceContract(
@@ -171,6 +172,8 @@ def _make_historical_stub_bundle(
             direction=MetricDirection.HIGHER_IS_BETTER,
             aggregation="equal_incident_mean",
             resampling_unit="fire_key",
+            alpha=0.05,
+            n_bootstrap=400,
             seed=20261213,
             minimum_independent_units=5,
         ),
@@ -190,6 +193,36 @@ def _make_historical_stub_bundle(
             reason="Verified historical test inputs.",
         )
     ]
+    clusters = ["f1", "f2", "f3", "f4", "f5"]
+    cand_vals = [0.86, 0.85, 0.87, 0.84, 0.88]
+    base_vals = [0.85, 0.845, 0.86, 0.835, 0.87]
+    pb = paired_cluster_bootstrap_equal(
+        cluster_ids=clusters,
+        candidate_values=cand_vals,
+        baseline_values=base_vals,
+        metric_name="mean_incident_auroc",
+        units="auroc",
+        higher_is_better=True,
+        alpha=0.05,
+        n_bootstrap=400,
+        seed=20261213,
+    )
+    aligned = (
+        pd.DataFrame(
+            {
+                "unit_id": clusters,
+                "cluster_id": clusters,
+                "candidate_value": cand_vals,
+                "baseline_value": base_vals,
+            }
+        )
+        if evidence_level.rank >= EvidenceLevel.L2_METRIC_REPLAY.rank
+        else None
+    )
+    metrics_payload: dict[str, Any] = {"coverage_summary": "n=5"}
+    if aligned is not None:
+        metrics_payload["paired_bootstrap"] = pb.model_dump(mode="json")
+
     claim = build_claim_record(
         claim_id=f"claim.{comparison_id}",
         run_id=run_id,
@@ -202,11 +235,13 @@ def _make_historical_stub_bundle(
         baseline_name=comparator_id,
         metric_name="mean_incident_auroc",
         metric_units="auroc",
+        metric_direction=contract.inference.direction,
+        alpha=contract.inference.alpha,
         required_checks={"g1_inputs_rights_and_schema": CheckStatus.PASS},
-        oriented_effect=0.0068,
-        ci_low=0.0007,
-        ci_high=0.0129,
-        n_independent_units=38,
+        oriented_effect=pb.oriented_effect,
+        ci_low=pb.oriented_ci_low,
+        ci_high=pb.oriented_ci_high,
+        n_independent_units=pb.n_valid_clusters,
         **decision_kwargs_from_contract(contract),
     )
     claims_doc = build_claims_document(
@@ -225,10 +260,11 @@ def _make_historical_stub_bundle(
         adapter_stages=("score", "decide"),
         omitted_stages=("fit", "calibrate", "predict"),
         evidence_level=evidence_level,
-        folds={"n_fires": 38},
-        metrics={"coverage_summary": "n=38"},
+        folds={"n_fires": 5},
+        metrics=metrics_payload,
         checks=checks,
         claims_doc=claims_doc,
+        aligned_rows=aligned,
         input_digests=(
             {"historical_test_input.parquet": "a" * 64}
             if input_digests is None
@@ -626,7 +662,8 @@ def test_w0_23_row_manifest_and_separate_report_columns_offline(tmp_path: Path) 
     rep = summarize_suite(clean_runs, REPO_INVENTORY, tmp_path / "report_out")
     md = rep.to_markdown()
     assert "| Integrity | Replay Depth (L1-L5) | Scientific Verdict |" in md
-    assert "Replay-depth breakdown (evaluated arms):" in md
+    assert "Producer-executed depth (declared by bundle producer):" in md
+    assert "Verifier-reproduced depth in this summary" in md
     assert "results-JSON historical summaries only — not reruns" in md
     assert "## Exception Table (Unresolved, Blocked, L1-Only, and Partial Arms)" in md
     assert len(rep.exception_rows) == 22  # 5 blocked + 17 missing
@@ -1009,8 +1046,18 @@ def test_w0_full_california_archive_reconciliation_18_of_23(tmp_path: Path) -> N
         assert by_id[l1_id].achieved_evidence_level == EvidenceLevel.L1_INTEGRITY.value
         assert by_id[l1_id].claim_state == ClaimState.INSUFFICIENT_EVIDENCE.value
 
-    assert by_id["E5.mosquito.conformal_leakage_canary"].achieved_evidence_level == EvidenceLevel.L3_MODEL_REPLAY.value
-    assert by_id["E6.reference.behave_and_rotation"].achieved_evidence_level == EvidenceLevel.L3_MODEL_REPLAY.value
+    # Finding 2: summarize_suite calls verify_firebundle (not model replay), so it MUST separate
+    # producer_executed_level (L3) from verifier_reproduced_level (L2 aligned check) — NEVER overstating L3!
+    e5_row = by_id["E5.mosquito.conformal_leakage_canary"]
+    e6_row = by_id["E6.reference.behave_and_rotation"]
+    assert e5_row.producer_executed_level == EvidenceLevel.L3_MODEL_REPLAY.value
+    assert e5_row.verifier_reproduced_level == EvidenceLevel.L2_METRIC_REPLAY.value
+    assert e5_row.achieved_evidence_level == EvidenceLevel.L2_METRIC_REPLAY.value
+    assert "triage_rates_recompute" in e5_row.verified_stages
+    assert e6_row.producer_executed_level == EvidenceLevel.L3_MODEL_REPLAY.value
+    assert e6_row.verifier_reproduced_level == EvidenceLevel.L2_METRIC_REPLAY.value
+    assert e6_row.achieved_evidence_level == EvidenceLevel.L2_METRIC_REPLAY.value
+    assert "paired_bootstrap_recompute" in e6_row.verified_stages
     # E1 retrospective uses retrospective sensitivity 0.01 AUROC MME -> +0.0068 [+0.0007, +0.0129] is INCONCLUSIVE.
     assert by_id["E1.retro.n38.clay4x_vs_hgbc7"].claim_state == ClaimState.INCONCLUSIVE.value
     e1_hgbc_meta = read_firebundle_metadata(runs_dir / "e1_retro_n38_clay4x_vs_hgbc7.firebundle")
@@ -1061,14 +1108,16 @@ def test_w0_full_california_archive_reconciliation_18_of_23(tmp_path: Path) -> N
         row = next(r for r in manifest.rows if r.comparison_id == f"E1.causal.day{day}.clay4x_vs_spectral_linear")
         assert row.availability_mode == AvailabilityMode.MODELLED_LATENCY.value
     rep_md = rep.to_markdown()
-    assert "INTACT / L1 DIGEST & CLAIM-RULE ONLY (no aligned rows)" in rep_md
-    assert "INTACT / L2 ALIGNED METRIC/CI MATCHED" in rep_md
-    assert "INTACT / L3 MODEL/CALIBRATION REPLAY MATCHED" in rep_md
-    assert "L3_MODEL_REPLAY: 2** (1 deterministic/full, 1 partial over fixed upstream scores)" in rep_md
-    assert "`L3_MODEL_REPLAY` (partial: `fixed_upstream_scores`; ceiling `L3_MODEL_REPLAY`)" in rep_md
+    assert "INTACT / VERIFIER L1 DIGEST & CLAIM-RULE ONLY (no aligned rows)" in rep_md
+    assert "INTACT / VERIFIER L2 ALIGNED METRIC/CI MATCHED" in rep_md
+    assert "INTACT / VERIFIER L2 ALIGNED CHECK MATCHED" in rep_md
+    assert "INTACT / L3 MODEL/CALIBRATION REPLAY MATCHED" not in rep_md
+    assert "Producer-executed depth (declared by bundle producer): **L3_MODEL_REPLAY: 2** (1 deterministic/full, 1 partial over fixed upstream scores)" in rep_md
+    assert "Verifier-reproduced depth in this summary (`verify_firebundle` only; model replay not executed here): **L3_MODEL_REPLAY: 0**" in rep_md
+    assert "producer `L3_MODEL_REPLAY` (partial: `fixed_upstream_scores`) / verifier `L2_METRIC_REPLAY`" in rep_md
     assert _assert_all_markdown_tables_valid(rep_md) >= 3
     manifest_md = manifest.to_markdown()
-    assert "`L3_MODEL_REPLAY` (partial: `fixed_upstream_scores`)" in manifest_md
+    assert "producer `L3_MODEL_REPLAY` (partial: `fixed_upstream_scores`) / verifier `L2_METRIC_REPLAY`" in manifest_md
     assert _assert_all_markdown_tables_valid(manifest_md) >= 1
 
 
@@ -1152,3 +1201,74 @@ def test_frozen_inventory_digests_and_honest_discrepancy_and_e6_interval_identit
             comparator_attr="vs_uniform_collar",
             expected_comparator="vs_rot180",
         )
+
+    # Finding 11: Grouped comparator ('rotated_and_uniform_collar_controls') MUST omit single-control interval
+    # even when both opposite-sign controls (vs_rot180 positive, vs_uniform_collar negative) exist!
+    class _TwoControlInterval:
+        def __init__(self, eff: float, lo: float, hi: float) -> None:
+            self.oriented_effect = eff
+            self.oriented_ci_low = lo
+            self.oriented_ci_high = hi
+
+    class _TwoControlArm:
+        arm_id = "full_perimeter"
+        vs_rot180 = _TwoControlInterval(0.205, 0.113, 0.304)
+        vs_uniform_collar = _TwoControlInterval(-0.195, -0.287, -0.096)
+
+    assert _extract_matched_arm_interval(
+        {"full_perimeter": _TwoControlArm()},
+        arm_id="full_perimeter",
+        expected_arm_id="full_perimeter",
+        expected_comparator="rotated_and_uniform_collar_controls",
+    ) == (None, None, None)
+    assert _extract_matched_arm_interval(
+        {"full_perimeter": _TwoControlArm()},
+        arm_id="full_perimeter",
+        expected_arm_id="full_perimeter",
+        expected_comparator="vs_rot180",
+    ) == (0.205, 0.113, 0.304)
+
+
+def test_e6_finding_2_rotation_failure_and_finding_10_synthetic_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regress Finding 2 (E6 replay fails when rotation raises) and Finding 10 (synthetic E6 rejected)."""
+    from honua_fire.checks import physics_golden
+    from honua_fire.studies.e6_physics_and_spread import run_e6_synthetic_spread_audit
+
+    inv = _load_repo_inventory()
+    inv_digest = compute_inventory_digest(inv)
+
+    # Finding 10: Synthetic E6 spread report MUST be rejected BEFORE packaging (even with a dir passed)!
+    syn_report = run_e6_synthetic_spread_audit()
+    with pytest.raises(ValueError, match="synthetic"):
+        package_e6_bundles(
+            tmp_path,
+            tmp_path / "syn_out",
+            inventory=inv,
+            inventory_digest=inv_digest,
+            e6_report=syn_report,
+        )
+
+    # Finding 2: E6 cached-inputs replay MUST execute rotation and FAIL when rotation raises!
+    e6_ref_dir = tmp_path / "e6_ref"
+    package_e6_bundles(None, e6_ref_dir, inventory=inv, inventory_digest=inv_digest)
+    e6_ref_bundle = e6_ref_dir / "e6_reference_behave_and_rotation.firebundle"
+    assert verify_firebundle(e6_ref_bundle).ok is True
+
+    def _boom_rotation(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("rotation check should be performed")
+
+    monkeypatch.setattr(physics_golden, "check_cardinal_wind_rotation_symmetry", _boom_rotation)
+    failed_receipt = replay_firebundle(
+        e6_ref_bundle,
+        mode="cached-inputs",
+        offline=True,
+        receipt_out=tmp_path / "e6_rot_fail.json",
+    )
+    assert failed_receipt.matched is False
+    assert failed_receipt.recomputation_status == "DIVERGED"
+    assert failed_receipt.achieved_evidence_level == EvidenceLevel.L1_INTEGRITY
+    assert "rotation_symmetry_2d" not in failed_receipt.adapter_stages_executed
+    assert any("rotation check should be performed" in d for d in failed_receipt.divergences)
+

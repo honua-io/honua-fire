@@ -150,9 +150,15 @@ class PopulationContract(BaseModel):
 
     @model_validator(mode="after")
     def _ensure_unit_digest(self) -> PopulationContract:
-        if self.ordered_unit_ids and self.unit_id_digest is None:
+        if self.ordered_unit_ids:
             computed = sha256_canonical(list(self.ordered_unit_ids))
-            object.__setattr__(self, "unit_id_digest", computed)
+            if self.unit_id_digest is None:
+                object.__setattr__(self, "unit_id_digest", computed)
+            elif self.unit_id_digest != computed:
+                raise ValueError(
+                    f"PopulationContract unit_id_digest ({self.unit_id_digest}) does not match "
+                    f"sha256_canonical(ordered_unit_ids) ({computed})."
+                )
         return self
 
 
@@ -179,6 +185,9 @@ class DecisionContract(BaseModel):
 
     comparator_id: str = Field(min_length=1)
     comparator_version: str = Field(min_length=1)
+    candidate_id: str | None = None
+    comparator_aliases: tuple[str, ...] = ()
+    candidate_aliases: tuple[str, ...] = ()
     operating_budget: str = Field(min_length=1)
     tie_rule: str = "deterministic_id_order"
     thresholds: dict[str, Any] = Field(default_factory=dict)
@@ -198,6 +207,8 @@ class InferenceContract(BaseModel):
     weights: str = "equal_unit"
     aggregation: str = Field(min_length=1)
     resampling_unit: str = Field(min_length=1)
+    alpha: float = Field(default=0.05, gt=0.0, lt=1.0)
+    n_bootstrap: int = Field(default=1000, ge=1)
     seed: int = 42
     interval_method: str = "paired_cluster_bootstrap"
     test_family: str = "directional"

@@ -51,12 +51,25 @@ from honua_fire.checks.physics_golden import (
     FINNEY_EQ13_LB_REFERENCES as FINNEY_EQ13_LB_REFERENCES,
 )
 from honua_fire.checks.physics_golden import (
+    E6PhysicsSpec as E6PhysicsSpec,
+)
+from honua_fire.checks.physics_golden import (
+    E6RotationSpec as E6RotationSpec,
+)
+from honua_fire.checks.physics_golden import (
+    FinneyLBReferenceCase,
     GoldenReferenceCase,
     PhysicsChallengeSuiteResult,
     run_physics_challenge_suite,
 )
 from honua_fire.checks.physics_golden import (
     build_e6_reference_contract as build_e6_reference_contract,
+)
+from honua_fire.checks.physics_golden import (
+    extract_e6_physics_spec as extract_e6_physics_spec,
+)
+from honua_fire.checks.physics_golden import (
+    verify_e6_suite_matches_contract as verify_e6_suite_matches_contract,
 )
 from honua_fire.contracts import (
     AvailabilityMode,
@@ -535,21 +548,58 @@ def _evaluate_spread_from_dicts(
     )
 
 
+def verify_e6_report_matches_contract(
+    report: E6StudyResult,
+    contract: EvaluationContract,
+    *,
+    check_contract_digest: bool = True,
+) -> E6PhysicsSpec:
+    """Fail closed if an E6StudyResult's executed physics settings differ from reference contract."""
+    return verify_e6_suite_matches_contract(
+        report.reference_cases,
+        contract,
+        check_contract_digest=check_contract_digest,
+    )
+
+
 def run_e6_study(
     archive_root: Path | str | None = None,
     *,
+    spec: E6PhysicsSpec | None = None,
     references: tuple[GoldenReferenceCase, ...] | None = None,
     reference_contract: EvaluationContract | None = None,
+    rotation_fuel_model: str | None = None,
+    rotation_midflame_wind_mps: float | None = None,
+    rotation_moisture_preset: tuple[int, int] | None = None,
+    rotation_grid_size: int | None = None,
+    rotation_cell_size_m: float | None = None,
+    rotation_duration_s: float | None = None,
+    rotation_phi_atol: float | None = None,
+    rotation_min_iou: float | None = None,
+    held_out_references: tuple[GoldenReferenceCase, ...] | None = None,
+    finney_lb_references: tuple[FinneyLBReferenceCase, ...] | None = None,
 ) -> E6StudyResult:
-    """Run both independent E6 evaluations: (1) reference cases and (2) historical spread."""
-    frozen_ref_contract = (
-        reference_contract
-        if reference_contract is not None
-        else build_e6_reference_contract(references=references)
-    )
+    """Run both independent E6 evaluations: (1) reference cases and (2) historical spread.
+
+    Executes the reference physics suite directly from the single typed ``E6PhysicsSpec``
+    decoded from ``reference_contract`` (or freshly frozen before scoring when omitted).
+    Any explicit override argument that conflicts with ``reference_contract`` raises
+    ``ValueError`` immediately (fail closed).
+    """
     ref_suite = run_physics_challenge_suite(
+        spec=spec,
         references=references,
-        contract=frozen_ref_contract,
+        contract=reference_contract,
+        rotation_fuel_model=rotation_fuel_model,
+        rotation_midflame_wind_mps=rotation_midflame_wind_mps,
+        rotation_moisture_preset=rotation_moisture_preset,
+        rotation_grid_size=rotation_grid_size,
+        rotation_cell_size_m=rotation_cell_size_m,
+        rotation_duration_s=rotation_duration_s,
+        rotation_phi_atol=rotation_phi_atol,
+        rotation_min_iou=rotation_min_iou,
+        held_out_references=held_out_references,
+        finney_lb_references=finney_lb_references,
     )
 
     resolved_root: Path | None

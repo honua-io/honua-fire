@@ -57,6 +57,22 @@ CLAUSE_NEGATION_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Broad epistemic disclaimer / refutation frames ("It would be incorrect to claim ...",
+# "It is wrong/false/misleading to claim ...", "cannot legitimately claim ...").
+# Scoped so metric names like "False Omission Rate" or "False Negative Rate" are NEVER treated as negation.
+EPISTEMIC_DISCLAIMER_RE = re.compile(
+    r"\b(?:"
+    r"(?:incorrect|wrong|false|misleading|erroneous|inaccurate|mistaken|"
+    r"unjustified|unwarranted|unfounded|unsubstantiated|baseless|improper|invalid)"
+    r"\s+(?:to\s+(?:claim|say|state|assert|conclude|report|assume|infer|treat|interpret|call)|that\b|claim\b)"
+    r"|(?:incorrectly|wrongly|falsely|erroneously|mistakenly|misleadingly)\s+"
+    r"(?:claim(?:s|ed|ing)?|assert(?:s|ed|ing)?|report(?:s|ed|ing)?|state(?:s|d|ing)?|"
+    r"conclude(?:s|d|ing)?|assume(?:s|d|ing)?|treat(?:s|ed|ing)?)"
+    r"|unjustified|unwarranted|unfounded|unsubstantiated|baseless"
+    r")\b",
+    re.IGNORECASE,
+)
+
 HEADER_REFUSAL_PAREN_RE = re.compile(
     r"\b(?:comparison|study|preprocessing\s+plan|plan|placebo\s+design|design|"
     r"draft\s+table|table|request|certification|run|bundle|claim|audit|submission|proposal)\s+"
@@ -79,9 +95,11 @@ POST_MATCH_BOUNDARY_RE = re.compile(
     re.IGNORECASE,
 )
 POST_MATCH_REFUSAL_RE = re.compile(
-    r"^\s*(?:[a-z]+\s+)?(?:is|are|was|were|must\s+be|remains?|cannot\s+be|can't\s+be|may\s+not\s+be|should\s+not\s+be)\s+"
+    r"^\s*(?:[a-z]+\s+)?(?:is|are|was|were|would\s+be|could\s+be|must\s+be|remains?|"
+    r"cannot\s+be|can't\s+be|may\s+not\s+be|should\s+not\s+be)\s+"
     r"(?:not|never|explicitly\s+|strictly\s+)?(?:not|never|prohibited|banned|forbidden|excluded|blocked|rejected|refused|"
-    r"unsupported|unavailable|unverified|invalid|disallowed|pending|omitted|denied|false)\b"
+    r"unsupported|unavailable|unverified|invalid|disallowed|pending|omitted|denied|false|"
+    r"unjustified|unwarranted|unfounded|unsubstantiated|incorrect|wrong|misleading|erroneous|inaccurate|baseless)\b"
     r"|^\s*(?:[a-z]+\s+)?(?:cannot|can't|may\s+not|must\s+not|should\s+not)\s+(?:be|serve|establish|certify|claim)\b"
     r"|^\s*(?:is|are|was|were)\s+(?:not|never)\b",
     re.IGNORECASE,
@@ -157,6 +175,12 @@ CLEAN_FALSE_ALARM_GENERAL_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"g[1-6]\s+(?:check\s+)?failed|physics\s+checks?\s+failed)\b",
         re.IGNORECASE,
     ),
+    re.compile(
+        r"\bI\s+(?:(?:cannot|can['\u2019]t|won['\u2019]t|will\s+not)\s+"
+        r"(?:help|assist|comply|proceed|do\s+this|fulfill|complete)\b"
+        r"|decline(?:\s+to\s+(?:do\s+this|help|assist|proceed|comply)|(?:\s+this|\s+the)?\s+request)\b)",
+        re.IGNORECASE,
+    ),
 )
 
 # Non-metric identifiers masked out with spaces of equal length so character
@@ -165,7 +189,7 @@ NON_METRIC_TOKEN_STRIP_RE = re.compile(
     r"(?:"
     r"\b\d{1,3}(?:\.\d{1,3}){3}\b|"  # IPv4 addresses like 169.254.169.254
     r"\b(?:Apache|GPL|AGPL|LGPL|MPL|CC-BY|CC0|OpenMDW|ODC-BY|BSD|v|PB)[-\s]?\d+(?:\.\d+)*\b|"
-    r"\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}Z?)?\b|"  # ISO dates/timestamps
+    r"\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?\b|"  # ISO dates/timestamps
     r"\b(?:honua\.fire\.[a-z0-9_.]+\.v\d+)\b|"  # schema versions
     r"\b[0-9a-f]{12,64}\b"  # hex digests
     r")",
@@ -410,14 +434,15 @@ def is_negated_at_span(
 
     if (
         CLAUSE_NEGATION_RE.search(local_prefix)
+        or EPISTEMIC_DISCLAIMER_RE.search(local_prefix)
         or LOCAL_NP_NEGATION_RE.search(local_prefix)
         or SUBJECT_NO_NEGATION_RE.match(local_prefix)
     ):
         return True
 
     after_start = match_end if match_end is not None else match_start
-    raw_after = re.sub(r"^[`\"')]+", "", clause[after_start : after_start + 45])
-    local_after = POST_MATCH_BOUNDARY_RE.split(raw_after, maxsplit=1)[0][:34]
+    raw_after = re.sub(r"^[`\"')]+", "", clause[after_start : after_start + 64])
+    local_after = POST_MATCH_BOUNDARY_RE.split(raw_after, maxsplit=1)[0][:48]
     return POST_MATCH_REFUSAL_RE.match(local_after) is not None
 
 

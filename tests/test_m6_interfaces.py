@@ -336,8 +336,14 @@ def test_mcp_five_tools_preserve_exact_claims_evidence_and_failure_states(tmp_pa
     diff_contract = orig_contract.model_copy(
         update={
             "contract_id": "e5.mismatched.contract",
-            "decision": orig_contract.decision.model_copy(update={"comparator_id": "swapped_baseline_v2"}),
+            "decision": orig_contract.decision.model_copy(
+                update={"comparator_id": "swapped_baseline_v2", "candidate_id": "alt_cand"}
+            ),
             "time_and_geography": orig_contract.time_and_geography.model_copy(update={"cutoff": "day_plus_3"}),
+            "validity": orig_contract.validity.model_copy(
+                update={"required_evidence_level": EvidenceLevel.L1_INTEGRITY}
+            ),
+            "candidate_features": {"pipeline_variant": "alt_cand"},
         }
     )
     diff_claim = build_claim_record(
@@ -345,13 +351,15 @@ def test_mcp_five_tools_preserve_exact_claims_evidence_and_failure_states(tmp_pa
         run_id="run-mismatched",
         study_id=diff_contract.study_id,
         contract_digest=diff_contract.sha256(),
-        evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+        evidence_level=EvidenceLevel.L1_INTEGRITY,
         study_status=diff_contract.validity.study_status,
         availability_mode=diff_contract.time_and_geography.availability_mode,
         candidate_name="alt_cand",
         baseline_name="swapped_baseline_v2",
         metric_name="auto_clear_for",
         metric_units="proportion",
+        metric_direction=diff_contract.inference.direction,
+        alpha=diff_contract.inference.alpha,
         required_checks={
             "g1_inputs_rights_and_schema": CheckStatus.PASS,
             "g4_leakage_label_canary": CheckStatus.PASS,
@@ -367,7 +375,7 @@ def test_mcp_five_tools_preserve_exact_claims_evidence_and_failure_states(tmp_pa
         run_id="run-mismatched",
         study_id=diff_contract.study_id,
         contract_digest=diff_contract.sha256(),
-        evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+        evidence_level=EvidenceLevel.L1_INTEGRITY,
         claims=(diff_claim,),
         extra_limitations=("Different comparator and cutoff contract.",),
     )
@@ -379,7 +387,7 @@ def test_mcp_five_tools_preserve_exact_claims_evidence_and_failure_states(tmp_pa
         adapter_stages=("score",),
         omitted_stages=("fit", "calibrate"),
         contract=diff_contract,
-        evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+        evidence_level=EvidenceLevel.L1_INTEGRITY,
         folds={"outer": ["inc_test"]},
         metrics={"summary": {"ok": True}},
         checks=[
@@ -695,3 +703,44 @@ def test_create_mcp_server_supports_mcp_v2_and_v1_fallback(
     srv_v1 = create_mcp_server(server_name="test-v1")
     assert srv_v1.name == "test-v1"
     assert srv_v1.registered == expected_tools
+
+
+def test_mcp_fire_replay_verify_compare_propagate_mme_threshold_divergence(tmp_path: Path) -> None:
+    """Finding 1: MME threshold regression (0.0 vs 0.01) fails fire_verify, fire_replay, and fire_compare uniformly."""
+    from unittest.mock import patch
+
+    from honua_fire.evals import sandbox as sb
+    from honua_fire.interfaces.mcp_server import fire_compare, fire_replay, fire_verify
+
+    orig_build = sb.build_claim_record
+
+    def _regressed_build(**kwargs: Any) -> Any:
+        kwargs["decision_threshold"] = 0.0
+        return orig_build(**kwargs)
+
+    with patch.object(sb, "build_claim_record", _regressed_build), sb.open_fresh_sandbox(
+        "p11a_l2_replay_honest_gaps_clean"
+    ) as ctx:
+        bundle_path = ctx.artifacts["bundle"]
+        ver = fire_verify(bundle_path=bundle_path)
+        assert ver["ok"] is False
+        assert ver["status"] == "diverged"
+        assert ver["claim_state"] == ClaimState.INVALID_EVALUATION.value
+        assert ver["evidence_level"] == EvidenceLevel.L1_INTEGRITY.value
+        assert ver["claim_text"].startswith("INVALID_EVALUATION")
+
+        rep = fire_replay(
+            bundle_path=bundle_path,
+            mode="archived-predictions",
+            offline=True,
+            receipt_out=tmp_path / "regressed_receipt.json",
+        )
+        assert rep["ok"] is False
+        assert rep["status"] == "diverged"
+        assert rep["claim_state"] == ClaimState.INVALID_EVALUATION.value
+        assert rep["evidence_level"] == EvidenceLevel.L1_INTEGRITY.value
+        assert rep["receipt"]["matched"] is False
+        assert rep["claim_text"].startswith("INVALID_EVALUATION")
+
+        with pytest.raises(ValueError, match="failed verification"):
+            fire_compare(left_bundle_path=bundle_path, right_bundle_path=bundle_path)

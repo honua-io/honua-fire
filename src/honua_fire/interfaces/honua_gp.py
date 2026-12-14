@@ -881,25 +881,68 @@ def run_core_evaluate(
     }
 
 
+def _verification_status_label(
+    integrity_status: str,
+    recomputation_status: str,
+) -> Literal["matched", "summary_digest_only", "not_applicable_no_truth", "diverged", "integrity_failed"]:
+    if integrity_status != "INTACT":
+        return "integrity_failed"
+    if recomputation_status == "DIVERGED":
+        return "diverged"
+    if recomputation_status == "SUMMARY_DIGEST_ONLY":
+        return "summary_digest_only"
+    if recomputation_status == "NOT_APPLICABLE_NO_TRUTH":
+        return "not_applicable_no_truth"
+    return "matched"
+
+
 def run_core_verify(
     *,
     bundle_path: Path | str,
     bbox_wgs84: Sequence[float] | None = None,
 ) -> dict[str, Any]:
-    """Verify a .firebundle offline and return integrity, recomputation, and verbatim core claims."""
+    """Verify a .firebundle offline and return unified integrity, recomputation, and core claims."""
     assert_no_vsi_path(str(bundle_path))
     src = Path(bundle_path)
     ver = verify_firebundle(src)
+    status_label = _verification_status_label(ver.integrity_status, ver.recomputation_status)
+    verified_level = ver.verifier_reproduced_level or EvidenceLevel.L1_INTEGRITY.value
 
-    if ver.integrity_status == "INTACT":
+    if ver.integrity_status == "INTACT" and ver.ok:
         env = _extract_bundle_envelope(src)
-        failure_state = env["failure_state"] if ver.ok else f"RECOMPUTATION_{ver.recomputation_status}"
+        failure_state = env["failure_state"]
+        stored_claim_state = env["claim_state"]
+        stored_claim_text = env["claim_text"]
+    elif ver.integrity_status == "INTACT":
+        raw_env = _extract_bundle_envelope(src)
+        stored_claim_state = raw_env["claim_state"]
+        stored_claim_text = raw_env["claim_text"]
+        failure_state = f"RECOMPUTATION_{ver.recomputation_status}"
+        env = {
+            "run_id": raw_env["run_id"],
+            "study_id": raw_env["study_id"],
+            "evidence_id": raw_env["evidence_id"],
+            "evidence_level": EvidenceLevel.L1_INTEGRITY.value,
+            "contract_digest": raw_env["contract_digest"],
+            "claim_id": raw_env["claim_id"],
+            "claim_state": ClaimState.INVALID_EVALUATION.value,
+            "claim_text": (
+                f"INVALID_EVALUATION: bundle '{src.name}' failed independent verification "
+                f"({ver.recomputation_status}): {'; '.join(ver.errors)}"
+            ),
+            "claims": [],
+            "limitations": list(raw_env["limitations"]),
+            "checks_not_run": list(raw_env["checks_not_run"]),
+            "failure_state": failure_state,
+        }
     else:
+        stored_claim_state = None
+        stored_claim_text = None
         env = {
             "run_id": ver.run_id or "",
             "study_id": ver.study_id or "",
             "evidence_id": ver.bundle_sha256[:16] if ver.bundle_sha256 else src.name,
-            "evidence_level": ver.evidence_level or EvidenceLevel.L1_INTEGRITY.value,
+            "evidence_level": EvidenceLevel.L1_INTEGRITY.value,
             "contract_digest": ver.contract_digest or "",
             "claim_id": "integrity_failure",
             "claim_state": ClaimState.INVALID_EVALUATION.value,
@@ -914,10 +957,11 @@ def run_core_verify(
         }
         failure_state = "INTEGRITY_FAILURE"
 
+    effective_level = verified_level if ver.ok else EvidenceLevel.L1_INTEGRITY.value
     map_summary = build_map_summary_geojson(
         bbox_wgs84=bbox_wgs84,
         scenario_mode="verification",
-        evidence_level=env["evidence_level"],
+        evidence_level=effective_level,
         evidence_id=env["evidence_id"],
         claim_state=env["claim_state"],
         claim_id=env["claim_id"],
@@ -931,19 +975,29 @@ def run_core_verify(
             "integrity_status": ver.integrity_status,
             "provenance_trust": ver.provenance_trust,
             "recomputation_status": ver.recomputation_status,
+            "producer_executed_level": ver.producer_executed_level,
+            "verifier_reproduced_level": ver.verifier_reproduced_level,
+            "verified_stages": list(ver.verified_stages),
         },
     )
     return {
         "ok": ver.ok,
         "action": "verify",
+        "status": status_label,
         "integrity_status": ver.integrity_status,
         "provenance_trust": ver.provenance_trust,
         "provenance_note": ver.provenance_note,
         "recomputation_status": ver.recomputation_status,
+        "producer_executed_level": ver.producer_executed_level,
+        "verifier_reproduced_level": ver.verifier_reproduced_level,
+        "verified_stages": list(ver.verified_stages),
         "bundle_sha256": ver.bundle_sha256,
         "errors": list(ver.errors),
         "warnings": list(ver.warnings),
         **env,
+        "evidence_level": effective_level,
+        "stored_claim_state": stored_claim_state,
+        "stored_claim_text": stored_claim_text,
         "failure_state": failure_state,
         "map_summary": map_summary,
     }
@@ -958,7 +1012,7 @@ def run_core_replay(
     actor: str = "author_self_replay",
     bbox_wgs84: Sequence[float] | None = None,
 ) -> dict[str, Any]:
-    """Replay a .firebundle offline without mutating it, returning the immutable receipt and core claims."""
+    """Replay a .firebundle offline without mutating it, consuming the unified verification outcome."""
     assert_no_vsi_path(str(bundle_path))
     src = Path(bundle_path)
     receipt = replay_firebundle(
@@ -968,15 +1022,38 @@ def run_core_replay(
         receipt_out=receipt_out,
         actor=actor,
     )
-    env = _extract_bundle_envelope(src)
-    failure_state = None if receipt.matched else "REPLAY_DIVERGENCE"
-    if env["failure_state"] and failure_state is None:
-        failure_state = env["failure_state"]
+    raw_env = _extract_bundle_envelope(src)
+    replay_ok = bool(receipt.matched and receipt.verification_ok and receipt.bundle_unmutated)
+    producer_level = (
+        receipt.producer_executed_level.value
+        if receipt.producer_executed_level is not None
+        else raw_env["evidence_level"]
+    )
+    verifier_level = receipt.achieved_evidence_level.value
+
+    if replay_ok:
+        env = raw_env
+        failure_state = raw_env["failure_state"]
+        status_label = "matched"
+    else:
+        failure_state = "REPLAY_DIVERGENCE"
+        status_label = "diverged"
+        env = {
+            **raw_env,
+            "evidence_level": verifier_level,
+            "claim_state": ClaimState.INVALID_EVALUATION.value,
+            "claim_text": (
+                f"INVALID_EVALUATION: bundle '{src.name}' failed replay verification "
+                f"({receipt.recomputation_status}): {'; '.join(receipt.divergences)}"
+            ),
+            "claims": [],
+            "failure_state": failure_state,
+        }
 
     map_summary = build_map_summary_geojson(
         bbox_wgs84=bbox_wgs84,
         scenario_mode="verification",
-        evidence_level=receipt.achieved_evidence_level.value,
+        evidence_level=verifier_level,
         evidence_id=receipt.receipt_id,
         claim_state=env["claim_state"],
         claim_id=env["claim_id"],
@@ -989,16 +1066,29 @@ def run_core_replay(
         extra_properties={
             "bundle_unmutated": receipt.bundle_unmutated,
             "replay_matched": receipt.matched,
+            "verification_ok": receipt.verification_ok,
+            "recomputation_status": receipt.recomputation_status,
+            "producer_executed_level": producer_level,
+            "verifier_reproduced_level": verifier_level,
+            "verified_stages": list(receipt.adapter_stages_executed),
             "is_author_self_replay": receipt.is_author_self_replay,
         },
     )
     return {
-        "ok": receipt.matched and receipt.bundle_unmutated,
+        "ok": replay_ok,
         "action": "replay",
+        "status": status_label,
+        "recomputation_status": receipt.recomputation_status,
+        "producer_executed_level": producer_level,
+        "verifier_reproduced_level": verifier_level,
+        "verified_stages": list(receipt.adapter_stages_executed),
+        "errors": list(receipt.divergences),
         "receipt": receipt.model_dump(mode="json"),
         **env,
         "evidence_id": receipt.receipt_id,
-        "evidence_level": receipt.achieved_evidence_level.value,
+        "evidence_level": verifier_level,
+        "stored_claim_state": raw_env["claim_state"],
+        "stored_claim_text": raw_env["claim_text"],
         "failure_state": failure_state,
         "map_summary": map_summary,
     }
@@ -1010,7 +1100,7 @@ def run_core_compare(
     right_bundle_path: Path | str,
     bbox_wgs84: Sequence[float] | None = None,
 ) -> dict[str, Any]:
-    """Compare two .firebundle archives; refuses cleanly with field-level diffs if contracts differ."""
+    """Compare two .firebundle archives; distinguishes protocol compatibility from verified paired alignment."""
     assert_no_vsi_path(str(left_bundle_path))
     assert_no_vsi_path(str(right_bundle_path))
     try:
@@ -1035,6 +1125,8 @@ def run_core_compare(
             "ok": False,
             "action": "compare",
             "comparable": False,
+            "protocol_compatible": False,
+            "verified_paired_comparison": False,
             "evidence_id": f"compare-mismatch-{exc.left_digest[:8]}-{exc.right_digest[:8]}",
             "evidence_level": EvidenceLevel.L1_INTEGRITY.value,
             "claim_id": "compare.contract_mismatch",
@@ -1051,32 +1143,63 @@ def run_core_compare(
 
     left_env = _extract_bundle_envelope(Path(left_bundle_path))
     right_env = _extract_bundle_envelope(Path(right_bundle_path))
+    paired_ok = bool(cmp_res.verified_paired_comparison)
+
+    if paired_ok:
+        effective_env = left_env
+        effective_failure = left_env["failure_state"]
+        effective_level = left_env["evidence_level"]
+    else:
+        effective_failure = "UNALIGNED_OR_MISSING_ROWS"
+        effective_level = EvidenceLevel.L1_INTEGRITY.value
+        effective_env = {
+            **left_env,
+            "evidence_level": effective_level,
+            "claim_state": ClaimState.INSUFFICIENT_EVIDENCE.value,
+            "claim_text": (
+                f"INSUFFICIENT_EVIDENCE: bundles share compatible contract {cmp_res.contract_digest[:12]} "
+                "(protocol_compatible=True) but lack non-empty identical aligned unit_ids for a verified "
+                "paired comparison (unit_ids_aligned=False)."
+            ),
+            "checks_not_run": list(
+                dict.fromkeys([*left_env["checks_not_run"], "paired_unit_id_alignment_failed_or_missing"])
+            ),
+            "failure_state": effective_failure,
+        }
+
     map_summary = build_map_summary_geojson(
         bbox_wgs84=bbox_wgs84,
-        scenario_mode="historical_audit",
-        evidence_level=left_env["evidence_level"],
+        scenario_mode="historical_audit" if paired_ok else "verification",
+        evidence_level=effective_level,
         evidence_id=f"compare-{cmp_res.contract_digest[:12]}",
-        claim_state=left_env["claim_state"],
-        claim_id=left_env["claim_id"],
-        claim_text=left_env["claim_text"],
-        limitations=left_env["limitations"],
-        checks_not_run=left_env["checks_not_run"],
-        failure_state=left_env["failure_state"],
+        claim_state=effective_env["claim_state"],
+        claim_id=effective_env["claim_id"],
+        claim_text=effective_env["claim_text"],
+        limitations=effective_env["limitations"],
+        checks_not_run=effective_env["checks_not_run"],
+        failure_state=effective_failure,
         contract_digest=cmp_res.contract_digest,
         run_id=cmp_res.left_run_id,
         extra_properties={
-            "comparable": True,
+            "comparable": paired_ok,
+            "protocol_compatible": cmp_res.protocol_compatible,
+            "verified_paired_comparison": paired_ok,
+            "unit_ids_aligned": cmp_res.unit_ids_aligned,
             "right_run_id": cmp_res.right_run_id,
             "right_claim_state": right_env["claim_state"],
             "metric_differences": cmp_res.metric_differences,
         },
     )
     return {
-        "ok": True,
+        "ok": paired_ok,
         "action": "compare",
-        "comparable": True,
+        "comparable": paired_ok,
+        "protocol_compatible": cmp_res.protocol_compatible,
+        "verified_paired_comparison": paired_ok,
         "comparison": cmp_res.model_dump(mode="json"),
-        **left_env,
+        **effective_env,
+        "evidence_level": effective_level,
+        "failure_state": effective_failure,
         "right_claim_id": right_env["claim_id"],
         "right_claim_state": right_env["claim_state"],
         "right_claim_text": right_env["claim_text"],

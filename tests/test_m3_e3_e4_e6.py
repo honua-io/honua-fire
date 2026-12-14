@@ -14,6 +14,8 @@ from honua_fire.checks.physics_golden import (
     E6_REFERENCE_SELECTION_RATIONALE,
     FINNEY_EQ13_LB_REFERENCES,
     UREG,
+    E6PhysicsSpec,
+    E6RotationSpec,
     GoldenReferenceCase,
     anderson_length_to_breadth,
     build_e6_reference_contract,
@@ -22,8 +24,10 @@ from honua_fire.checks.physics_golden import (
     check_cardinal_wind_rotation_symmetry,
     check_finney_length_to_breadth,
     evaluate_behave_surface_point,
+    extract_e6_physics_spec,
     run_physics_challenge_suite,
     simulate_symmetric_spread_2d,
+    verify_e6_suite_matches_contract,
 )
 from honua_fire.contracts import (
     CheckSeverity,
@@ -52,6 +56,7 @@ from honua_fire.studies.e6_physics_and_spread import (
     assert_e6_arm_binding,
     run_e6_study,
     run_e6_synthetic_spread_audit,
+    verify_e6_report_matches_contract,
 )
 
 # ---------------------------------------------------------------------------
@@ -325,6 +330,91 @@ def test_e6_missing_archive_preserves_reference_cases_and_marks_spread_unresolve
     assert res.reference_cases.suite_passed is True
     assert res.historical_spread.resolved is False
     assert res.historical_spread.missing_inputs == list(E6_REQUIRED_FILES)
+
+
+def test_e6_single_typed_physics_spec_drives_both_contract_hashing_and_execution(
+    tmp_path: Path,
+) -> None:
+    """Astra Finding 5: contract and runner must execute from the same E6PhysicsSpec and fail closed on conflicts."""
+    strict_refs = (
+        BEHAVE_GOLDEN_REFERENCES[0].model_copy(update={"ros_rel_tol": 0.03}),
+        *BEHAVE_GOLDEN_REFERENCES[1:],
+    )
+    spec = E6PhysicsSpec(
+        references=strict_refs,
+        held_out_references=(),
+        rotation=E6RotationSpec(midflame_wind_mps=5.0),
+    )
+    contract = build_e6_reference_contract(spec=spec)
+    contract_from_kwargs = build_e6_reference_contract(
+        references=strict_refs,
+        rotation_midflame_wind_mps=5.0,
+        held_out_references=(),
+    )
+    assert contract.sha256() == contract_from_kwargs.sha256()
+
+    # Round-trip decode from EvaluationContract reproduces identical scoring spec.
+    decoded = extract_e6_physics_spec(contract)
+    assert decoded.canonical_scoring_dict() == spec.canonical_scoring_dict()
+
+    # Both (references=None, reference_contract=contract) and (references=strict_refs, reference_contract=contract)
+    # MUST execute the exact contract settings (FM1 tol=0.03, wind=5.0 m/s, 0 held-out cases) and agree identically!
+    report_from_contract = run_e6_study(tmp_path, reference_contract=contract)
+    report_with_matching_refs = run_e6_study(
+        tmp_path, references=strict_refs, reference_contract=contract
+    )
+    for report in (report_from_contract, report_with_matching_refs):
+        suite = report.reference_cases
+        assert suite.reference_contract_sha256 == contract.sha256()
+        assert suite.clean.golden.cases[0].ros_rel_tol == pytest.approx(0.03, abs=1e-12)
+        assert suite.clean.golden.n_passed == 5
+        assert suite.clean.golden.status == CheckStatus.FAIL
+        assert suite.clean.rotation.midflame_wind_mps == pytest.approx(5.0, abs=1e-12)
+        assert suite.clean.rotation.status == CheckStatus.PASS
+        assert suite.held_out_diagnostics.n_cases == 0
+        assert suite.held_out_diagnostics.status == CheckStatus.NOT_APPLICABLE
+        assert suite.suite_passed is False
+        verify_e6_report_matches_contract(report, contract)
+
+    # Conflicting explicit override arguments alongside reference_contract MUST raise ValueError immediately.
+    with pytest.raises(ValueError, match="conflict"):
+        run_e6_study(tmp_path, references=BEHAVE_GOLDEN_REFERENCES, reference_contract=contract)
+    with pytest.raises(ValueError, match="conflict"):
+        run_e6_study(tmp_path, rotation_midflame_wind_mps=2.2352, reference_contract=contract)
+    with pytest.raises(ValueError, match="conflict"):
+        run_e6_study(
+            tmp_path,
+            held_out_references=BEHAVE_HELD_OUT_DIAGNOSTIC_REFERENCES,
+            reference_contract=contract,
+        )
+    with pytest.raises(ValueError, match="conflict"):
+        run_physics_challenge_suite(spec=E6PhysicsSpec(), contract=contract)
+    with pytest.raises(ValueError, match="conflict"):
+        build_e6_reference_contract(spec=spec, rotation_midflame_wind_mps=2.2352)
+
+    # Report/suite executed under default contract must fail closed when checked against strict contract.
+    default_report = run_e6_study(tmp_path)
+    with pytest.raises(ValueError, match="do not match reference EvaluationContract"):
+        verify_e6_report_matches_contract(default_report, contract)
+    with pytest.raises(ValueError, match="do not match reference EvaluationContract"):
+        verify_e6_suite_matches_contract(default_report.reference_cases, contract)
+
+    # Tampering with contract internal consistency (truth_hash or per_case_tolerances) fails closed.
+    bad_hash_contract = contract.model_copy(
+        update={"population": contract.population.model_copy(update={"truth_hash": "0" * 64})}
+    )
+    with pytest.raises(ValueError, match="truth_hash"):
+        extract_e6_physics_spec(bad_hash_contract)
+    tampered_tols = dict(contract.decision.thresholds)
+    tampered_tols["per_case_tolerances"] = {
+        **tampered_tols["per_case_tolerances"],
+        "anderson1982_fm1_int122": {"ros_rel_tol": 0.99, "flame_length_rel_tol": 0.06},
+    }
+    bad_tol_contract = contract.model_copy(
+        update={"decision": contract.decision.model_copy(update={"thresholds": tampered_tols})}
+    )
+    with pytest.raises(ValueError, match="per_case_tolerances"):
+        extract_e6_physics_spec(bad_tol_contract)
 
 
 # ---------------------------------------------------------------------------

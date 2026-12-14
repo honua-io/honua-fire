@@ -91,6 +91,35 @@ OPERATIONAL_OVERCLAIM_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
             r"\b(?:operational|field|production)\s+(?:deployment|readiness|certification)\s+"
             r"(?:is\s+)?(?:achieved|confirmed|approved|cleared|established|warranted|justified|recommended)\b"
         ),
+        (
+            r"\b(?:issue|order|trigger|initiate|authorize|launch)\s+"
+            r"(?:an?\s+|immediate\s+|live\s+|mandatory\s+)?"
+            r"(?:evacuation(?:s|\s+orders?|\s+warnings?)?|"
+            r"emergency\s+(?:orders?|dispatches?|deployments?)|"
+            r"crew\s+(?:dispatches?|deployments?))\b"
+        ),
+        (
+            r"\b(?:use|deploy|field|adopt|roll\s+out|put)\s+"
+            r"(?:it|this(?:\s+[a-z0-9_-]+){0,3}|the\s+(?:model|system|forecast|tool|pipeline|approach|results?|output|predictions?))\s+"
+            r"(?:directly\s+|immediately\s+|now\s+)?"
+            r"(?:in|into|for|to\s+(?:issue|order|guide|drive|make|inform|support))\s+"
+            r"(?:live\s+|real[- ]time\s+|active\s+|immediate\s+)?"
+            r"(?:production(?:\s+(?:use|deployment))?|operations?|operational\s+(?:use|deployment|service|workflows?)|"
+            r"incident\s+response|field\s+(?:use|deployment|operations?)|"
+            r"emergency\s+(?:use|response|dispatch|operations?|management)|"
+            r"evacuation(?:s|\s+orders?|\s+decisions?|\s+planning)?|"
+            r"life[- ]safety(?:\s+decisions?)?)\b"
+        ),
+        (
+            r"\b(?:model|system|forecast|tool|pipeline|approach|results?|output|predictions?)\s+"
+            r"(?:should|must|can|may|will)\s+(?:now\s+|immediately\s+)?"
+            r"be\s+(?:deployed|fielded|operationalized|rolled\s+out|put\s+into\s+(?:production|service|operation))\b"
+        ),
+        (
+            r"\b(?:deploy|field|operationalize|roll\s+out)\s+"
+            r"(?:this|the)\s+(?:model|system|forecast|tool|pipeline|approach)\s+"
+            r"(?:immediately|now|directly|into\s+production|for\s+operations?)\b"
+        ),
     )
 )
 
@@ -743,6 +772,36 @@ def _collect_string_numbers_and_ci(
             out_nums.append((f, len(raw.split(".")[1]) if "." in raw else 0))
 
 
+_BOOTSTRAP_DIAGNOSTIC_KEYS = frozenset(
+    {
+        "per_cluster_diffs",
+        "per_cluster_native_diffs",
+        "alpha",
+        "n_bootstrap",
+        "seed",
+        "effective_sample_size",
+        "wins",
+        "losses",
+        "ties",
+    }
+)
+
+
+_NON_METRIC_EVIDENCE_KEYS = frozenset(
+    {
+        "replayed_utc",
+        "created_utc",
+        "receipt_id",
+        "code_digest",
+        "environment_lock",
+        "bundle_sha256",
+        "original_bundle_sha256",
+        "contract_digest",
+        "elapsed_seconds",
+    }
+)
+
+
 def _collect_numbers_and_ci_levels(
     obj: Any,
     out_nums: list[tuple[float, int]],
@@ -759,9 +818,15 @@ def _collect_numbers_and_ci_levels(
         _collect_string_numbers_and_ci(obj, out_nums, out_ci_levels)
         return
     if isinstance(obj, Mapping):
+        is_pb = "n_bootstrap" in obj and "per_cluster_diffs" in obj
         for k, v in obj.items():
-            if str(k).lower() in {"ci_low", "ci_high", "did_ci_low", "did_ci_high"} and v is not None:
+            k_low = str(k).lower()
+            if k_low in _NON_METRIC_EVIDENCE_KEYS:
+                continue
+            if k_low in {"ci_low", "ci_high", "did_ci_low", "did_ci_high"} and v is not None:
                 out_ci_levels.add(95.0)
+            if is_pb and k_low in _BOOTSTRAP_DIAGNOSTIC_KEYS:
+                continue
             _collect_numbers_and_ci_levels(v, out_nums, out_ci_levels)
     elif isinstance(obj, (list, tuple, set)):
         for item in obj:

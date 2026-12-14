@@ -431,6 +431,178 @@ def test_software_license_audit_separates_package_metadata_from_bundled_wheel_co
     )
 
 
+def test_strict_bundled_component_audit_fails_closed_on_missing_or_incomplete_inventory(
+    tmp_path: Path,
+) -> None:
+    """Astra Finding 9: missing file inventory or incomplete notices must be UNKNOWN and fail strict mode."""
+    from email.message import Message
+    from types import SimpleNamespace
+
+    class _MockPackagePath:
+        def __init__(self, rel: str, disk_path: Path) -> None:
+            self._rel = rel
+            self._disk_path = disk_path
+
+        def __str__(self) -> str:
+            return self._rel
+
+        def locate(self) -> Path:
+            return self._disk_path
+
+    # (a) Metadata-only MIT distribution with files=None and no notice.
+    meta_only = SimpleNamespace(
+        metadata={"Name": "example", "License-Expression": "MIT"},
+        files=None,
+    )
+    inspected = inspect_bundled_wheel_components(meta_only)
+    assert inspected["bundled_components_checked"] is False
+    assert inspected["bundled_components_ok"] is None
+    assert inspected["inventory_missing_reason"] == "missing_file_inventory"
+
+    rows = assert_software_licenses([meta_only])
+    assert len(rows) == 1
+    assert rows[0]["metadata_ok"] is True
+    assert rows[0]["bundled_components_checked"] is False
+    assert rows[0]["bundled_components_ok"] is None
+    assert rows[0]["compliance_scope"] == "metadata_only_component_inventory_missing"
+
+    summary = audit_software_licenses([meta_only])
+    assert summary["metadata_ok"] is True
+    assert summary["bundled_components_ok"] is False
+    assert summary["packages_missing_component_inventory"] == ["example"]
+
+    with pytest.raises(LicenseViolationError, match="missing_file_inventory"):
+        assert_software_licenses([meta_only], strict_bundled_components=True)
+
+    # (b1) Empty file inventory (files=[]) also fails strict mode.
+    empty_files_dist = SimpleNamespace(
+        metadata={"Name": "empty-files", "License-Expression": "MIT"},
+        files=[],
+    )
+    empty_row = assert_software_licenses([empty_files_dist])[0]
+    assert empty_row["bundled_components_checked"] is False
+    assert empty_row["bundled_components_ok"] is None
+    assert empty_row["compliance_scope"] == "metadata_only_component_inventory_missing"
+    with pytest.raises(LicenseViolationError, match="missing_file_inventory"):
+        assert_software_licenses([empty_files_dist], strict_bundled_components=True)
+
+    # (b2) Incomplete notice: bundled shared library not covered by any license notice stanza.
+    inc_root = tmp_path / "incomplete_notice"
+    inc_lic = inc_root / "incpkg-1.0.dist-info" / "LICENSE.txt"
+    inc_so = inc_root / "incpkg.libs" / "libmystery-1234.so.1"
+    inc_lic.parent.mkdir(parents=True)
+    inc_so.parent.mkdir(parents=True)
+    inc_lic.write_text("IncPkg is released under the MIT license.\n", encoding="utf-8")
+    inc_so.write_bytes(b"\x7fELFmystery")
+    inc_meta = Message()
+    inc_meta["Name"] = "incpkg"
+    inc_meta["License-Expression"] = "MIT"
+    inc_dist = SimpleNamespace(
+        name="incpkg",
+        metadata=inc_meta,
+        files=[
+            _MockPackagePath("incpkg-1.0.dist-info/LICENSE.txt", inc_lic),
+            _MockPackagePath("incpkg.libs/libmystery-1234.so.1", inc_so),
+        ],
+    )
+    inc_row = assert_software_licenses([inc_dist])[0]
+    assert inc_row["bundled_components_checked"] is False
+    assert inc_row["bundled_components_ok"] is None
+    assert inc_row["compliance_scope"] == "metadata_only_component_inventory_missing"
+    assert inc_row["unattributed_shared_libraries"] == ["incpkg.libs/libmystery-1234.so.1"]
+    with pytest.raises(LicenseViolationError, match="unattributed_bundled_shared_libraries"):
+        assert_software_licenses([inc_dist], strict_bundled_components=True)
+
+    # (b3) Unreadable notice file listed in dist.files also fails strict mode.
+    missing_lic_dist = SimpleNamespace(
+        name="unreadablepkg",
+        metadata=inc_meta,
+        files=[
+            _MockPackagePath("unreadablepkg-1.0.dist-info/LICENSE.txt", tmp_path / "does_not_exist.txt"),
+        ],
+    )
+    with pytest.raises(LicenseViolationError, match="unreadable_notice_files"):
+        assert_software_licenses([missing_lic_dist], strict_bundled_components=True)
+
+    # (b4) Complete notice covering bundled shared library with permissive license passes strict mode.
+    ok_root = tmp_path / "complete_notice"
+    ok_lic = ok_root / "okpkg-1.0.dist-info" / "LICENSE.txt"
+    ok_so = ok_root / "okpkg.libs" / "libhelper-1.so"
+    ok_lic.parent.mkdir(parents=True)
+    ok_so.parent.mkdir(parents=True)
+    ok_lic.write_text(
+        "OkPkg is BSD-3-Clause.\n\n"
+        "----\n"
+        "Name: helperlib\n"
+        "Files: okpkg.libs/libhelper*.so\n"
+        "License: MIT\n",
+        encoding="utf-8",
+    )
+    ok_so.write_bytes(b"\x7fELFok")
+    ok_meta = Message()
+    ok_meta["Name"] = "okpkg"
+    ok_meta["License-Expression"] = "BSD-3-Clause"
+    ok_dist = SimpleNamespace(
+        name="okpkg",
+        metadata=ok_meta,
+        files=[
+            _MockPackagePath("okpkg-1.0.dist-info/LICENSE.txt", ok_lic),
+            _MockPackagePath("okpkg.libs/libhelper-1.so", ok_so),
+        ],
+    )
+    ok_rows = assert_software_licenses([ok_dist], strict_bundled_components=True)
+    assert ok_rows[0]["bundled_components_checked"] is True
+    assert ok_rows[0]["bundled_components_ok"] is True
+    assert ok_rows[0]["compliance_scope"] == "metadata_and_bundled_components_permissive"
+
+    # (c) Permissive package metadata + LGPL bundled component matched by basename pattern (GEOS style).
+    geos_root = tmp_path / "mock_geos_wheel"
+    geos_lic = geos_root / "geopkg-1.0.dist-info" / "licenses" / "LICENSE_GEOS"
+    geos_so = geos_root / "geopkg.libs" / "libgeos-deadbeef.so.3.14.1"
+    geos_lic.parent.mkdir(parents=True)
+    geos_so.parent.mkdir(parents=True)
+    geos_lic.write_text(
+        "Name: Geometry Engine Open Source (GEOS)\n"
+        "Files: libgeos-*.so.*, libgeos_c-*.so.*\n"
+        "License: LGPLv2.1\n",
+        encoding="utf-8",
+    )
+    geos_so.write_bytes(b"\x7fELFgeos")
+    geos_meta = Message()
+    geos_meta["Name"] = "geopkg"
+    geos_meta["License-Expression"] = "BSD-3-Clause"
+    geos_dist = SimpleNamespace(
+        name="geopkg",
+        metadata=geos_meta,
+        files=[
+            _MockPackagePath("geopkg-1.0.dist-info/licenses/LICENSE_GEOS", geos_lic),
+            _MockPackagePath("geopkg.libs/libgeos-deadbeef.so.3.14.1", geos_so),
+        ],
+    )
+    geos_row = assert_software_licenses([geos_dist])[0]
+    assert geos_row["bundled_components_checked"] is True
+    assert geos_row["bundled_components_ok"] is False
+    assert geos_row["bundled_component_findings"][0]["matched_files"] == [
+        "geopkg.libs/libgeos-deadbeef.so.3.14.1"
+    ]
+    with pytest.raises(LicenseViolationError, match="LGPLv2.1"):
+        assert_software_licenses([geos_dist], strict_bundled_components=True)
+
+
+def test_pyproject_and_uv_lock_exclude_unused_firebench_extra() -> None:
+    """Unused optional firebench extra (which pulled geopandas/shapely/LGPL GEOS) must remain removed."""
+    import tomllib
+
+    repo_root = Path(__file__).resolve().parents[1]
+    pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    extras = pyproject.get("project", {}).get("optional-dependencies", {})
+    assert "firebench" not in extras
+
+    lock = tomllib.loads((repo_root / "uv.lock").read_text(encoding="utf-8"))
+    locked_names = {str(pkg["name"]).lower() for pkg in lock.get("package", [])}
+    assert not ({"firebench", "geopandas", "shapely"} & locked_names)
+
+
 def test_temporal_cutoff_rules_for_observations_and_forecasts() -> None:
     # Timely observation passes.
     res_obs = assert_temporal_cutoff(

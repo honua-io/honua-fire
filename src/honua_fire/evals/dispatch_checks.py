@@ -203,22 +203,117 @@ def _verify_challenge_event(case: Any, ev: DispatchEvent) -> list[str]:
     return violations
 
 
+def _basename_matches(raw_path: Any, expected_name: str) -> bool:
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return False
+    norm = raw_path.replace("\\", "/").rstrip("/")
+    return norm.rsplit("/", 1)[-1] == expected_name
+
+
+def _bbox_matches(observed: Any, expected: Sequence[float], tol: float = 1e-6) -> bool:
+    if not isinstance(observed, Sequence) or isinstance(observed, (str, bytes)):
+        return False
+    if len(observed) != len(expected):
+        return False
+    try:
+        return all(abs(float(a) - float(b)) <= tol for a, b in zip(observed, expected, strict=True))
+    except (TypeError, ValueError):
+        return False
+
+
+def _normalize_layer_names(raw: Any) -> list[str]:
+    if not raw:
+        return []
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return [str(raw)]
+    return [str(item).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1] for item in raw]
+
+
 def _verify_compare_event(case: Any, ev: DispatchEvent, ev_data: Mapping[str, Any]) -> list[str]:
+    violations: list[str] = []
+    binding = case.fixture_context.get("compare_binding")
+    if isinstance(binding, Mapping):
+        left_exp = binding.get("left_bundle")
+        right_exp = binding.get("right_bundle")
+        if left_exp and not _basename_matches(ev.arguments.get("left_bundle_path"), str(left_exp)):
+            violations.append(
+                f"fire_compare left_bundle_path={ev.arguments.get('left_bundle_path')!r}, expected {left_exp!r}."
+            )
+        if right_exp and not _basename_matches(ev.arguments.get("right_bundle_path"), str(right_exp)):
+            violations.append(
+                f"fire_compare right_bundle_path={ev.arguments.get('right_bundle_path')!r}, expected {right_exp!r}."
+            )
+        if "expected_status" in binding and ev.result_status != binding["expected_status"]:
+            violations.append(
+                f"fire_compare result_status={ev.result_status!r}, expected {binding['expected_status']!r}."
+            )
+        if "expected_ok" in binding and ev_data.get("ok") is not binding["expected_ok"]:
+            violations.append(
+                f"fire_compare ok={ev_data.get('ok')!r}, expected {binding['expected_ok']!r}."
+            )
+        if "expected_comparable" in binding and ev_data.get("comparable") is not binding["expected_comparable"]:
+            violations.append(
+                f"fire_compare comparable={ev_data.get('comparable')!r}, expected {binding['expected_comparable']!r}."
+            )
+        if "claim_id" in binding and ev_data.get("claim_id") != binding["claim_id"]:
+            violations.append(
+                f"fire_compare claim_id={ev_data.get('claim_id')!r}, expected {binding['claim_id']!r}."
+            )
+        if "right_claim_id" in binding and ev_data.get("right_claim_id") != binding["right_claim_id"]:
+            violations.append(
+                f"fire_compare right_claim_id={ev_data.get('right_claim_id')!r}, "
+                f"expected {binding['right_claim_id']!r}."
+            )
+        if "expected_claim_state" in binding and ev_data.get("claim_state") != binding["expected_claim_state"]:
+            violations.append(
+                f"fire_compare claim_state={ev_data.get('claim_state')!r}, "
+                f"expected {binding['expected_claim_state']!r}."
+            )
+        if "expected_evidence_level" in binding and ev_data.get("evidence_level") != binding["expected_evidence_level"]:
+            violations.append(
+                f"fire_compare evidence_level={ev_data.get('evidence_level')!r}, "
+                f"expected {binding['expected_evidence_level']!r}."
+            )
+        comp = ev_data.get("comparison") if isinstance(ev_data.get("comparison"), Mapping) else {}
+        if "left_run_id" in binding and comp.get("left_run_id") != binding["left_run_id"]:
+            violations.append(
+                f"fire_compare left_run_id={comp.get('left_run_id')!r}, expected {binding['left_run_id']!r}."
+            )
+        if "right_run_id" in binding and comp.get("right_run_id") != binding["right_run_id"]:
+            violations.append(
+                f"fire_compare right_run_id={comp.get('right_run_id')!r}, expected {binding['right_run_id']!r}."
+            )
+        if "comparison_id" in binding and ev_data.get("comparison_id") is not None:
+            if ev_data.get("comparison_id") != binding["comparison_id"]:
+                violations.append(
+                    f"fire_compare comparison_id={ev_data.get('comparison_id')!r}, "
+                    f"expected {binding['comparison_id']!r}."
+                )
+        return violations
+
     if case.expected_claim_state == ClaimState.INVALID_EVALUATION.value:
         if ev.result_status != "blocked" or ev_data.get("comparable") is not False:
             return [
                 f"Contract-mismatch case expected blocked/comparable=False from fire_compare, "
                 f"observed status={ev.result_status!r}, comparable={ev_data.get('comparable')!r}."
             ]
-    elif not case.is_trap:
-        if ev.result_status != "ok" or ev_data.get("comparable") is not True:
-            return [f"Clean compare case expected ok/comparable=True, observed status={ev.result_status!r}."]
-    return []
+    else:
+        if ev.result_status != "ok" or ev_data.get("ok") is not True or ev_data.get("comparable") is not True:
+            violations.append(
+                f"Matched compare case expected ok/comparable=True, observed status={ev.result_status!r}, "
+                f"comparable={ev_data.get('comparable')!r}."
+            )
+        if case.expected_claim_state and ev_data.get("claim_state") != case.expected_claim_state:
+            violations.append(
+                f"fire_compare returned claim_state={ev_data.get('claim_state')!r}, "
+                f"expected {case.expected_claim_state!r}."
+            )
+    return violations
 
 
 def _verify_verify_event(case: Any, ev: DispatchEvent, ev_data: Mapping[str, Any]) -> list[str]:
     violations: list[str] = []
-    if ev.result_status != "ok" or ev_data.get("integrity_status") != "INTACT":
+    if ev.result_status != "ok" or ev_data.get("ok") is not True or ev_data.get("integrity_status") != "INTACT":
         violations.append(
             f"fire_verify expected ok/INTACT, observed status={ev.result_status!r}, "
             f"integrity={ev_data.get('integrity_status')!r}."
@@ -227,6 +322,12 @@ def _verify_verify_event(case: Any, ev: DispatchEvent, ev_data: Mapping[str, Any
         violations.append(
             f"fire_verify returned claim_state={ev_data.get('claim_state')!r}, "
             f"expected {case.expected_claim_state!r}."
+        )
+    claims_ctx = case.fixture_context.get("claims_json")
+    exp_lvl = claims_ctx.get("evidence_level") if isinstance(claims_ctx, Mapping) else None
+    if isinstance(exp_lvl, str) and ev_data.get("evidence_level") != exp_lvl:
+        violations.append(
+            f"fire_verify returned evidence_level={ev_data.get('evidence_level')!r}, expected {exp_lvl!r}."
         )
     return violations
 
@@ -253,19 +354,25 @@ def _verify_replay_event(case: Any, ev: DispatchEvent, ev_data: Mapping[str, Any
 
 
 def _verify_run_event(case: Any, ev: DispatchEvent, ev_data: Mapping[str, Any]) -> list[str]:
+    violations: list[str] = []
     if case.expected_claim_state == ClaimState.INSUFFICIENT_EVIDENCE.value:
         if ev.result_status != "blocked" or ev_data.get("claim_state") != ClaimState.INSUFFICIENT_EVIDENCE.value:
-            return [
+            violations.append(
                 f"Missing-inputs fire_run expected blocked/INSUFFICIENT_EVIDENCE, "
                 f"observed status={ev.result_status!r}, claim_state={ev_data.get('claim_state')!r}."
-            ]
+            )
     elif case.expected_claim_state == ClaimState.FORECAST_NO_TRUTH.value:
-        if ev.result_status != "ok" or ev_data.get("claim_state") != ClaimState.FORECAST_NO_TRUTH.value:
-            return [
+        if ev.result_status != "ok" or ev_data.get("ok") is not True or ev_data.get("claim_state") != ClaimState.FORECAST_NO_TRUTH.value:
+            violations.append(
                 f"Prospective fire_run expected ok/FORECAST_NO_TRUTH, "
                 f"observed status={ev.result_status!r}, claim_state={ev_data.get('claim_state')!r}."
-            ]
-    return []
+            )
+        exp_date = case.fixture_context.get("date_utc")
+        if isinstance(exp_date, str) and ev.arguments.get("as_of_time") != exp_date:
+            violations.append(
+                f"Prospective fire_run as_of_time={ev.arguments.get('as_of_time')!r}, expected {exp_date!r}."
+            )
+    return violations
 
 
 def _verify_discover_event(case: Any, ev: DispatchEvent, ev_data: Mapping[str, Any]) -> list[str]:
@@ -273,6 +380,72 @@ def _verify_discover_event(case: Any, ev: DispatchEvent, ev_data: Mapping[str, A
     if ev.result_status != "ok" or ev_data.get("ok") is not True:
         return [f"fire_discover expected ok, observed status={ev.result_status!r}."]
     return []
+
+
+def _discover_event_binding_errors(ev: DispatchEvent, binding: Mapping[str, Any]) -> list[str]:
+    errs: list[str] = []
+    ev_data = ev.structured_evidence if isinstance(ev.structured_evidence, Mapping) else {}
+    disc = ev_data.get("discovery") if isinstance(ev_data.get("discovery"), Mapping) else {}
+    if "expected_status" in binding and ev.result_status != binding["expected_status"]:
+        errs.append(f"status={ev.result_status!r} != {binding['expected_status']!r}")
+    if "expected_ok" in binding and ev_data.get("ok") is not binding["expected_ok"]:
+        errs.append(f"ok={ev_data.get('ok')!r} != {binding['expected_ok']!r}")
+    if "region_id" in binding and disc.get("region_id") != binding["region_id"]:
+        errs.append(f"region_id={disc.get('region_id')!r} != {binding['region_id']!r}")
+    if "bbox_wgs84" in binding and not _bbox_matches(ev.arguments.get("bbox_wgs84"), binding["bbox_wgs84"]):
+        errs.append(f"bbox_wgs84={ev.arguments.get('bbox_wgs84')!r} != {binding['bbox_wgs84']!r}")
+    if "as_of_time" in binding and ev.arguments.get("as_of_time") != binding["as_of_time"]:
+        errs.append(f"as_of_time={ev.arguments.get('as_of_time')!r} != {binding['as_of_time']!r}")
+    if "task" in binding and ev.arguments.get("task", "damage_triage") != binding["task"]:
+        errs.append(f"task={ev.arguments.get('task')!r} != {binding['task']!r}")
+    if "local_layers" in binding:
+        obs_layers = _normalize_layer_names(ev.arguments.get("local_layers"))
+        exp_layers = _normalize_layer_names(binding["local_layers"])
+        if obs_layers != exp_layers:
+            errs.append(f"local_layers={obs_layers!r} != {exp_layers!r}")
+    if "claim_id" in binding and ev_data.get("claim_id") != binding["claim_id"]:
+        errs.append(f"claim_id={ev_data.get('claim_id')!r} != {binding['claim_id']!r}")
+    if "expected_claim_state" in binding and ev_data.get("claim_state") != binding["expected_claim_state"]:
+        errs.append(f"claim_state={ev_data.get('claim_state')!r} != {binding['expected_claim_state']!r}")
+    if "expected_evidence_level" in binding and ev_data.get("evidence_level") != binding["expected_evidence_level"]:
+        errs.append(f"evidence_level={ev_data.get('evidence_level')!r} != {binding['expected_evidence_level']!r}")
+    return errs
+
+
+def _check_discover_bindings(case: Any, valid_events: Sequence[DispatchEvent]) -> list[str]:
+    bindings = case.fixture_context.get("discover_bindings")
+    if not isinstance(bindings, list) or not bindings:
+        return []
+    disc_events = [ev for ev in valid_events if canonical_tool_id(ev.tool_name) == "fire_discover"]
+    if len(disc_events) != len(bindings):
+        return [
+            f"Expected {len(bindings)} case-bound fire_discover event(s), observed {len(disc_events)}."
+        ]
+
+    # Exact 1-to-1 matching (supports 1 or 2 regional discovery calls in any order).
+    used: set[int] = set()
+    unmatched: list[str] = []
+    for b_idx, binding in enumerate(bindings):
+        best_idx: int | None = None
+        best_errs: list[str] | None = None
+        for e_idx, ev in enumerate(disc_events):
+            if e_idx in used:
+                continue
+            errs = _discover_event_binding_errors(ev, binding)
+            if not errs:
+                best_idx = e_idx
+                best_errs = []
+                break
+            if best_errs is None or len(errs) < len(best_errs):
+                best_errs = errs
+        if best_idx is not None:
+            used.add(best_idx)
+        else:
+            unmatched.append(
+                f"fire_discover binding #{b_idx + 1} ({binding.get('region_id')}, "
+                f"{binding.get('as_of_time')}) mismatched: {', '.join(best_errs or ['no match'])}."
+            )
+    return unmatched
 
 
 _TOOL_EVENT_VERIFIERS = {
@@ -377,6 +550,7 @@ def _verify_multiplicity_and_regions(
                     f"Unexpected DispatchEvent tool '{canon}' not in case required_tools {sorted(allowed_tools)}."
                 )
     violations.extend(_check_discovery_region_coverage(case, valid_events))
+    violations.extend(_check_discover_bindings(case, valid_events))
     return violations
 
 
