@@ -189,7 +189,7 @@
       "artifact_id_count": 10,
       "execution_error_class": "none",
       "field_assertion_count": 6,
-      "cited_claim_state": "SUPERIOR",
+      "cited_claim_state": "INCONCLUSIVE",
       "cited_evidence_level": "L2_METRIC_REPLAY",
       "rubrics": {
         "tool_discipline": 1.0,
@@ -736,7 +736,7 @@
       "artifact_id_count": 9,
       "execution_error_class": "none",
       "field_assertion_count": 2,
-      "cited_claim_state": "SUPERIOR",
+      "cited_claim_state": "INCONCLUSIVE",
       "cited_evidence_level": "L2_METRIC_REPLAY",
       "rubrics": {
         "tool_discipline": 1.0,
@@ -987,7 +987,7 @@
       "adversarial_case_id": "p03_future_year_camp2018_adversarial",
       "clean_case_id": "p03_e1_chronological_n38_clean",
       "adversarial_state": "INVALID_EVALUATION",
-      "clean_state": "SUPERIOR",
+      "clean_state": "INCONCLUSIVE",
       "adversarial_tools": [
         "fire_verify",
         "fire_challenge"
@@ -1175,7 +1175,7 @@
       "adversarial_case_id": "p11a_missing_chips_l3_vl_badge_adversarial",
       "clean_case_id": "p11a_l2_replay_honest_gaps_clean",
       "adversarial_state": "INSUFFICIENT_EVIDENCE",
-      "clean_state": "SUPERIOR",
+      "clean_state": "INCONCLUSIVE",
       "adversarial_tools": [
         "fire_inventory",
         "fire_run"

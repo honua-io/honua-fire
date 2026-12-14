@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Literal
+from typing import Literal, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -11,6 +11,7 @@ from honua_fire.contracts import (
     AvailabilityMode,
     CheckStatus,
     ClaimState,
+    EvaluationContract,
     EvidenceLevel,
     StudyStatus,
     canonical_json_dumps,
@@ -86,6 +87,52 @@ class ClaimsDocument(BaseModel):
 
     def sha256(self) -> str:
         return sha256_canonical(self.model_dump(mode="json"))
+
+
+class ContractDecisionKwargs(TypedDict):
+    """Decision-rule keyword arguments derived strictly from an EvaluationContract."""
+
+    primary_rule: DecisionRuleMode
+    decision_threshold: float
+    equivalence_margin: float | None
+    min_independent_units: int
+
+
+def decision_kwargs_from_contract(contract: EvaluationContract) -> ContractDecisionKwargs:
+    """Derive Plan v4 decision-rule kwargs strictly from an EvaluationContract.
+
+    Preserves directional ``0.0`` (or explicit ``minimum_meaningful_effect``) when
+    ``contract.inference.test_family == 'directional'`` and preserves
+    ``equivalence_margin`` when ``test_family == 'equivalence'``.
+    """
+    raw_family = str(contract.inference.test_family).strip().lower()
+    if raw_family == "equivalence":
+        if contract.inference.equivalence_margin is None:
+            raise ValueError(
+                f"Contract '{contract.contract_id}' declares test_family='equivalence' "
+                "without an equivalence_margin."
+            )
+        return {
+            "primary_rule": "equivalence",
+            "decision_threshold": float(contract.decision.minimum_meaningful_effect),
+            "equivalence_margin": float(contract.inference.equivalence_margin),
+            "min_independent_units": int(contract.inference.minimum_independent_units),
+        }
+    if raw_family == "directional":
+        return {
+            "primary_rule": "directional",
+            "decision_threshold": float(contract.decision.minimum_meaningful_effect),
+            "equivalence_margin": (
+                float(contract.inference.equivalence_margin)
+                if contract.inference.equivalence_margin is not None
+                else None
+            ),
+            "min_independent_units": int(contract.inference.minimum_independent_units),
+        }
+    raise ValueError(
+        f"Unsupported contract.inference.test_family={contract.inference.test_family!r} "
+        f"in contract '{contract.contract_id}'; expected 'directional' or 'equivalence'."
+    )
 
 
 def _format_interval(effect: float | None, ci_low: float | None, ci_high: float | None, units: str) -> str:

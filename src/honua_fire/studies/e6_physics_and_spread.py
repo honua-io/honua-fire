@@ -2,10 +2,15 @@
 
 Implements Plan v4 Section 3 (E6) by strictly separating two independent evaluations:
 1. Reference cases (``PhysicsChallengeSuiteResult``):
-   - Genuine independently published USDA Forest Service Anderson (1982, GTR INT-122)
-     reference table values (5 mi/h midflame wind, 8% dead moisture, 100% live moisture,
-     0% slope) with explicit ``pint`` units and honest published-table tolerances.
-   - 4-cardinal (0, 90, 180, 270 deg) wind-rotation symmetry on a symmetric grid.
+   - Six selected INT-122 cases (exploratory regression check) from USDA Forest Service
+     Anderson (1982, GTR INT-122) at 5 mi/h midflame wind, 8% dead moisture, 100% live
+     moisture, 0% slope, with all case IDs, parameters, units, conditions, per-case
+     tolerances, selection rationale, aggregate statistic, and equivalence margin frozen
+     in ``EvaluationContract`` via ``build_e6_reference_contract`` BEFORE scoring.
+   - Transparent held-out fuel-model scope diagnostic (FM7, Anderson 1982 INT-122 p. 10)
+     published honestly even though it exceeds the 6-case exploratory tolerances.
+   - Independent absolute Finney (1998, RMRS-RP-4 Eq. 13) length-to-breadth checks in m/s
+     followed by 4-cardinal (0, 90, 180, 270 deg) wind-rotation symmetry on a symmetric grid.
    - Paired clean + injected ``mph`` speed-unit error + injected N-S upwind stencil error.
 2. Historical spread audit (``E6HistoricalSpreadAudit``):
    - Reconciles ``p4_active_front/results.json`` (Wave-1 primary 3-fire + soft-collar
@@ -34,8 +39,24 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
 from honua_fire.checks.physics_golden import (
+    BEHAVE_GOLDEN_REFERENCES as BEHAVE_GOLDEN_REFERENCES,
+)
+from honua_fire.checks.physics_golden import (
+    BEHAVE_HELD_OUT_DIAGNOSTIC_REFERENCES as BEHAVE_HELD_OUT_DIAGNOSTIC_REFERENCES,
+)
+from honua_fire.checks.physics_golden import (
+    E6_REFERENCE_SELECTION_RATIONALE as E6_REFERENCE_SELECTION_RATIONALE,
+)
+from honua_fire.checks.physics_golden import (
+    FINNEY_EQ13_LB_REFERENCES as FINNEY_EQ13_LB_REFERENCES,
+)
+from honua_fire.checks.physics_golden import (
+    GoldenReferenceCase,
     PhysicsChallengeSuiteResult,
     run_physics_challenge_suite,
+)
+from honua_fire.checks.physics_golden import (
+    build_e6_reference_contract as build_e6_reference_contract,
 )
 from honua_fire.contracts import (
     AvailabilityMode,
@@ -514,9 +535,22 @@ def _evaluate_spread_from_dicts(
     )
 
 
-def run_e6_study(archive_root: Path | str | None = None) -> E6StudyResult:
+def run_e6_study(
+    archive_root: Path | str | None = None,
+    *,
+    references: tuple[GoldenReferenceCase, ...] | None = None,
+    reference_contract: EvaluationContract | None = None,
+) -> E6StudyResult:
     """Run both independent E6 evaluations: (1) reference cases and (2) historical spread."""
-    ref_suite = run_physics_challenge_suite()
+    frozen_ref_contract = (
+        reference_contract
+        if reference_contract is not None
+        else build_e6_reference_contract(references=references)
+    )
+    ref_suite = run_physics_challenge_suite(
+        references=references,
+        contract=frozen_ref_contract,
+    )
 
     resolved_root: Path | None
     if archive_root is not None:
@@ -560,8 +594,9 @@ def run_e6_study(archive_root: Path | str | None = None) -> E6StudyResult:
         point_calculation_establishes_forecast_skill=False,
         maui_excluded_from_california_totals=True,
         caveats=[
-            "Reference cases (point Behave golden values + 4-cardinal rotation symmetry) and historical spread skill are strictly separated.",
+            "Reference cases (six selected INT-122 cases exploratory regression check + Finney Eq. 13 m/s L/B + 4-cardinal rotation symmetry) and historical spread skill are strictly separated.",
             "A correct point calculation or symmetric kernel cannot establish operational forecast skill.",
+            f"Held-out fuel-model scope diagnostic: {ref_suite.held_out_diagnostics.summary}",
             "The proposed 3x area-ratio threshold is recorded as a DIAGNOSTIC check only until justified for a specific operational decision.",
             "Maui scenarios are kept strictly outside California evidence totals.",
         ],

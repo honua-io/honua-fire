@@ -47,6 +47,7 @@ from honua_fire.checks.placebos import (
     _binary_auroc,
     evaluate_spatial_shift_localization,
 )
+from honua_fire.claims import decision_kwargs_from_contract
 from honua_fire.contracts import (
     ApplicabilityEvaluation,
     AvailabilityMode,
@@ -129,10 +130,14 @@ CAUSAL_CHIP_DEPENDENT_ARMS: tuple[str, ...] = (
     "cnn_3x3_plus_clay_4x_py",
 )
 
-# Plan v4 Sec 4 prespecified practical decision threshold for E1 retrospective AUROC comparisons:
-# 1 full AUROC percentage point (0.0100) so modest directional gains (e.g. +0.0068 [+0.0007, +0.0129])
-# resolve honestly to INCONCLUSIVE rather than SUPERIOR while still surfacing directional positivity.
+# Retrospective sensitivity choice (not pre-specified before retrospective inspection)
+# for E1 retrospective AUROC comparisons: 1 full AUROC percentage point (0.0100) so modest
+# directional gains (e.g. +0.0068 [+0.0007, +0.0129]) resolve to INCONCLUSIVE rather than
+# SUPERIOR while still surfacing directional positivity.
 E1_RETROSPECTIVE_MIN_MEANINGFUL_AUROC_EFFECT: float = 0.01
+E1_RETROSPECTIVE_MME_BASIS: str = (
+    "retrospective sensitivity choice (not pre-specified before retrospective inspection)"
+)
 
 
 def _sv_quota_top20(scores: np.ndarray) -> np.ndarray:
@@ -246,7 +251,18 @@ def build_e1_contract(
             comparator_version=f"{cohort}.{regime}",
             operating_budget=budget,
             tie_rule="fractional_tie_splitting_at_budget_boundary",
-            thresholds={"top_20pct_fraction": 0.20} if is_retro else {"fixed_count_k": 100},
+            thresholds=(
+                {
+                    "top_20pct_fraction": 0.20,
+                    **(
+                        {"minimum_meaningful_effect_basis": E1_RETROSPECTIVE_MME_BASIS}
+                        if mme > 0.0
+                        else {}
+                    ),
+                }
+                if is_retro
+                else {"fixed_count_k": 100}
+            ),
             abstention_policy="none",
             fallback_policy=fallback,
             minimum_meaningful_effect=mme,
@@ -600,11 +616,9 @@ def _compare_retrospective_pair(
         oriented_effect=boot.oriented_effect,
         ci_low=boot.oriented_ci_low,
         ci_high=boot.oriented_ci_high,
-        primary_rule="directional",
-        decision_threshold=contract.decision.minimum_meaningful_effect,
         n_independent_units=boot.n_valid_clusters,
-        min_independent_units=contract.inference.minimum_independent_units,
         is_exploratory=True,
+        **decision_kwargs_from_contract(contract),
     )
 
     return E1ComparatorResult(
@@ -702,11 +716,9 @@ def _evaluate_causal_day_cutoff(
         oriented_effect=boot.oriented_effect,
         ci_low=boot.oriented_ci_low,
         ci_high=boot.oriented_ci_high,
-        primary_rule="directional",
-        decision_threshold=0.0,
         n_independent_units=boot.n_valid_clusters,
-        min_independent_units=contract.inference.minimum_independent_units,
         is_exploratory=True,
+        **decision_kwargs_from_contract(contract),
     )
 
     return E1ComparatorResult(

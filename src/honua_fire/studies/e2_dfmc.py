@@ -97,6 +97,14 @@ def _rmse(y_true: np.ndarray, y_pred: np.ndarray) -> float | None:
     return float(np.sqrt(np.mean((yp[ok] - yt[ok]) ** 2)))
 
 
+def _coerce_finite_metric(val: float | None) -> float:
+    """Preserve legitimate 0.0 values while mapping None / non-finite metrics to NaN."""
+    if val is None:
+        return math.nan
+    fval = float(val)
+    return fval if math.isfinite(fval) else math.nan
+
+
 def _resolve_e2_paths(archive_root: Path) -> dict[str, Path]:
     root = Path(archive_root).expanduser().resolve()
     w5 = root / "w5_decisive_tests" / "dfmc_hourly_weather"
@@ -714,9 +722,14 @@ def _evaluate_protocol_a_comparison(
         seed=seed,
     )
 
+    paired_finite = np.isfinite(y) & np.isfinite(p_cand) & np.isfinite(p_base)
     if aggregation == "equal_episode":
-        cand_ep_vals = [float(_rmse(y[ep_arr == e], p_cand[ep_arr == e]) or math.nan) for e in ep_ids]
-        base_ep_vals = [float(_rmse(y[ep_arr == e], p_base[ep_arr == e]) or math.nan) for e in ep_ids]
+        cand_ep_vals: list[float] = []
+        base_ep_vals: list[float] = []
+        for e in ep_ids:
+            ep_mask = (ep_arr == e) & paired_finite
+            cand_ep_vals.append(_coerce_finite_metric(_rmse(y[ep_mask], p_cand[ep_mask])))
+            base_ep_vals.append(_coerce_finite_metric(_rmse(y[ep_mask], p_base[ep_mask])))
         boot = paired_cluster_bootstrap_equal(
             cluster_ids=ep_ids,
             candidate_values=cand_ep_vals,
@@ -729,10 +742,10 @@ def _evaluate_protocol_a_comparison(
         )
     else:
         boot = paired_cluster_bootstrap_pooled(
-            cluster_ids=ep_arr.tolist(),
-            y_true=y,
-            candidate_pred=p_cand,
-            baseline_pred=p_base,
+            cluster_ids=ep_arr[paired_finite].tolist(),
+            y_true=y[paired_finite],
+            candidate_pred=p_cand[paired_finite],
+            baseline_pred=p_base[paired_finite],
             metric_fn=_rmse,
             metric_name="rmse_pooled",
             units="percentage_points_dfmc",
@@ -742,7 +755,7 @@ def _evaluate_protocol_a_comparison(
         )
 
     rel_pct: float | None = None
-    if boot.native_baseline and boot.native_diff is not None:
+    if boot.native_baseline is not None and boot.native_baseline != 0.0 and boot.native_diff is not None:
         rel_pct = round(100.0 * (-boot.native_diff) / boot.native_baseline, 3)
 
     claim = evaluate_claim_decision(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import importlib.metadata as importlib_metadata
 import re
 from collections.abc import Collection, Iterable, Sequence
@@ -69,6 +70,7 @@ _LICENSE_ALIASES: dict[str, str] = {
     "bsd-3-clause": "BSD-3-Clause",
     "bsd 3-clause": "BSD-3-Clause",
     "bsd 3-clause license": "BSD-3-Clause",
+    "bsd-3-clause-open-mpi": "BSD-3-Clause",
     "new bsd license": "BSD-3-Clause",
     "modified bsd license": "BSD-3-Clause",
     "3-clause bsd": "BSD-3-Clause",
@@ -277,10 +279,23 @@ def assert_open_license(license_id: str | None, *, asset_name: str = "asset") ->
     return canonical
 
 
-def _extract_distribution_license(dist: Any) -> tuple[str, str | None]:
-    """Extract (package_name, license_string) from either a tuple or an importlib Distribution."""
+_SHARED_LIB_RE = re.compile(r"(?:^|/)\.libs/|(?:^|/)[^/]+\.libs/.*\.(?:so(?:\.\d+)*|dylib|dll)$", re.IGNORECASE)
+_DIST_INFO_NOTICE_RE = re.compile(
+    r"\.dist-info/(?:licenses?/|licences?/)?.*(?:license|licence|copying|notice)",
+    re.IGNORECASE,
+)
+_COPYLEFT_FILENAME_RE = re.compile(r"\b(?:l?gpl|agpl)\b", re.IGNORECASE)
+_GCC_EXCEPTION_RE = re.compile(r"gcc\s+runtime\s+library\s+exception", re.IGNORECASE)
+_GPLV3_BODY_RE = re.compile(r"gnu\s+general\s+public\s+license.*version\s+3|\bgplv3\b", re.IGNORECASE)
+_LGPL_BODY_RE = re.compile(r"gnu\s+lesser\s+general\s+public\s+license|\blgpl(?:[-_\s]?v?\d(?:\.\d)?)?\b", re.IGNORECASE)
+_AGPL_BODY_RE = re.compile(r"gnu\s+affero\s+general\s+public\s+license|\bagpl\b", re.IGNORECASE)
+_GPL_BODY_RE = re.compile(r"gnu\s+general\s+public\s+license", re.IGNORECASE)
+
+
+def _extract_distribution_license(dist: Any) -> tuple[str, str | None, str]:
+    """Extract (package_name, license_string, metadata_source) from a tuple or Distribution."""
     if isinstance(dist, tuple) and len(dist) == 2:
-        return str(dist[0]), (None if dist[1] is None else str(dist[1]))
+        return str(dist[0]), (None if dist[1] is None else str(dist[1])), "tuple"
 
     meta = dist.metadata
     name = str(meta.get("Name") or getattr(dist, "name", "unknown"))
@@ -288,9 +303,9 @@ def _extract_distribution_license(dist: Any) -> tuple[str, str | None]:
     # Prefer PEP 639 License-Expression first.
     lic_expr = meta.get("License-Expression")
     if lic_expr and str(lic_expr).strip() and str(lic_expr).strip().upper() != "UNKNOWN":
-        return name, str(lic_expr).strip()
+        return name, str(lic_expr).strip(), "License-Expression"
 
-    # Next inspect License classifiers (often cleaner than full license body in License field).
+    # Next inspect License classifiers; never mask a forbidden classifier behind a permissive one.
     classifiers = meta.get_all("Classifier") or []
     lic_classifiers = [
         c.split("::")[-1].strip()
@@ -298,17 +313,246 @@ def _extract_distribution_license(dist: Any) -> tuple[str, str | None]:
         if c.startswith("License ::") and "OSI Approved" not in c.split("::")[-1]
     ]
     if lic_classifiers:
-        # Join multiple classifiers with OR only if they are alternatives, else inspect each.
+        for candidate in lic_classifiers:
+            if _contains_forbidden_license(candidate):
+                return name, candidate, "Classifier"
         for candidate in lic_classifiers:
             if is_permissive_open_license(candidate):
-                return name, candidate
-        return name, lic_classifiers[0]
+                return name, candidate, "Classifier"
+        return name, lic_classifiers[0], "Classifier"
 
     raw_lic = meta.get("License")
     if raw_lic and str(raw_lic).strip() and str(raw_lic).strip().upper() != "UNKNOWN":
-        return name, str(raw_lic).strip()
+        return name, str(raw_lic).strip(), "License"
 
-    return name, None
+    return name, None, "missing"
+
+
+def _match_bundled_files(files_pattern: str, all_files: Sequence[str]) -> list[str]:
+    """Match a notice file glob (e.g. scipy.libs/libquadmath*.so) against installed wheel files."""
+    if not files_pattern:
+        return []
+    matched: list[str] = []
+    for raw_pat in re.split(r"[\s,]+", files_pattern.strip()):
+        pat = raw_pat.strip()
+        if not pat:
+            continue
+        for rel in all_files:
+            if fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(rel, f"{pat}*"):
+                if rel not in matched:
+                    matched.append(rel)
+    return sorted(matched)
+
+
+def _infer_body_copyleft_license(body_lines: Sequence[str]) -> str | None:
+    """Infer non-permissive license from a bundled-component stanza lacking a License: header."""
+    body = "\n".join(body_lines)
+    if not body.strip():
+        return None
+    if _GCC_EXCEPTION_RE.search(body) and _GPLV3_BODY_RE.search(body):
+        return "GPL-3.0-or-later WITH GCC-exception-3.1"
+    if _AGPL_BODY_RE.search(body):
+        return "AGPL"
+    if _LGPL_BODY_RE.search(body):
+        return "LGPL"
+    if _GPL_BODY_RE.search(body):
+        return "GPL"
+    return None
+
+
+def _finalize_bundled_stanza(
+    stanza: dict[str, Any],
+    *,
+    notice_file: str,
+    all_files: Sequence[str],
+) -> dict[str, Any] | None:
+    """Convert one parsed bundled-component stanza into a finding if non-permissive."""
+    component = str(stanza.get("component") or "").strip()
+    files_pat = str(stanza.get("files_pattern") or "").strip()
+    lic = str(stanza.get("license") or "").strip()
+    line_num = int(stanza.get("license_line") or stanza.get("line") or 1)
+    if not lic and files_pat:
+        lic = _infer_body_copyleft_license(stanza.get("body_lines", [])) or ""
+    if not lic or is_permissive_open_license(lic):
+        return None
+    if not component and not files_pat and not _contains_forbidden_license(lic):
+        return None
+    return {
+        "component": component or files_pat or "bundled_component",
+        "files_pattern": files_pat,
+        "matched_files": _match_bundled_files(files_pat, all_files),
+        "license": lic,
+        "notice_file": notice_file,
+        "line": line_num,
+        "permissive": False,
+    }
+
+
+def _new_stanza(*, component: str = "", files_pattern: str = "", lic: str = "", line: int) -> dict[str, Any]:
+    return {
+        "component": component,
+        "files_pattern": files_pattern,
+        "license": lic,
+        "line": line,
+        "license_line": line if lic else None,
+        "body_lines": [],
+    }
+
+
+def _apply_stanza_line(
+    stripped: str,
+    lineno: int,
+    current: dict[str, Any] | None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Update active stanza from one line; returns (completed_stanza_or_none, next_active_stanza)."""
+    if re.fullmatch(r"[-=]{4,}", stripped):
+        return current, None
+    if stripped.startswith("Name:"):
+        return current, _new_stanza(component=stripped.split(":", 1)[1].strip(), line=lineno)
+    if stripped.startswith("Files:"):
+        val = stripped.split(":", 1)[1].strip()
+        if current is None or current.get("files_pattern"):
+            return current, _new_stanza(files_pattern=val, line=lineno)
+        current["files_pattern"] = val
+        return None, current
+    if stripped.startswith("License:"):
+        val = stripped.split(":", 1)[1].strip()
+        if current is None:
+            return None, _new_stanza(lic=val, line=lineno)
+        current["license"] = val
+        current["license_line"] = lineno
+        return None, current
+    if current is not None and len(current["body_lines"]) < 30:
+        current["body_lines"].append(stripped)
+    return None, current
+
+
+def _parse_bundled_component_stanzas(
+    text: str,
+    *,
+    notice_file: str,
+    all_files: Sequence[str],
+) -> list[dict[str, Any]]:
+    """Parse DEP-5 / auditwheel-style Name:/Files:/License: bundled component notices."""
+    findings: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        completed, current = _apply_stanza_line(raw_line.strip(), lineno, current)
+        if completed is not None:
+            item = _finalize_bundled_stanza(completed, notice_file=notice_file, all_files=all_files)
+            if item is not None:
+                findings.append(item)
+
+    if current is not None:
+        item = _finalize_bundled_stanza(current, notice_file=notice_file, all_files=all_files)
+        if item is not None:
+            findings.append(item)
+    return findings
+
+
+def _read_dist_file_text(file_entry: Any) -> str | None:
+    """Safely read text from an importlib PackagePath or mock wheel file object."""
+    try:
+        if hasattr(file_entry, "read_text"):
+            return str(file_entry.read_text(encoding="utf-8"))
+        located = file_entry.locate() if hasattr(file_entry, "locate") else None
+        if located is not None and located.is_file():
+            return located.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    return None
+
+
+def _append_unique_findings(
+    findings: list[dict[str, Any]],
+    seen_keys: set[tuple[str, str, str]],
+    candidates: Iterable[dict[str, Any]],
+) -> None:
+    for item in candidates:
+        key = (str(item["component"]), str(item["files_pattern"]), str(item["license"]))
+        if key not in seen_keys:
+            seen_keys.add(key)
+            findings.append(item)
+
+
+def _inspect_notice_file(
+    file_entry: Any,
+    rel: str,
+    all_files: Sequence[str],
+) -> list[dict[str, Any]]:
+    """Inspect a single dist-info license/notice file for non-permissive bundled components."""
+    text = _read_dist_file_text(file_entry)
+    found = (
+        _parse_bundled_component_stanzas(text, notice_file=rel, all_files=all_files)
+        if text
+        else []
+    )
+    basename = rel.rsplit("/", 1)[-1]
+    if not found and _COPYLEFT_FILENAME_RE.search(basename):
+        found.append(
+            {
+                "component": basename,
+                "files_pattern": rel,
+                "matched_files": [rel],
+                "license": "copyleft_notice_file",
+                "notice_file": rel,
+                "line": 1,
+                "permissive": False,
+            }
+        )
+    return found
+
+
+def inspect_bundled_wheel_components(dist: Any) -> dict[str, Any]:
+    """Inspect bundled wheel shared libraries and dist-info notices separately from package metadata.
+
+    Surfaces non-permissive or copyleft/LGPL bundled components (e.g. ``scipy.libs/libquadmath*.so``
+    declared as ``LGPL-2.1-or-later`` inside ``scipy-*.dist-info/LICENSE.txt``) so callers can
+    distinguish package-label compliance (``metadata_ok``) from bundled-component compliance
+    (``bundled_components_ok``). Makes no legal determination.
+    """
+    if isinstance(dist, tuple):
+        return {
+            "bundled_components_checked": False,
+            "bundled_components_ok": None,
+            "bundled_shared_libraries": [],
+            "bundled_component_findings": [],
+        }
+
+    raw_files = list(getattr(dist, "files", None) or [])
+    all_files = [str(f).replace("\\", "/") for f in raw_files]
+    bundled_shared_libs = sorted(f for f in all_files if _SHARED_LIB_RE.search(f))
+
+    findings: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str, str]] = set()
+    inspected_notice_files = 0
+
+    for f_entry, rel in zip(raw_files, all_files, strict=False):
+        if _DIST_INFO_NOTICE_RE.search(rel):
+            inspected_notice_files += 1
+            _append_unique_findings(findings, seen_keys, _inspect_notice_file(f_entry, rel, all_files))
+
+    meta = getattr(dist, "metadata", None)
+    raw_lic = meta.get("License") if meta is not None else None
+    if raw_lic and "\n" in str(raw_lic):
+        _append_unique_findings(
+            findings,
+            seen_keys,
+            _parse_bundled_component_stanzas(
+                str(raw_lic),
+                notice_file="METADATA:License",
+                all_files=all_files,
+            ),
+        )
+
+    checked = bool(raw_files) or inspected_notice_files > 0 or (meta is not None)
+    return {
+        "bundled_components_checked": checked,
+        "bundled_components_ok": (len(findings) == 0) if checked else None,
+        "bundled_shared_libraries": bundled_shared_libs,
+        "bundled_component_findings": findings,
+    }
 
 
 def _normalize_pkg_name(name: str) -> str:
@@ -319,8 +563,14 @@ def assert_software_licenses(
     distributions: Iterable[Any] | None = None,
     *,
     blocked_packages: Collection[str] = BLOCKED_PACKAGES,
-) -> list[dict[str, str]]:
-    """Audit installed (or supplied) Python distributions against permissive license & blocklist policy."""
+    strict_bundled_components: bool = False,
+) -> list[dict[str, Any]]:
+    """Audit Python distributions, reporting package metadata and bundled wheel components separately.
+
+    Raises ``LicenseViolationError`` on any blocked package or disallowed/unknown package metadata
+    license. When ``strict_bundled_components=True``, also raises ``LicenseViolationError`` if any
+    inspected wheel bundles non-permissive/copyleft components (e.g. LGPL/GPL shared libraries).
+    """
     blocked_norm = {_normalize_pkg_name(pkg) for pkg in blocked_packages}
     target_dists = (
         list(importlib_metadata.distributions())
@@ -328,11 +578,11 @@ def assert_software_licenses(
         else list(distributions)
     )
 
-    audited: list[dict[str, str]] = []
+    audited: list[dict[str, Any]] = []
     violations: list[str] = []
 
     for dist in target_dists:
-        name, raw_license = _extract_distribution_license(dist)
+        name, raw_license, metadata_source = _extract_distribution_license(dist)
         norm_name = _normalize_pkg_name(name)
         if norm_name in blocked_norm:
             violations.append(
@@ -343,15 +593,39 @@ def assert_software_licenses(
         ok, canonical = _evaluate_license_expression(raw_license or "")
         if not ok:
             violations.append(
-                f"Package '{name}' has disallowed/unknown license: {raw_license!r}"
+                f"Package '{name}' has disallowed/unknown metadata license: {raw_license!r}"
             )
             continue
+
+        bundled = inspect_bundled_wheel_components(dist)
+        if strict_bundled_components and bundled["bundled_components_ok"] is False:
+            finding_desc = "; ".join(
+                f"{f['component']} ({f['license']})" for f in bundled["bundled_component_findings"]
+            )
+            violations.append(
+                f"Package '{name}' has permissive metadata ({canonical}) but bundles non-permissive components: {finding_desc}"
+            )
+            continue
+
+        if not bundled["bundled_components_checked"]:
+            scope = "metadata_only_uninspected"
+        elif bundled["bundled_components_ok"]:
+            scope = "metadata_and_bundled_components_permissive"
+        else:
+            scope = "metadata_permissive_bundled_component_findings"
 
         audited.append(
             {
                 "package": name,
                 "license": canonical,
                 "raw_license": raw_license or "",
+                "metadata_source": metadata_source,
+                "metadata_ok": True,
+                "bundled_components_checked": bundled["bundled_components_checked"],
+                "bundled_components_ok": bundled["bundled_components_ok"],
+                "bundled_shared_libraries": bundled["bundled_shared_libraries"],
+                "bundled_component_findings": bundled["bundled_component_findings"],
+                "compliance_scope": scope,
             }
         )
 
@@ -361,6 +635,39 @@ def assert_software_licenses(
         )
 
     return sorted(audited, key=lambda row: row["package"].lower())
+
+
+def audit_software_licenses(
+    distributions: Iterable[Any] | None = None,
+    *,
+    blocked_packages: Collection[str] = BLOCKED_PACKAGES,
+    strict_bundled_components: bool = False,
+) -> dict[str, Any]:
+    """Return structured software license summary separating package metadata from bundled components."""
+    rows = assert_software_licenses(
+        distributions,
+        blocked_packages=blocked_packages,
+        strict_bundled_components=strict_bundled_components,
+    )
+    bundled_findings: list[dict[str, Any]] = []
+    pkgs_with_findings: list[str] = []
+    n_checked = 0
+    for row in rows:
+        if row["bundled_components_checked"]:
+            n_checked += 1
+        if row["bundled_component_findings"]:
+            pkgs_with_findings.append(str(row["package"]))
+            for finding in row["bundled_component_findings"]:
+                bundled_findings.append({"package": row["package"], **finding})
+    return {
+        "metadata_ok": True,
+        "bundled_components_ok": len(bundled_findings) == 0 and n_checked == len(rows),
+        "n_packages": len(rows),
+        "n_packages_checked_for_bundled_components": n_checked,
+        "packages_with_bundled_findings": sorted(pkgs_with_findings),
+        "bundled_component_findings": bundled_findings,
+        "packages": rows,
+    }
 
 
 def _parse_utc_datetime(value: datetime | str, *, label: str) -> datetime:

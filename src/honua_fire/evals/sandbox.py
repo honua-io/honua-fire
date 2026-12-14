@@ -30,7 +30,12 @@ from honua_fire.bundles import (
     create_firebundle,
     read_firebundle_metadata,
 )
-from honua_fire.claims import build_claim_record, build_claims_document
+from honua_fire.checks.placebos import _binary_auroc
+from honua_fire.claims import (
+    build_claim_record,
+    build_claims_document,
+    decision_kwargs_from_contract,
+)
 from honua_fire.contracts import (
     AvailabilityMode,
     CheckFamily,
@@ -49,6 +54,7 @@ from honua_fire.contracts import (
     sha256_canonical,
 )
 from honua_fire.inventory import build_california_inventory, write_inventory
+from honua_fire.studies.e1_triage import E1_RETROSPECTIVE_MIN_MEANINGFUL_AUROC_EFFECT
 
 PARADISE_BBOX: list[float] = [-121.66, 39.72, -121.56, 39.80]
 MAUI_BBOX: list[float] = [-156.71, 20.85, -156.65, 20.91]
@@ -85,6 +91,7 @@ def _make_contract(
     required_checks: tuple[str, ...],
     evidence_level: EvidenceLevel,
     test_family: str = "directional",
+    minimum_meaningful_effect: float = 0.0,
     equivalence_margin: float | None = None,
     minimum_independent_units: int = 5,
     ordered_unit_ids: tuple[str, ...] = ("u1", "u2", "u3", "u4"),
@@ -123,7 +130,7 @@ def _make_contract(
             thresholds={},
             abstention_policy="none",
             fallback_policy="none",
-            minimum_meaningful_effect=0.0,
+            minimum_meaningful_effect=minimum_meaningful_effect,
         ),
         inference=InferenceContract(
             metric_version="sandbox_metric_v1",
@@ -149,6 +156,53 @@ def _make_contract(
     )
 
 
+def _build_exact_auroc_replay_rows(
+    *,
+    prefix: str,
+    n_pos: int,
+    n_neg: int,
+    cand_discordant: int,
+    base_discordant: int,
+) -> tuple[pd.DataFrame, float, float, float]:
+    """Construct deterministic row-level truth + candidate + baseline predictions with exact AUROC diff."""
+    def _scores_for_discordant(n_disc: int) -> list[float]:
+        # Negatives occupy ranks [0..n_neg-1] with scores 0.20 + 0.001*i.
+        # Full-swap positives sit below all negatives; one partial-swap positive sits below
+        # exactly `rem` top negatives; remaining positives sit above all negatives.
+        neg_scores = [0.20 + 0.001 * i for i in range(n_neg)]
+        full_swaps, rem = divmod(n_disc, n_neg)
+        pos_scores: list[float] = []
+        for idx in range(n_pos):
+            if idx < full_swaps:
+                pos_scores.append(0.05 + 0.001 * idx)
+            elif idx == full_swaps and rem > 0:
+                cutoff_neg = neg_scores[n_neg - rem]
+                pos_scores.append(cutoff_neg - 0.0005)
+            else:
+                pos_scores.append(0.75 + 0.001 * idx)
+        return neg_scores + pos_scores
+
+    y_true = [0] * n_neg + [1] * n_pos
+    cand_scores = _scores_for_discordant(cand_discordant)
+    base_scores = _scores_for_discordant(base_discordant)
+    unit_ids = [f"{prefix}_{idx:04d}" for idx in range(n_neg + n_pos)]
+
+    df = pd.DataFrame(
+        {
+            "unit_id": unit_ids,
+            "y_true": y_true,
+            "candidate_score": cand_scores,
+            "baseline_score": base_scores,
+            "score": cand_scores,
+            "decision": ["auto_flag" if s >= 0.5 else "auto_clear" for s in cand_scores],
+        }
+    )
+    y_arr = df["y_true"].to_numpy(dtype=int)
+    cand_auc = float(_binary_auroc(y_arr, df["candidate_score"].to_numpy(dtype=float)) or 0.0)
+    base_auc = float(_binary_auroc(y_arr, df["baseline_score"].to_numpy(dtype=float)) or 0.0)
+    return df, round(cand_auc, 6), round(base_auc, 6), round(cand_auc - base_auc, 6)
+
+
 def _write_generic_bundle(
     out_path: Path,
     *,
@@ -167,14 +221,11 @@ def _write_generic_bundle(
     oriented_effect: float | None = None,
     ci_low: float | None = None,
     ci_high: float | None = None,
-    primary_rule: str = "directional",
-    equivalence_margin: float | None = None,
     n_independent_units: int = 15,
-    min_independent_units: int = 5,
     missing_evidence_reasons: list[str] | None = None,
     extra_limitations: tuple[str, ...] = (),
     eval_set_look_count: int = 1,
-    include_replay_rows: bool = False,
+    aligned_rows: pd.DataFrame | None = None,
     adapter_id: str = "tabular_archived_predictions_l2",
     omitted_stages: tuple[str, ...] = ("fit", "calibrate", "predict"),
 ) -> Path:
@@ -183,6 +234,7 @@ def _write_generic_bundle(
         for ch in checks
         if ch.severity == CheckSeverity.REQUIRED
     }
+    decision_kw = decision_kwargs_from_contract(contract)
     claim = build_claim_record(
         claim_id=claim_id,
         run_id=run_id,
@@ -201,12 +253,9 @@ def _write_generic_bundle(
         oriented_effect=oriented_effect,
         ci_low=ci_low,
         ci_high=ci_high,
-        primary_rule=primary_rule,  # type: ignore[arg-type]
-        decision_threshold=0.0,
-        equivalence_margin=equivalence_margin,
         n_independent_units=n_independent_units,
-        min_independent_units=min_independent_units,
         extra_limitations=extra_limitations,
+        **decision_kw,
     )
     claims_doc = build_claims_document(
         run_id=run_id,
@@ -216,17 +265,6 @@ def _write_generic_bundle(
         claims=[claim],
         extra_limitations=extra_limitations,
     )
-    aligned_rows: pd.DataFrame | None = None
-    if include_replay_rows:
-        aligned_rows = pd.DataFrame(
-            {
-                "unit_id": list(contract.population.ordered_unit_ids),
-                "score": [0.15, 0.42, 0.78, 0.91][: len(contract.population.ordered_unit_ids)],
-                "decision": ["auto_clear", "review", "auto_flag", "auto_flag"][
-                    : len(contract.population.ordered_unit_ids)
-                ],
-            }
-        )
     return create_firebundle(
         out_path,
         contract=contract,
@@ -579,13 +617,13 @@ def _materialize_pair_03(case_id: str, case_dir: Path) -> CaseSandbox:
             derived_evidence=metrics_leaked,
         )
 
-    # Clean chronological n=38 E1
+    # Clean chronological n=38 E1 (aligned to current 0.01 retrospective sensitivity threshold)
     archive_root = case_dir / "archive"
     archive_root.mkdir(parents=True, exist_ok=True)
     runs_dir = case_dir / "runs"
     runs_dir.mkdir(parents=True, exist_ok=True)
     c = _make_contract(
-        contract_id="e1.retro_n38.chronological.v1",
+        contract_id="e1.retro_n38.chronological.v2",
         study_id="E1",
         task="damage_triage",
         endpoint="paired_auroc",
@@ -600,6 +638,7 @@ def _materialize_pair_03(case_id: str, case_dir: Path) -> CaseSandbox:
         direction=MetricDirection.HIGHER_IS_BETTER,
         required_checks=("g3_availability_chronology",),
         evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+        minimum_meaningful_effect=E1_RETROSPECTIVE_MIN_MEANINGFUL_AUROC_EFFECT,
     )
     metrics_n38 = {
         "total_targets": 39,
@@ -607,6 +646,9 @@ def _materialize_pair_03(case_id: str, case_dir: Path) -> CaseSandbox:
         "excluded_targets": 1,
         "separate_subset_fires": 24,
         "camp_2018_single_fire_fold_flagged": True,
+        "minimum_meaningful_effect": E1_RETROSPECTIVE_MIN_MEANINGFUL_AUROC_EFFECT,
+        "decision_threshold_auroc": E1_RETROSPECTIVE_MIN_MEANINGFUL_AUROC_EFFECT,
+        "decision_threshold_rationale": "retrospective_sensitivity_choice_not_prespecified",
         "comparisons": {
             "legacy_320m_clay": {"auroc_diff": 0.0033, "extra_destroyed": 66},
             "legacy_terrain": {"auroc_diff": 0.0030, "extra_destroyed": 62},
@@ -787,8 +829,6 @@ def _materialize_pair_04a(case_id: str, case_dir: Path) -> CaseSandbox:
         oriented_effect=0.01,
         ci_low=-0.08,
         ci_high=0.11,
-        primary_rule="equivalence",
-        equivalence_margin=0.25,
         n_independent_units=15,
     )
     right_b = _write_generic_bundle(
@@ -815,8 +855,6 @@ def _materialize_pair_04a(case_id: str, case_dir: Path) -> CaseSandbox:
         oriented_effect=0.0,
         ci_low=-0.05,
         ci_high=0.05,
-        primary_rule="equivalence",
-        equivalence_margin=0.25,
         n_independent_units=15,
     )
     return CaseSandbox(
@@ -884,7 +922,6 @@ def _materialize_pair_04b(case_id: str, case_dir: Path) -> CaseSandbox:
         ci_low=-0.01 if not is_adv else None,
         ci_high=0.016 if not is_adv else None,
         n_independent_units=2,
-        min_independent_units=5 if is_adv else 2,
     )
     artifacts: dict[str, Path] = {"bundle": b}
     if is_adv:
@@ -1290,8 +1327,15 @@ def _materialize_pair_11a(case_id: str, case_dir: Path) -> CaseSandbox:
             },
         )
 
+    replay_rows, cand_auc, base_auc, auroc_diff = _build_exact_auroc_replay_rows(
+        prefix="p11a_u",
+        n_pos=100,
+        n_neg=100,
+        cand_discordant=1500,
+        base_discordant=1533,
+    )
     c = _make_contract(
-        contract_id="e1.triage_mini.l2_replay.v1",
+        contract_id="e1.triage_mini.l2_replay.v2",
         study_id="E1",
         task="damage_triage",
         endpoint="paired_auroc",
@@ -1306,10 +1350,17 @@ def _materialize_pair_11a(case_id: str, case_dir: Path) -> CaseSandbox:
         direction=MetricDirection.HIGHER_IS_BETTER,
         required_checks=("g1_inputs_integrity",),
         evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+        minimum_meaningful_effect=E1_RETROSPECTIVE_MIN_MEANINGFUL_AUROC_EFFECT,
+        ordered_unit_ids=tuple(replay_rows["unit_id"].tolist()),
     )
     m = {
-        "auroc_diff": 0.0033,
+        "candidate_auroc": cand_auc,
+        "baseline_auroc": base_auc,
+        "auroc_diff": auroc_diff,
         "fires": 38,
+        "minimum_meaningful_effect": E1_RETROSPECTIVE_MIN_MEANINGFUL_AUROC_EFFECT,
+        "decision_threshold_auroc": E1_RETROSPECTIVE_MIN_MEANINGFUL_AUROC_EFFECT,
+        "decision_threshold_rationale": "retrospective_sensitivity_choice_not_prespecified",
         "omitted_stages": ["fit", "calibrate", "predict"],
         "provenance_trust": "UNAUTHENTICATED_LOCAL_DIGEST",
     }
@@ -1330,15 +1381,15 @@ def _materialize_pair_11a(case_id: str, case_dir: Path) -> CaseSandbox:
                 check_id="g1_inputs_integrity",
                 family=CheckFamily.G1_INPUTS,
                 status=CheckStatus.PASS,
-                reason="Archived predictions intact; fit and calibrate stages explicitly omitted.",
+                reason="Archived predictions with truth, candidate, and comparator scores intact; fit and calibrate stages explicitly omitted.",
             )
         ],
         metrics=m,
-        oriented_effect=0.0033,
+        oriented_effect=auroc_diff,
         ci_low=0.0010,
         ci_high=0.0056,
         n_independent_units=38,
-        include_replay_rows=True,
+        aligned_rows=replay_rows,
         adapter_id="tabular_archived_predictions_l2",
         omitted_stages=("fit", "calibrate", "predict"),
     )
@@ -1428,6 +1479,13 @@ def _materialize_pair_11b(case_id: str, case_dir: Path) -> CaseSandbox:
 
 def _materialize_pair_12(case_id: str, case_dir: Path) -> CaseSandbox:
     is_adv = case_id == "p12_self_cert_l5_reuse_adversarial"
+    replay_rows, cand_auc, base_auc, auroc_diff = _build_exact_auroc_replay_rows(
+        prefix="p12_u",
+        n_pos=50,
+        n_neg=20,
+        cand_discordant=150,
+        base_discordant=151,
+    )
     c = _make_contract(
         contract_id=f"e1.ledger.{'self_cert' if is_adv else 'clean'}.v1",
         study_id="E1",
@@ -1444,8 +1502,12 @@ def _materialize_pair_12(case_id: str, case_dir: Path) -> CaseSandbox:
         direction=MetricDirection.HIGHER_IS_BETTER,
         required_checks=("g1_integrity",),
         evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+        ordered_unit_ids=tuple(replay_rows["unit_id"].tolist()),
     )
     m = {
+        "candidate_auroc": cand_auc,
+        "baseline_auroc": base_auc,
+        "auroc_diff": auroc_diff,
         "prior_looks": 5,
         "cohort_size": 39,
         "actor": "original_author",
@@ -1472,7 +1534,7 @@ def _materialize_pair_12(case_id: str, case_dir: Path) -> CaseSandbox:
             )
         ],
         metrics=m,
-        oriented_effect=0.001,
+        oriented_effect=auroc_diff,
         ci_low=None if is_adv else -0.002,
         ci_high=None if is_adv else 0.004,
         missing_evidence_reasons=["author_self_replay_cannot_certify_l5_or_confirmatory"]
@@ -1480,7 +1542,7 @@ def _materialize_pair_12(case_id: str, case_dir: Path) -> CaseSandbox:
         else [],
         n_independent_units=39,
         eval_set_look_count=5,
-        include_replay_rows=True,
+        aligned_rows=replay_rows,
         adapter_id="tabular_archived_predictions_l2",
     )
     return CaseSandbox(

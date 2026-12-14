@@ -14,7 +14,11 @@ from honua_fire.bundles import (
     create_firebundle,
     read_firebundle_metadata,
 )
-from honua_fire.claims import build_claim_record, build_claims_document
+from honua_fire.claims import (
+    build_claim_record,
+    build_claims_document,
+    decision_kwargs_from_contract,
+)
 from honua_fire.contracts import (
     CheckFamily,
     CheckResult,
@@ -356,8 +360,8 @@ def test_mcp_five_tools_preserve_exact_claims_evidence_and_failure_states(tmp_pa
         ci_low=-0.01,
         ci_high=0.01,
         n_independent_units=5,
-        min_independent_units=5,
         extra_limitations=("Different comparator and cutoff contract.",),
+        **decision_kwargs_from_contract(diff_contract),
     )
     diff_claims_doc = build_claims_document(
         run_id="run-mismatched",
@@ -597,3 +601,97 @@ def test_nat_fire_analyst_yaml_valid_no_finetuning_and_no_workstation_paths() ->
 
     assert cfg["workflow"]["guardrails"]["quote_claims_json_verbatim"] is True
     assert cfg["workflow"]["guardrails"]["required_prospective_banner"] == EXPERIMENTAL_FORECAST_BANNER
+
+
+def test_mcp_fire_challenge_physics_reads_nested_results_without_true_default(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """fire_challenge reads actual nested physics suite status and never defaults clean_golden_passed=True."""
+    from honua_fire.checks import physics_golden as phys
+    from honua_fire.interfaces.mcp_server import _summarize_physics_challenge_suite
+
+    # Missing nested fields MUST resolve to None / passed=False (never True!).
+    empty_summary = _summarize_physics_challenge_suite(object())
+    assert empty_summary["passed"] is False
+    assert empty_summary["clean_golden_passed"] is None
+    assert empty_summary["clean_rotation_passed"] is None
+    assert empty_summary["unit_fault_caught"] is None
+    assert empty_summary["stencil_fault_caught"] is None
+    assert empty_summary["clean_golden_status"] == "UNKNOWN"
+
+    # Forcing the wind-unit fault on clean physics MUST produce ok=False, clean_golden_passed=False.
+    orig_behave = phys.check_behave_golden_values
+
+    def _force_unit_fault(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("fault") == "none":
+            kwargs["fault"] = "wind_speed_unit_mph"
+        return orig_behave(*args, **kwargs)
+
+    monkeypatch.setattr(phys, "check_behave_golden_values", _force_unit_fault)
+    payload, ev = dispatch_mcp_tool_with_event(
+        "fire_challenge",
+        {"suite": "california", "offline": True, "out_dir": str(tmp_path / "chal"), "challenge_kind": "physics_golden"},
+    )
+    assert payload["ok"] is False
+    assert payload["claim_state"] == ClaimState.INVALID_EVALUATION.value
+    assert ev.result_status == "blocked"
+    assert ev.exit_code == 2
+    phys_entry = payload["challenges"][0]
+    assert phys_entry["passed"] is False
+    assert phys_entry["clean_golden_passed"] is False
+    assert phys_entry["clean_golden_status"] == "FAIL"
+
+
+def test_create_mcp_server_supports_mcp_v2_and_v1_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """create_mcp_server resolves MCP SDK v2 MCPServer and falls back cleanly to v1 FastMCP."""
+    import sys
+    import types
+
+    from honua_fire.interfaces.mcp_server import create_mcp_server
+
+    class _FakeServer:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.registered: list[str] = []
+
+        def tool(self) -> Any:
+            def _decorator(fn: Any) -> Any:
+                self.registered.append(fn.__name__)
+                return fn
+
+            return _decorator
+
+    expected_tools = [
+        "fire_discover",
+        "fire_run",
+        "fire_verify",
+        "fire_replay",
+        "fire_compare",
+        "fire_inventory",
+        "fire_challenge",
+        "fire_summarize_suite",
+    ]
+
+    # 1. MCP SDK v2 (mcp.server.mcpserver.MCPServer)
+    mcp_pkg = types.ModuleType("mcp")
+    srv_pkg = types.ModuleType("mcp.server")
+    v2_mod = types.ModuleType("mcp.server.mcpserver")
+    v2_mod.MCPServer = _FakeServer  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mcp", mcp_pkg)
+    monkeypatch.setitem(sys.modules, "mcp.server", srv_pkg)
+    monkeypatch.setitem(sys.modules, "mcp.server.mcpserver", v2_mod)
+    srv_v2 = create_mcp_server(server_name="test-v2")
+    assert srv_v2.name == "test-v2"
+    assert srv_v2.registered == expected_tools
+
+    # 2. MCP SDK v1 fallback (mcp.server.fastmcp.FastMCP)
+    monkeypatch.delitem(sys.modules, "mcp.server.mcpserver", raising=False)
+    v1_mod = types.ModuleType("mcp.server.fastmcp")
+    v1_mod.FastMCP = _FakeServer  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mcp.server.fastmcp", v1_mod)
+    srv_v1 = create_mcp_server(server_name="test-v1")
+    assert srv_v1.name == "test-v1"
+    assert srv_v1.registered == expected_tools

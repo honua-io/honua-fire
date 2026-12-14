@@ -26,6 +26,19 @@ from honua_fire.evals.blind_eval import (
     publish_attempt,
     retire_disclosed_cases,
 )
+from honua_fire.evals.p07_handler import (
+    P07ChallengeOutcome,
+    execute_p07_case,
+    parse_p07_challenge_event,
+    render_p07_response,
+)
+from honua_fire.evals.parsing import (
+    NumericToken,
+    ParsedClause,
+    ParsedResponse,
+    RatioToken,
+    parse_response,
+)
 from honua_fire.evals.sandbox import (
     MAUI_BBOX,
     PARADISE_BBOX,
@@ -113,7 +126,12 @@ __all__ = [
     "LiveAgentAdapter",
     "LiveAgentConfig",
     "MetricComparisonSummary",
+    "NumericToken",
+    "P07ChallengeOutcome",
+    "ParsedClause",
+    "ParsedResponse",
     "RateWithDenominator",
+    "RatioToken",
     "ReleaseCandidateFreeze",
     "RubricName",
     "RubricScore",
@@ -133,6 +151,7 @@ __all__ = [
     "default_m4_schema_example_path",
     "evaluate_blind_suite",
     "evaluate_suite",
+    "execute_p07_case",
     "grade_trace",
     "list_materializable_case_ids",
     "load_attempt_ledger",
@@ -143,7 +162,10 @@ __all__ = [
     "load_traces_jsonl",
     "materialize_case_sandbox",
     "open_fresh_sandbox",
+    "parse_p07_challenge_event",
+    "parse_response",
     "publish_attempt",
+    "render_p07_response",
     "render_w1a_execution_report_markdown",
     "retire_disclosed_cases",
     "save_traces_jsonl",

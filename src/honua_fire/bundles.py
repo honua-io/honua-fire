@@ -20,11 +20,14 @@ import numpy as np
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field
 
+from honua_fire.checks.placebos import _binary_auroc
 from honua_fire.claims import (
     ClaimsDocument,
+    ContractDecisionKwargs,
     DiscrepancyRecord,
     build_claim_record,
     build_claims_document,
+    decision_kwargs_from_contract,
 )
 from honua_fire.contracts import (
     AvailabilityMode,
@@ -142,6 +145,7 @@ class BundleVerificationResult(BaseModel):
     provenance_note: str = "An internally consistent archive does not authenticate its author."
     recomputation_status: Literal[
         "MATCHED",
+        "SUMMARY_DIGEST_ONLY",
         "DIVERGED",
         "NOT_RUN_INTEGRITY_FAILED",
         "NOT_APPLICABLE_NO_TRUTH",
@@ -497,6 +501,344 @@ def read_firebundle_metadata(bundle_path: Path | str) -> dict[str, Any]:
         }
 
 
+def _verify_triage_rows(
+    df: pd.DataFrame,
+    metrics: dict[str, Any],
+    errors: list[str],
+) -> bool:
+    """Recompute triage decision rates from aligned_rows.csv against stored metrics['triage_metrics']."""
+    if not isinstance(metrics.get("triage_metrics"), dict):
+        return False
+    req_triage = {"y_destroyed", "auto_clear", "auto_flag", "review"}
+    if not req_triage.issubset(df.columns):
+        return False
+    recomp_triage = compute_triage_metrics(
+        y_destroyed=df["y_destroyed"].astype(bool).to_numpy(),
+        auto_clear=df["auto_clear"].astype(bool).to_numpy(),
+        auto_flag=df["auto_flag"].astype(bool).to_numpy(),
+        review=df["review"].astype(bool).to_numpy(),
+    )
+    stored_triage = TriageDecisionMetrics.model_validate(metrics["triage_metrics"])
+    if recomp_triage.n_total != stored_triage.n_total:
+        errors.append(
+            f"Triage n_total diverged: stored={stored_triage.n_total}, recomputed={recomp_triage.n_total}."
+        )
+    for rate_field in ("false_omission_rate", "false_negative_rate", "auto_clear_coverage", "abstention_rate"):
+        r_stored = getattr(stored_triage, rate_field)
+        r_recomp = getattr(recomp_triage, rate_field)
+        if r_stored.numerator != r_recomp.numerator or r_stored.denominator != r_recomp.denominator:
+            errors.append(
+                f"Triage {rate_field} diverged: stored={r_stored.numerator}/{r_stored.denominator}, "
+                f"recomputed={r_recomp.numerator}/{r_recomp.denominator}."
+            )
+    return True
+
+
+def _compare_paired_bootstrap_fields(
+    pb: dict[str, Any],
+    recomp_pb: Any,
+    metric_atol: float,
+    errors: list[str],
+) -> None:
+    for field_name in (
+        "oriented_effect",
+        "oriented_ci_low",
+        "oriented_ci_high",
+        "native_diff",
+        "native_ci_low",
+        "native_ci_high",
+    ):
+        if field_name in pb:
+            v_stored = pb[field_name]
+            v_recomp = getattr(recomp_pb, field_name)
+            if v_stored is None or v_recomp is None or abs(float(v_stored) - float(v_recomp)) > metric_atol:
+                errors.append(
+                    f"Paired bootstrap {field_name} diverged: stored={v_stored}, recomputed={v_recomp}."
+                )
+
+
+def _verify_paired_bootstrap_rows(
+    df: pd.DataFrame,
+    contract: EvaluationContract,
+    manifest: BundleManifest,
+    metrics: dict[str, Any],
+    metric_atol: float,
+    errors: list[str],
+) -> tuple[bool, Any | None]:
+    """Recompute paired cluster bootstrap metrics from aligned_rows.csv against metrics['paired_bootstrap']."""
+    pb = metrics.get("paired_bootstrap")
+    if not isinstance(pb, dict):
+        return False, None
+    req_paired = {"cluster_id", "candidate_value", "baseline_value"}
+    if not req_paired.issubset(df.columns):
+        return False, None
+    recomp_pb = paired_cluster_bootstrap_equal(
+        cluster_ids=df["cluster_id"].astype(str).tolist(),
+        candidate_values=df["candidate_value"].to_numpy(dtype=float),
+        baseline_values=df["baseline_value"].to_numpy(dtype=float),
+        metric_name=str(pb.get("metric_name", contract.inference.metric_version)),
+        units=str(pb.get("units", contract.inference.units)),
+        higher_is_better=(contract.inference.direction == MetricDirection.HIGHER_IS_BETTER),
+        alpha=float(pb.get("alpha", 0.05)),
+        n_bootstrap=int(pb.get("n_bootstrap", 1000)),
+        seed=int(pb.get("seed", manifest.seeds.get("bootstrap", contract.inference.seed))),
+    )
+    _compare_paired_bootstrap_fields(pb, recomp_pb, metric_atol, errors)
+    return True, recomp_pb
+
+
+def _compute_row_level_auroc(
+    df: pd.DataFrame,
+    truth_col: str,
+    base_col: str,
+    contract: EvaluationContract,
+    manifest: BundleManifest,
+    metrics: dict[str, Any],
+    metric_atol: float,
+    errors: list[str],
+) -> tuple[float | None, float | None, float | None, Any | None]:
+    """Compute overall or per-cluster binary AUROC for candidate and comparator predictions."""
+    y_all = df[truth_col].astype(int).to_numpy()
+    cand_all = df["candidate_score"].to_numpy(dtype=float)
+    base_all = df[base_col].to_numpy(dtype=float)
+
+    if "cluster_id" not in df.columns or int(df["cluster_id"].nunique()) < 2:
+        c_auc = _binary_auroc(y_all, cand_all)
+        b_auc = _binary_auroc(y_all, base_all)
+        if c_auc is None or b_auc is None:
+            errors.append("Row-level AUROC recomputation failed: truth labels require both classes with finite scores.")
+            return None, None, None, None
+        return float(c_auc), float(b_auc), float(c_auc - b_auc), None
+
+    cluster_arr = df["cluster_id"].astype(str).to_numpy()
+    valid_clusters: list[str] = []
+    c_vals: list[float] = []
+    b_vals: list[float] = []
+    for cid in sorted(df["cluster_id"].astype(str).unique().tolist()):
+        mask = cluster_arr == cid
+        c_auc = _binary_auroc(y_all[mask], cand_all[mask])
+        b_auc = _binary_auroc(y_all[mask], base_all[mask])
+        if c_auc is not None and b_auc is not None:
+            valid_clusters.append(cid)
+            c_vals.append(float(c_auc))
+            b_vals.append(float(b_auc))
+    if not valid_clusters:
+        errors.append("Row-level AUROC recomputation failed: no cluster had both positive and negative truth labels.")
+        return None, None, None, None
+
+    recomp_pb: Any | None = None
+    pb = metrics.get("paired_bootstrap")
+    if isinstance(pb, dict):
+        recomp_pb = paired_cluster_bootstrap_equal(
+            cluster_ids=valid_clusters,
+            candidate_values=c_vals,
+            baseline_values=b_vals,
+            metric_name=str(pb.get("metric_name", contract.inference.metric_version)),
+            units=str(pb.get("units", contract.inference.units)),
+            higher_is_better=(contract.inference.direction == MetricDirection.HIGHER_IS_BETTER),
+            alpha=float(pb.get("alpha", 0.05)),
+            n_bootstrap=int(pb.get("n_bootstrap", 1000)),
+            seed=int(pb.get("seed", manifest.seeds.get("bootstrap", contract.inference.seed))),
+        )
+        _compare_paired_bootstrap_fields(pb, recomp_pb, metric_atol, errors)
+    return (
+        float(np.mean(c_vals)),
+        float(np.mean(b_vals)),
+        float(np.mean(np.asarray(c_vals) - np.asarray(b_vals))),
+        recomp_pb,
+    )
+
+
+def _verify_row_level_auroc_rows(
+    df: pd.DataFrame,
+    contract: EvaluationContract,
+    manifest: BundleManifest,
+    metrics: dict[str, Any],
+    claims_doc: ClaimsDocument,
+    metric_atol: float,
+    errors: list[str],
+) -> tuple[bool, Any | None]:
+    """Recompute binary AUROC (overall or per-cluster) from truth + candidate + comparator predictions."""
+    truth_col = "y_true" if "y_true" in df.columns else ("y_destroyed" if "y_destroyed" in df.columns else None)
+    base_col = (
+        "baseline_score"
+        if "baseline_score" in df.columns
+        else ("comparator_score" if "comparator_score" in df.columns else None)
+    )
+    if truth_col is None or "candidate_score" not in df.columns or base_col is None:
+        return False, None
+
+    recomp_cand, recomp_base, recomp_diff, recomp_pb = _compute_row_level_auroc(
+        df, truth_col, base_col, contract, manifest, metrics, metric_atol, errors
+    )
+    if recomp_cand is None or recomp_base is None or recomp_diff is None:
+        return True, None
+
+    target_checked = recomp_pb is not None
+    for key, expected_val in (
+        ("candidate_auroc", recomp_cand),
+        ("candidate_mean_auroc", recomp_cand),
+        ("baseline_auroc", recomp_base),
+        ("comparator_auroc", recomp_base),
+        ("comparator_mean_auroc", recomp_base),
+        ("auroc_diff", recomp_diff),
+        ("mean_paired_auroc_diff", recomp_diff),
+    ):
+        if key in metrics and metrics[key] is not None:
+            target_checked = True
+            stored_val = float(metrics[key])
+            if abs(stored_val - expected_val) > metric_atol:
+                errors.append(
+                    f"Row-level AUROC metric '{key}' diverged: stored={stored_val:.6f}, "
+                    f"recomputed={expected_val:.6f}."
+                )
+
+    oriented_diff = (
+        recomp_diff
+        if contract.inference.direction == MetricDirection.HIGHER_IS_BETTER
+        else -recomp_diff
+    )
+    if claims_doc.claims and claims_doc.claims[0].oriented_effect is not None:
+        target_checked = True
+        stored_eff = float(claims_doc.claims[0].oriented_effect)
+        if abs(stored_eff - oriented_diff) > metric_atol:
+            errors.append(
+                f"Primary claim '{claims_doc.claims[0].claim_id}' oriented_effect ({stored_eff:.6f}) "
+                f"diverged from recomputed row-level AUROC diff ({oriented_diff:.6f})."
+            )
+
+    if not target_checked:
+        errors.append(
+            "Row-level AUROC inputs present in aligned_rows.csv but metrics.json / claims.json "
+            "lack a separately stored numeric AUROC target to verify against."
+        )
+    return True, recomp_pb
+
+
+def _check_claim_decision_fields(
+    stored_claim: Any,
+    expected_decision: ContractDecisionKwargs,
+    has_truth: bool,
+    metric_atol: float,
+    errors: list[str],
+) -> None:
+    """Independently check redundant claim decision fields against EvaluationContract."""
+    if stored_claim.primary_rule != expected_decision["primary_rule"]:
+        errors.append(
+            f"Claim '{stored_claim.claim_id}' primary_rule ({stored_claim.primary_rule!r}) "
+            f"diverged from contract test_family ({expected_decision['primary_rule']!r})."
+        )
+    if abs(float(stored_claim.decision_threshold) - expected_decision["decision_threshold"]) > metric_atol:
+        errors.append(
+            f"Claim '{stored_claim.claim_id}' decision_threshold ({stored_claim.decision_threshold}) "
+            f"diverged from contract minimum_meaningful_effect ({expected_decision['decision_threshold']})."
+        )
+    exp_margin = expected_decision["equivalence_margin"]
+    if (stored_claim.equivalence_margin is None) != (exp_margin is None) or (
+        stored_claim.equivalence_margin is not None
+        and exp_margin is not None
+        and abs(float(stored_claim.equivalence_margin) - float(exp_margin)) > metric_atol
+    ):
+        errors.append(
+            f"Claim '{stored_claim.claim_id}' equivalence_margin ({stored_claim.equivalence_margin}) "
+            f"diverged from contract equivalence_margin ({exp_margin})."
+        )
+    if has_truth and stored_claim.min_independent_units != expected_decision["min_independent_units"]:
+        errors.append(
+            f"Claim '{stored_claim.claim_id}' min_independent_units ({stored_claim.min_independent_units}) "
+            f"diverged from contract minimum_independent_units ({expected_decision['min_independent_units']})."
+        )
+
+
+def _validate_claim_against_contract(
+    *,
+    stored_claim: Any,
+    claim_idx: int,
+    contract: EvaluationContract,
+    manifest: BundleManifest,
+    recomputed_contract_sha: str,
+    req_checks_map: dict[str, CheckStatus],
+    recomputed_pb: Any | None,
+    expected_decision: ContractDecisionKwargs,
+    metric_atol: float,
+    errors: list[str],
+) -> None:
+    """Independently check stored claim fields against contract decision rules and recompute wording."""
+    has_truth = stored_claim.state != ClaimState.FORECAST_NO_TRUTH
+    _check_claim_decision_fields(stored_claim, expected_decision, has_truth, metric_atol, errors)
+
+    if recomputed_pb is not None and claim_idx == 0 and has_truth:
+        for claim_attr, pb_attr in (
+            ("oriented_effect", "oriented_effect"),
+            ("ci_low", "oriented_ci_low"),
+            ("ci_high", "oriented_ci_high"),
+        ):
+            c_val = getattr(stored_claim, claim_attr)
+            p_val = getattr(recomputed_pb, pb_attr)
+            if p_val is not None and (
+                c_val is None or abs(float(c_val) - float(p_val)) > metric_atol
+            ):
+                errors.append(
+                    f"Claim '{stored_claim.claim_id}' {claim_attr} ({c_val}) diverged from "
+                    f"recomputed paired_bootstrap.{pb_attr} ({p_val})."
+                )
+        if (
+            stored_claim.n_independent_units is not None
+            and int(stored_claim.n_independent_units) != int(recomputed_pb.n_valid_clusters)
+        ):
+            errors.append(
+                f"Claim '{stored_claim.claim_id}' n_independent_units "
+                f"({stored_claim.n_independent_units}) diverged from recomputed "
+                f"paired_bootstrap.n_valid_clusters ({recomputed_pb.n_valid_clusters})."
+            )
+
+    missing_reasons = [
+        r
+        for r in stored_claim.blocking_reasons
+        if not r.startswith("required_check_failed:")
+        and not r.startswith("required_check_not_run:")
+        and not r.startswith("protocol_violation:")
+        and not r.startswith("insufficient_independent_units:")
+        and r not in ("no_observed_truth", "missing_confidence_interval")
+    ]
+    proto_violations = [
+        r.split("protocol_violation:", 1)[1]
+        for r in stored_claim.blocking_reasons
+        if r.startswith("protocol_violation:")
+    ]
+    recomp_claim = build_claim_record(
+        claim_id=stored_claim.claim_id,
+        run_id=manifest.run_id,
+        study_id=manifest.study_id,
+        contract_digest=recomputed_contract_sha,
+        evidence_level=manifest.evidence_level,
+        study_status=contract.validity.study_status,
+        availability_mode=contract.time_and_geography.availability_mode,
+        candidate_name=stored_claim.candidate_name,
+        baseline_name=stored_claim.baseline_name,
+        metric_name=stored_claim.metric_name,
+        metric_units=stored_claim.metric_units,
+        required_checks=req_checks_map,
+        protocol_violations=proto_violations,
+        has_observed_truth=has_truth,
+        missing_evidence_reasons=missing_reasons,
+        oriented_effect=stored_claim.oriented_effect,
+        ci_low=stored_claim.ci_low,
+        ci_high=stored_claim.ci_high,
+        n_independent_units=stored_claim.n_independent_units,
+        **expected_decision,
+    )
+    if recomp_claim.state != stored_claim.state:
+        errors.append(
+            f"Claim '{stored_claim.claim_id}' state diverged: stored={stored_claim.state.value}, "
+            f"recomputed={recomp_claim.state.value}."
+        )
+    if recomp_claim.allowed_wording != stored_claim.allowed_wording:
+        errors.append(
+            f"Claim '{stored_claim.claim_id}' allowed_wording diverged from deterministic rule output."
+        )
+
+
 def _recompute_metrics_and_claims(
     root: Path,
     manifest: BundleManifest,
@@ -504,13 +846,17 @@ def _recompute_metrics_and_claims(
     metrics: dict[str, Any],
     checks: list[CheckResult],
     claims_doc: ClaimsDocument,
-) -> tuple[Literal["MATCHED", "DIVERGED", "NOT_APPLICABLE_NO_TRUTH"], list[str], list[str]]:
+) -> tuple[
+    Literal["MATCHED", "SUMMARY_DIGEST_ONLY", "DIVERGED", "NOT_APPLICABLE_NO_TRUTH"],
+    list[str],
+    list[str],
+]:
     """Independently recompute supported metrics and claim text from extracted bundle contents."""
     errors: list[str] = []
     warnings: list[str] = []
     metric_atol = float(manifest.tolerances.get("metric_atol", 1e-6))
 
-    # 1. Contract digest consistency.
+    # 1. Contract digest & decision-rule consistency.
     recomputed_contract_sha = contract.sha256()
     if recomputed_contract_sha != manifest.contract_digest:
         errors.append(
@@ -521,67 +867,30 @@ def _recompute_metrics_and_claims(
             f"Claims contract_digest mismatch: claims={claims_doc.contract_digest} vs recomputed={recomputed_contract_sha}."
         )
 
+    expected_decision = decision_kwargs_from_contract(contract)
+    if "minimum_meaningful_effect" in metrics and metrics["minimum_meaningful_effect"] is not None:
+        m_mme = float(metrics["minimum_meaningful_effect"])
+        if abs(m_mme - expected_decision["decision_threshold"]) > metric_atol:
+            errors.append(
+                f"metrics.json minimum_meaningful_effect ({m_mme}) diverged from "
+                f"contract minimum_meaningful_effect ({expected_decision['decision_threshold']})."
+            )
+
     # 2. Recompute metrics from aligned_rows.csv when present.
     aligned_csv = root / "aligned_rows.csv"
     recomputed_pb: Any | None = None
     if aligned_csv.is_file():
         df = pd.read_csv(aligned_csv)
-        if isinstance(metrics.get("triage_metrics"), dict):
-            req_triage = {"y_destroyed", "auto_clear", "auto_flag", "review"}
-            if req_triage.issubset(df.columns):
-                recomp_triage = compute_triage_metrics(
-                    y_destroyed=df["y_destroyed"].astype(bool).to_numpy(),
-                    auto_clear=df["auto_clear"].astype(bool).to_numpy(),
-                    auto_flag=df["auto_flag"].astype(bool).to_numpy(),
-                    review=df["review"].astype(bool).to_numpy(),
-                )
-                stored_triage = TriageDecisionMetrics.model_validate(metrics["triage_metrics"])
-                if recomp_triage.n_total != stored_triage.n_total:
-                    errors.append(
-                        f"Triage n_total diverged: stored={stored_triage.n_total}, recomputed={recomp_triage.n_total}."
-                    )
-                for rate_field in ("false_omission_rate", "false_negative_rate", "auto_clear_coverage", "abstention_rate"):
-                    r_stored = getattr(stored_triage, rate_field)
-                    r_recomp = getattr(recomp_triage, rate_field)
-                    if r_stored.numerator != r_recomp.numerator or r_stored.denominator != r_recomp.denominator:
-                        errors.append(
-                            f"Triage {rate_field} diverged: stored={r_stored.numerator}/{r_stored.denominator}, "
-                            f"recomputed={r_recomp.numerator}/{r_recomp.denominator}."
-                        )
+        _verify_triage_rows(df, metrics, errors)
+        _, recomp_pb_paired = _verify_paired_bootstrap_rows(
+            df, contract, manifest, metrics, metric_atol, errors
+        )
+        _, recomp_pb_row = _verify_row_level_auroc_rows(
+            df, contract, manifest, metrics, claims_doc, metric_atol, errors
+        )
+        recomputed_pb = recomp_pb_paired if recomp_pb_paired is not None else recomp_pb_row
 
-        if isinstance(metrics.get("paired_bootstrap"), dict):
-            pb = metrics["paired_bootstrap"]
-            req_paired = {"cluster_id", "candidate_value", "baseline_value"}
-            if req_paired.issubset(df.columns):
-                recomp_pb = paired_cluster_bootstrap_equal(
-                    cluster_ids=df["cluster_id"].astype(str).tolist(),
-                    candidate_values=df["candidate_value"].to_numpy(dtype=float),
-                    baseline_values=df["baseline_value"].to_numpy(dtype=float),
-                    metric_name=str(pb.get("metric_name", contract.inference.metric_version)),
-                    units=str(pb.get("units", contract.inference.units)),
-                    higher_is_better=(contract.inference.direction == MetricDirection.HIGHER_IS_BETTER),
-                    alpha=float(pb.get("alpha", 0.05)),
-                    n_bootstrap=int(pb.get("n_bootstrap", 1000)),
-                    seed=int(pb.get("seed", manifest.seeds.get("bootstrap", contract.inference.seed))),
-                )
-                recomputed_pb = recomp_pb
-                for field_name in (
-                    "oriented_effect",
-                    "oriented_ci_low",
-                    "oriented_ci_high",
-                    "native_diff",
-                    "native_ci_low",
-                    "native_ci_high",
-                ):
-                    if field_name in pb:
-                        v_stored = pb[field_name]
-                        v_recomp = getattr(recomp_pb, field_name)
-                        if v_stored is None or abs(float(v_stored) - float(v_recomp)) > metric_atol:
-                            errors.append(
-                                f"Paired bootstrap {field_name} diverged: stored={v_stored}, recomputed={v_recomp}."
-                            )
-
-    # 3. Re-evaluate every claim deterministically via Plan v4 Section 4 decision rules.
+    # 3. Re-evaluate every claim deterministically from contract decision rules.
     req_checks_map: dict[str, CheckStatus] = {
         ch.check_id: ch.status
         for ch in checks
@@ -596,86 +905,25 @@ def _recompute_metrics_and_claims(
     )
 
     for claim_idx, stored_claim in enumerate(claims_doc.claims):
-        has_truth = stored_claim.state != ClaimState.FORECAST_NO_TRUTH
-        # Verify primary claim numeric parity against independently recomputed paired_bootstrap.
-        if recomputed_pb is not None and claim_idx == 0 and has_truth:
-            for claim_attr, pb_attr in (
-                ("oriented_effect", "oriented_effect"),
-                ("ci_low", "oriented_ci_low"),
-                ("ci_high", "oriented_ci_high"),
-            ):
-                c_val = getattr(stored_claim, claim_attr)
-                p_val = getattr(recomputed_pb, pb_attr)
-                if p_val is not None and (
-                    c_val is None or abs(float(c_val) - float(p_val)) > metric_atol
-                ):
-                    errors.append(
-                        f"Claim '{stored_claim.claim_id}' {claim_attr} ({c_val}) diverged from "
-                        f"recomputed paired_bootstrap.{pb_attr} ({p_val})."
-                    )
-            if (
-                stored_claim.n_independent_units is not None
-                and int(stored_claim.n_independent_units) != int(recomputed_pb.n_valid_clusters)
-            ):
-                errors.append(
-                    f"Claim '{stored_claim.claim_id}' n_independent_units "
-                    f"({stored_claim.n_independent_units}) diverged from recomputed "
-                    f"paired_bootstrap.n_valid_clusters ({recomputed_pb.n_valid_clusters})."
-                )
-        # Re-run exact Plan v4 decision rules & wording generator.
-        missing_reasons = [
-            r
-            for r in stored_claim.blocking_reasons
-            if not r.startswith("required_check_failed:")
-            and not r.startswith("required_check_not_run:")
-            and not r.startswith("protocol_violation:")
-            and not r.startswith("insufficient_independent_units:")
-            and r not in ("no_observed_truth", "missing_confidence_interval")
-        ]
-        proto_violations = [
-            r.split("protocol_violation:", 1)[1]
-            for r in stored_claim.blocking_reasons
-            if r.startswith("protocol_violation:")
-        ]
-        recomp_claim = build_claim_record(
-            claim_id=stored_claim.claim_id,
-            run_id=manifest.run_id,
-            study_id=manifest.study_id,
-            contract_digest=recomputed_contract_sha,
-            evidence_level=manifest.evidence_level,
-            study_status=contract.validity.study_status,
-            availability_mode=contract.time_and_geography.availability_mode,
-            candidate_name=stored_claim.candidate_name,
-            baseline_name=stored_claim.baseline_name,
-            metric_name=stored_claim.metric_name,
-            metric_units=stored_claim.metric_units,
-            required_checks=req_checks_map,
-            protocol_violations=proto_violations,
-            has_observed_truth=has_truth,
-            missing_evidence_reasons=missing_reasons,
-            oriented_effect=stored_claim.oriented_effect,
-            ci_low=stored_claim.ci_low,
-            ci_high=stored_claim.ci_high,
-            primary_rule=stored_claim.primary_rule,
-            decision_threshold=stored_claim.decision_threshold,
-            equivalence_margin=stored_claim.equivalence_margin,
-            n_independent_units=stored_claim.n_independent_units,
-            min_independent_units=stored_claim.min_independent_units,
+        _validate_claim_against_contract(
+            stored_claim=stored_claim,
+            claim_idx=claim_idx,
+            contract=contract,
+            manifest=manifest,
+            recomputed_contract_sha=recomputed_contract_sha,
+            req_checks_map=req_checks_map,
+            recomputed_pb=recomputed_pb,
+            expected_decision=expected_decision,
+            metric_atol=metric_atol,
+            errors=errors,
         )
-        if recomp_claim.state != stored_claim.state:
-            errors.append(
-                f"Claim '{stored_claim.claim_id}' state diverged: stored={stored_claim.state.value}, "
-                f"recomputed={recomp_claim.state.value}."
-            )
-        if recomp_claim.allowed_wording != stored_claim.allowed_wording:
-            errors.append(
-                f"Claim '{stored_claim.claim_id}' allowed_wording diverged from deterministic rule output."
-            )
 
     if errors:
         return "DIVERGED", errors, warnings
     if all_no_truth:
         return "NOT_APPLICABLE_NO_TRUTH", errors, warnings
+    if manifest.evidence_level == EvidenceLevel.L1_INTEGRITY and not aligned_csv.is_file():
+        return "SUMMARY_DIGEST_ONLY", errors, warnings
     return "MATCHED", errors, warnings
 
 
@@ -813,7 +1061,7 @@ def verify_firebundle(bundle_path: Path | str) -> BundleVerificationResult:
         return BundleVerificationResult(
             bundle_path_name=src.name,
             bundle_sha256=bundle_sha,
-            ok=(recomp_status in ("MATCHED", "NOT_APPLICABLE_NO_TRUTH")),
+            ok=(recomp_status in ("MATCHED", "SUMMARY_DIGEST_ONLY", "NOT_APPLICABLE_NO_TRUTH")),
             integrity_status="INTACT",
             recomputation_status=recomp_status,
             study_id=manifest.study_id,
@@ -971,6 +1219,51 @@ ADAPTER_REGISTRY: dict[str, RegisteredAdapter] = {
 }
 
 
+def _compare_cached_inputs_replay(
+    expected_df: pd.DataFrame,
+    replayed_df: pd.DataFrame,
+    score_atol: float,
+    divergences: list[str],
+) -> tuple[int, int, bool, bool, float, int]:
+    """Compare cached-inputs adapter output against archived aligned_rows.csv."""
+    row_expected = len(expected_df)
+    row_replayed = len(replayed_df)
+    if row_expected != row_replayed:
+        divergences.append(f"Row count mismatch: expected={row_expected}, replayed={row_replayed}")
+
+    ids_match = expected_df["unit_id"].astype(str).tolist() == replayed_df["unit_id"].astype(str).tolist()
+    if not ids_match:
+        divergences.append("Ordered unit_id alignment diverged during replay.")
+
+    miss_match = True
+    for col in sorted(set(expected_df.columns) & set(replayed_df.columns)):
+        if int(expected_df[col].isna().sum()) != int(replayed_df[col].isna().sum()):
+            miss_match = False
+            divergences.append(f"Missingness count diverged in column '{col}'.")
+
+    max_score_diff = 0.0
+    if ids_match and "score" in expected_df.columns and "score" in replayed_df.columns:
+        diff_arr = np.abs(
+            expected_df["score"].to_numpy(dtype=float) - replayed_df["score"].to_numpy(dtype=float)
+        )
+        max_score_diff = float(np.max(diff_arr)) if diff_arr.size else 0.0
+        if max_score_diff > score_atol:
+            divergences.append(
+                f"Max score abs diff {max_score_diff:.3e} exceeded tolerance {score_atol:.3e}."
+            )
+
+    decision_mismatches = 0
+    if ids_match and "decision" in expected_df.columns and "decision" in replayed_df.columns:
+        dec_diff = (
+            expected_df["decision"].astype(str).to_numpy()
+            != replayed_df["decision"].astype(str).to_numpy()
+        )
+        decision_mismatches = int(np.sum(dec_diff))
+        if decision_mismatches > 0:
+            divergences.append(f"Discrete decision mismatch on {decision_mismatches} unit(s).")
+    return row_expected, row_replayed, ids_match, miss_match, max_score_diff, decision_mismatches
+
+
 def replay_firebundle(
     bundle_path: Path | str,
     *,
@@ -998,6 +1291,13 @@ def replay_firebundle(
         manifest = BundleManifest.model_validate(
             json.loads((tmp_root / "manifest.json").read_text(encoding="utf-8"))
         )
+        contract = EvaluationContract.model_validate(
+            json.loads((tmp_root / "contract.json").read_text(encoding="utf-8"))
+        )
+        metrics = json.loads((tmp_root / "metrics.json").read_text(encoding="utf-8"))
+        claims_doc = ClaimsDocument.model_validate(
+            json.loads((tmp_root / "claims.json").read_text(encoding="utf-8"))
+        )
 
         adapter = ADAPTER_REGISTRY.get(manifest.adapter_id)
         if adapter is None:
@@ -1011,63 +1311,74 @@ def replay_firebundle(
                 f"(supported: {adapter.supported_modes})."
             )
 
-        expected_df = pd.read_csv(tmp_root / "aligned_rows.csv")
-        replayed_df = adapter.runner(tmp_root, manifest, mode)
-
+        aligned_path = tmp_root / "aligned_rows.csv"
+        if not aligned_path.is_file():
+            raise FileNotFoundError("Bundle lacks aligned_rows.csv for replay.")
+        expected_df = pd.read_csv(aligned_path)
         score_atol = float(manifest.tolerances.get("score_atol", 1e-6))
-        row_expected = len(expected_df)
-        row_replayed = len(replayed_df)
-        if row_expected != row_replayed:
-            divergences.append(f"Row count mismatch: expected={row_expected}, replayed={row_replayed}")
+        metric_atol = float(manifest.tolerances.get("metric_atol", 1e-6))
 
-        exp_ids = expected_df["unit_id"].astype(str).tolist()
-        rep_ids = replayed_df["unit_id"].astype(str).tolist()
-        ids_match = exp_ids == rep_ids
-        if not ids_match:
-            divergences.append("Ordered unit_id alignment diverged during replay.")
+        l2_metric_verified = False
+        if mode == "archived-predictions":
+            # Genuine L2 replay: recompute claimed metrics from archived prediction inputs
+            # against separately stored targets in metrics.json & claims.json (NEVER by
+            # comparing aligned_rows.csv to itself!).
+            replayed_df = expected_df
+            row_expected = len(expected_df)
+            row_replayed = len(replayed_df)
+            ids_match = "unit_id" in expected_df.columns
+            if not ids_match:
+                divergences.append("aligned_rows.csv lacks required 'unit_id' column.")
+            miss_match = True
+            max_score_diff = 0.0
+            decision_mismatches = 0
 
-        common_cols = sorted(set(expected_df.columns) & set(replayed_df.columns))
-        miss_match = True
-        for col in common_cols:
-            if int(expected_df[col].isna().sum()) != int(replayed_df[col].isna().sum()):
-                miss_match = False
-                divergences.append(f"Missingness count diverged in column '{col}'.")
-
-        max_score_diff = 0.0
-        if ids_match and "score" in expected_df.columns and "score" in replayed_df.columns:
-            diff_arr = np.abs(
-                expected_df["score"].to_numpy(dtype=float)
-                - replayed_df["score"].to_numpy(dtype=float)
+            v_triage = _verify_triage_rows(expected_df, metrics, divergences)
+            v_pb, _ = _verify_paired_bootstrap_rows(
+                expected_df, contract, manifest, metrics, metric_atol, divergences
             )
-            max_score_diff = float(np.max(diff_arr)) if diff_arr.size else 0.0
-            if max_score_diff > score_atol:
-                divergences.append(
-                    f"Max score abs diff {max_score_diff:.3e} exceeded tolerance {score_atol:.3e}."
-                )
-
-        decision_mismatches = 0
-        if ids_match and "decision" in expected_df.columns and "decision" in replayed_df.columns:
-            dec_diff = (
-                expected_df["decision"].astype(str).to_numpy()
-                != replayed_df["decision"].astype(str).to_numpy()
+            v_row_auroc, _ = _verify_row_level_auroc_rows(
+                expected_df, contract, manifest, metrics, claims_doc, metric_atol, divergences
             )
-            decision_mismatches = int(np.sum(dec_diff))
-            if decision_mismatches > 0:
-                divergences.append(
-                    f"Discrete decision mismatch on {decision_mismatches} unit(s)."
+            l2_metric_verified = v_triage or v_pb or v_row_auroc
+            if not l2_metric_verified:
+                claimed_metric = (
+                    claims_doc.claims[0].metric_name
+                    if claims_doc.claims
+                    else contract.inference.metric_version
                 )
+                divergences.append(
+                    f"Insufficient metric-replay inputs in aligned_rows.csv / metrics.json to "
+                    f"recompute claimed metric '{claimed_metric}': require row-level predictions "
+                    "(y_true, candidate_score, baseline_score), paired cluster rows "
+                    "(cluster_id, candidate_value, baseline_value) + paired_bootstrap, or triage "
+                    "rows (y_destroyed, auto_clear, auto_flag, review) + triage_metrics; "
+                    "withholding L2_METRIC_REPLAY (capped at L1_INTEGRITY)."
+                )
+        else:
+            replayed_df = adapter.runner(tmp_root, manifest, mode)
+            (
+                row_expected,
+                row_replayed,
+                ids_match,
+                miss_match,
+                max_score_diff,
+                decision_mismatches,
+            ) = _compare_cached_inputs_replay(expected_df, replayed_df, score_atol, divergences)
 
     original_sha_after = sha256_file(src)
     bundle_unmutated = original_sha_before == original_sha_after
     if not bundle_unmutated:
         divergences.append("Submitted bundle digest changed during replay (immutability violation).")
 
-    # Enforce Plan v4 Sec 2: replay stays at its technical level; NEVER self-certifies L5.
-    achieved_level = (
-        EvidenceLevel.L3_MODEL_REPLAY
-        if mode == "cached-inputs" and adapter.adapter_id != "tabular_archived_predictions_l2"
-        else EvidenceLevel.L2_METRIC_REPLAY
-    )
+    # Enforce Plan v4 Sec 2: replay stays at its verified technical level; NEVER self-certifies L5
+    # and NEVER awards L2_METRIC_REPLAY when metric inputs are missing or fail parity.
+    if mode == "cached-inputs" and adapter.adapter_id != "tabular_archived_predictions_l2":
+        achieved_level = EvidenceLevel.L3_MODEL_REPLAY
+    elif l2_metric_verified and not divergences:
+        achieved_level = EvidenceLevel.L2_METRIC_REPLAY
+    else:
+        achieved_level = EvidenceLevel.L1_INTEGRITY
     executed_stages = (
         adapter.stages if mode == "cached-inputs" else ("score", "decide")
     )
@@ -1360,10 +1671,8 @@ def build_triage_mini_demo_bundle(
         oriented_effect=0.0,
         ci_low=0.0,
         ci_high=0.0,
-        primary_rule="directional",
-        decision_threshold=0.0,
         n_independent_units=len(incident_groups),
-        min_independent_units=1,
+        **decision_kwargs_from_contract(contract),
         extra_limitations=(
             "Synthetic redistributable fixture demonstrates leakage detection mechanics only; it does not substitute for historical California incident replay.",
             "A passing leakage canary alone cannot certify calibration coverage or exclude all unmodeled leakage paths.",

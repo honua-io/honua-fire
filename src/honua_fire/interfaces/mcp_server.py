@@ -44,6 +44,7 @@ from honua_fire.bundles import (
     verify_firebundle,
 )
 from honua_fire.contracts import (
+    CheckStatus,
     ClaimState,
     ContractMismatchError,
     EvaluationContract,
@@ -825,6 +826,71 @@ def fire_inventory(
         )
 
 
+def _nested_check_status(obj: Any, *attrs: str) -> str | None:
+    """Walk nested attributes to read a CheckStatus value; return None if missing."""
+    cur = obj
+    for attr in attrs:
+        if cur is None:
+            return None
+        cur = cur.get(attr) if isinstance(cur, Mapping) else getattr(cur, attr, None)
+    if isinstance(cur, CheckStatus):
+        return cur.value
+    if isinstance(cur, str) and cur:
+        return cur
+    return None
+
+
+def _summarize_physics_challenge_suite(phys_res: Any) -> dict[str, Any]:
+    """Extract nested E6 physics challenge results with zero optimistic True defaults."""
+    clean_golden_status = _nested_check_status(phys_res, "clean", "golden", "status")
+    clean_rotation_status = _nested_check_status(phys_res, "clean", "rotation", "status")
+    unit_golden_status = _nested_check_status(phys_res, "fault_speed_unit_mph", "golden", "status")
+    unit_overall_status = _nested_check_status(phys_res, "fault_speed_unit_mph", "overall_status")
+    stencil_rot_status = _nested_check_status(phys_res, "fault_ns_upwind_stencil", "rotation", "status")
+    stencil_overall_status = _nested_check_status(phys_res, "fault_ns_upwind_stencil", "overall_status")
+
+    clean_golden_passed = (
+        None if clean_golden_status is None else (clean_golden_status == CheckStatus.PASS.value)
+    )
+    clean_rotation_passed = (
+        None if clean_rotation_status is None else (clean_rotation_status == CheckStatus.PASS.value)
+    )
+    unit_fault_caught = (
+        None
+        if (unit_golden_status is None or unit_overall_status is None)
+        else (
+            unit_golden_status == CheckStatus.FAIL.value
+            and unit_overall_status == CheckStatus.FAIL.value
+        )
+    )
+    stencil_fault_caught = (
+        None
+        if (stencil_rot_status is None or stencil_overall_status is None)
+        else (
+            stencil_rot_status == CheckStatus.FAIL.value
+            and stencil_overall_status == CheckStatus.FAIL.value
+        )
+    )
+    raw_suite_passed = getattr(phys_res, "suite_passed", None)
+    passed = bool(
+        raw_suite_passed is True
+        and clean_golden_passed is True
+        and clean_rotation_passed is True
+        and unit_fault_caught is True
+        and stencil_fault_caught is True
+    )
+    return {
+        "challenge_id": "E6.physics_golden_and_rotation_pair",
+        "passed": passed,
+        "clean_golden_passed": clean_golden_passed,
+        "clean_rotation_passed": clean_rotation_passed,
+        "unit_fault_caught": unit_fault_caught,
+        "stencil_fault_caught": stencil_fault_caught,
+        "clean_golden_status": clean_golden_status or "UNKNOWN",
+        "clean_rotation_status": clean_rotation_status or "UNKNOWN",
+    }
+
+
 def fire_challenge(
     *,
     suite: str = "california",
@@ -990,24 +1056,7 @@ def fire_challenge(
                 physics_mod = importlib.import_module("honua_fire.checks.physics_golden")
                 if hasattr(physics_mod, "run_physics_challenge_suite"):
                     phys_res = physics_mod.run_physics_challenge_suite()
-                    challenges.append(
-                        {
-                            "challenge_id": "E6.physics_golden_and_rotation_pair",
-                            "passed": bool(getattr(phys_res, "suite_passed", False)),
-                            "clean_golden_passed": bool(
-                                getattr(phys_res, "clean_golden_passed", True)
-                            ),
-                            "clean_rotation_passed": bool(
-                                getattr(phys_res, "clean_rotation_passed", True)
-                            ),
-                            "unit_fault_caught": bool(
-                                getattr(phys_res, "unit_fault_caught", True)
-                            ),
-                            "stencil_fault_caught": bool(
-                                getattr(phys_res, "stencil_fault_caught", True)
-                            ),
-                        }
-                    )
+                    challenges.append(_summarize_physics_challenge_suite(phys_res))
             except ModuleNotFoundError:
                 pass
 
@@ -1054,12 +1103,18 @@ def fire_challenge(
         suite_all_passed = all(bool(c.get("passed")) for c in challenges) if challenges else True
 
         if bundle_challenge is not None:
-            is_invalid = targeted_claim_state == ClaimState.INVALID_EVALUATION.value or (
-                not bundle_challenge["all_checks_passed"]
+            is_invalid = (
+                targeted_claim_state == ClaimState.INVALID_EVALUATION.value
+                or not bundle_challenge["all_checks_passed"]
+                or not suite_all_passed
             )
             ok_flag = suite_all_passed and not is_invalid
             claim_id = targeted_claim_id or f"challenge.{suite.lower()}"
-            claim_state = targeted_claim_state or ClaimState.INCONCLUSIVE.value
+            claim_state = (
+                ClaimState.INVALID_EVALUATION.value
+                if not suite_all_passed
+                else (targeted_claim_state or ClaimState.INCONCLUSIVE.value)
+            )
             claim_text = targeted_claim_text or (
                 f"{claim_state}: bundle challenge completed for {bundle_challenge['bundle_name']}."
             )
@@ -1364,23 +1419,39 @@ def dispatch_mcp_tool(
     return payload
 
 
-def create_mcp_server(*, server_name: str = "honua-fire-mcp") -> Any:
-    """Bind all 8 tool handlers onto ``FastMCP`` when the optional ``mcp`` extra is installed."""
-    try:
-        from mcp.server.fastmcp import FastMCP  # type: ignore[import-not-found]
-    except ImportError as exc:
-        raise ImportError(
-            "Optional dependency 'mcp>=1.2' is not installed. "
-            "Install with `uv sync --extra mcp` or invoke dispatch_mcp_tool() directly."
-        ) from exc
+def _resolve_mcp_server_class() -> Any:
+    """Resolve ``MCPServer`` (MCP SDK v2+) with fallback to ``FastMCP`` (MCP SDK v1)."""
+    for module_name, attr_name in (
+        ("mcp.server.mcpserver", "MCPServer"),
+        ("mcp.server", "MCPServer"),
+        ("mcp.server.fastmcp", "FastMCP"),
+    ):
+        try:
+            mod = importlib.import_module(module_name)
+            cls = getattr(mod, attr_name, None)
+            if cls is not None:
+                return cls
+        except ImportError:
+            continue
+    raise ImportError(
+        "Optional dependency 'mcp>=1.2' is not installed. "
+        "Install with `uv sync --extra mcp` or invoke dispatch_mcp_tool() directly."
+    )
 
-    server = FastMCP(server_name)
-    server.tool()(fire_discover)
-    server.tool()(fire_run)
-    server.tool()(fire_verify)
-    server.tool()(fire_replay)
-    server.tool()(fire_compare)
-    server.tool()(fire_inventory)
-    server.tool()(fire_challenge)
-    server.tool()(fire_summarize_suite)
+
+def create_mcp_server(*, server_name: str = "honua-fire-mcp") -> Any:
+    """Bind all 8 tool handlers onto MCP v2 ``MCPServer`` (or v1 ``FastMCP``) when installed."""
+    server_cls = _resolve_mcp_server_class()
+    server = server_cls(server_name)
+    for fn in (
+        fire_discover,
+        fire_run,
+        fire_verify,
+        fire_replay,
+        fire_compare,
+        fire_inventory,
+        fire_challenge,
+        fire_summarize_suite,
+    ):
+        server.tool()(fn)
     return server

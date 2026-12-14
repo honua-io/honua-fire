@@ -46,7 +46,9 @@ from honua_fire.governance import (
     assert_software_licenses,
     assert_temporal_cutoff,
     audit_nodata_target_leakage,
+    audit_software_licenses,
     audit_stuck_sensors,
+    inspect_bundled_wheel_components,
 )
 from honua_fire.inventory import (
     assert_no_workstation_paths,
@@ -312,6 +314,121 @@ def test_assert_software_licenses_passes_venv_and_blocks_pyretechnics_and_gpl() 
 
     with pytest.raises(LicenseViolationError):
         assert_software_licenses([("mystery-pkg", None)])
+
+
+def test_software_license_audit_separates_package_metadata_from_bundled_wheel_components(
+    tmp_path: Path,
+) -> None:
+    """Finding 9: permissive wheel metadata (BSD-3-Clause) must not hide LGPL bundled components."""
+    from email.message import Message
+    from importlib.metadata import distribution as get_distribution
+
+    class _MockPackagePath:
+        def __init__(self, rel: str, disk_path: Path) -> None:
+            self._rel = rel
+            self._disk_path = disk_path
+
+        def __str__(self) -> str:
+            return self._rel
+
+        def locate(self) -> Path:
+            return self._disk_path
+
+    class _MockDistribution:
+        def __init__(self, name: str, metadata: Message, files: list[_MockPackagePath]) -> None:
+            self.name = name
+            self.metadata = metadata
+            self.files = files
+
+    # 1. Mock wheel: permissive BSD-3-Clause metadata + bundled LGPL-2.1-or-later shared library.
+    bad_root = tmp_path / "mock_lgpl_wheel"
+    lic_file = bad_root / "mockpkg-1.0.dist-info" / "LICENSE.txt"
+    so_file = bad_root / "mockpkg.libs" / "libquadmath-mock.so.0.0.0"
+    lic_file.parent.mkdir(parents=True)
+    so_file.parent.mkdir(parents=True)
+    lic_file.write_text(
+        "MockPkg is BSD-3-Clause.\n\n"
+        "----\n"
+        "Name: libquadmath\n"
+        "Files: mockpkg.libs/libquadmath*.so\n"
+        "License: LGPL-2.1-or-later\n",
+        encoding="utf-8",
+    )
+    so_file.write_bytes(b"\x7fELFmock")
+
+    bad_meta = Message()
+    bad_meta["Name"] = "mockpkg"
+    bad_meta["License-Expression"] = "BSD-3-Clause"
+    bad_dist = _MockDistribution(
+        "mockpkg",
+        bad_meta,
+        [
+            _MockPackagePath("mockpkg-1.0.dist-info/LICENSE.txt", lic_file),
+            _MockPackagePath("mockpkg.libs/libquadmath-mock.so.0.0.0", so_file),
+        ],
+    )
+
+    rows = assert_software_licenses([bad_dist])
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["package"] == "mockpkg"
+    assert row["license"] == "BSD-3-Clause"
+    assert row["metadata_ok"] is True
+    assert row["bundled_components_checked"] is True
+    assert row["bundled_components_ok"] is False
+    assert row["compliance_scope"] == "metadata_permissive_bundled_component_findings"
+    assert row["bundled_shared_libraries"] == ["mockpkg.libs/libquadmath-mock.so.0.0.0"]
+    assert len(row["bundled_component_findings"]) == 1
+    finding = row["bundled_component_findings"][0]
+    assert finding["component"] == "libquadmath"
+    assert finding["license"] == "LGPL-2.1-or-later"
+    assert finding["matched_files"] == ["mockpkg.libs/libquadmath-mock.so.0.0.0"]
+    assert finding["permissive"] is False
+
+    # Strict bundled component enforcement must fail closed on the LGPL component.
+    with pytest.raises(LicenseViolationError, match="LGPL-2.1-or-later"):
+        assert_software_licenses([bad_dist], strict_bundled_components=True)
+
+    summary = audit_software_licenses([bad_dist])
+    assert summary["metadata_ok"] is True
+    assert summary["bundled_components_ok"] is False
+    assert summary["packages_with_bundled_findings"] == ["mockpkg"]
+
+    # 2. Matched clean mock wheel: permissive BSD-3-Clause metadata + permissive MIT bundled notice.
+    clean_root = tmp_path / "mock_clean_wheel"
+    clean_lic = clean_root / "cleanpkg-1.0.dist-info" / "LICENSE.txt"
+    clean_lic.parent.mkdir(parents=True)
+    clean_lic.write_text(
+        "CleanPkg is BSD-3-Clause.\n\n"
+        "----\n"
+        "Name: helperlib\n"
+        "Files: cleanpkg.libs/libhelper*.so\n"
+        "License: MIT\n",
+        encoding="utf-8",
+    )
+    clean_meta = Message()
+    clean_meta["Name"] = "cleanpkg"
+    clean_meta["License-Expression"] = "BSD-3-Clause"
+    clean_dist = _MockDistribution(
+        "cleanpkg",
+        clean_meta,
+        [_MockPackagePath("cleanpkg-1.0.dist-info/LICENSE.txt", clean_lic)],
+    )
+    clean_rows = assert_software_licenses([clean_dist], strict_bundled_components=True)
+    assert clean_rows[0]["metadata_ok"] is True
+    assert clean_rows[0]["bundled_components_ok"] is True
+    assert clean_rows[0]["bundled_component_findings"] == []
+    assert clean_rows[0]["compliance_scope"] == "metadata_and_bundled_components_permissive"
+
+    # 3. Real installed SciPy wheel must transparently surface libquadmath LGPL-2.1-or-later.
+    scipy_dist = get_distribution("scipy")
+    scipy_bundled = inspect_bundled_wheel_components(scipy_dist)
+    assert scipy_bundled["bundled_components_checked"] is True
+    assert scipy_bundled["bundled_components_ok"] is False
+    assert any(
+        f["component"] == "libquadmath" and "LGPL-2.1" in f["license"]
+        for f in scipy_bundled["bundled_component_findings"]
+    )
 
 
 def test_temporal_cutoff_rules_for_observations_and_forecasts() -> None:

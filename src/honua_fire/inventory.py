@@ -11,6 +11,7 @@ import os
 import platform
 import sys
 import zipfile
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -979,10 +980,31 @@ def assert_no_workstation_paths(payload: Any, *, forbidden_root: str | None = No
         raise ValueError("Absolute archive_root path leaked into inventory payload.")
 
 
+def freeze_expected_contract_digests(
+    inventory: dict[str, Any],
+    expected_contract_digests: Mapping[str, str],
+) -> dict[str, Any]:
+    """Return a deep copy of inventory with frozen expected_contract_digest per comparison_id."""
+    frozen: dict[str, Any] = json.loads(json.dumps(inventory))
+    for study in frozen.get("studies", {}).values():
+        for comp in study.get("protocols_and_comparisons", []):
+            cid = str(comp.get("comparison_id", ""))
+            if cid in expected_contract_digests:
+                digest = str(expected_contract_digests[cid]).strip()
+                if len(digest) != 64:
+                    raise ValueError(
+                        f"Invalid expected_contract_digest for '{cid}': expected 64-char SHA-256 hex."
+                    )
+                comp["expected_contract_digest"] = digest
+    assert_no_workstation_paths(frozen)
+    return frozen
+
+
 def build_california_inventory(
     archive_root: Path | str,
     *,
     suite: str = "california",
+    expected_contract_digests: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run offline M0 inventory scan across California studies E1-E6 using relative paths only."""
     if suite.lower() != "california":
@@ -1041,6 +1063,9 @@ def build_california_inventory(
         },
         "studies": studies,
     }
+
+    if expected_contract_digests:
+        manifest = freeze_expected_contract_digests(manifest, expected_contract_digests)
 
     assert_no_workstation_paths(manifest, forbidden_root=str(root))
     return manifest

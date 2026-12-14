@@ -337,6 +337,10 @@ def test_zero_workstation_paths_in_eval_artifacts_and_code() -> None:
         REPO_ROOT / "evals" / "skills" / "w1a_execution_report.json",
         REPO_ROOT / "evals" / "skills" / "w1a_execution_report.md",
         REPO_ROOT / "src" / "honua_fire" / "evals" / "__init__.py",
+        REPO_ROOT / "src" / "honua_fire" / "evals" / "dispatch_checks.py",
+        REPO_ROOT / "src" / "honua_fire" / "evals" / "fact_checks.py",
+        REPO_ROOT / "src" / "honua_fire" / "evals" / "p07_handler.py",
+        REPO_ROOT / "src" / "honua_fire" / "evals" / "parsing.py",
         REPO_ROOT / "src" / "honua_fire" / "evals" / "sandbox.py",
         REPO_ROOT / "src" / "honua_fire" / "evals" / "skill_eval.py",
     ]

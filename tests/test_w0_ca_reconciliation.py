@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import socket
 import zipfile
@@ -33,6 +34,8 @@ from honua_fire.bundles import (
     verify_firebundle,
 )
 from honua_fire.ca_manifest import (
+    _extract_matched_arm_interval,
+    _historical_parity_discrepancy,
     build_california_reconciliation_manifest,
     package_e1_bundles,
     package_e2_bundles,
@@ -42,7 +45,11 @@ from honua_fire.ca_manifest import (
     package_e6_bundles,
     write_california_reconciliation_manifest,
 )
-from honua_fire.claims import build_claim_record, build_claims_document
+from honua_fire.claims import (
+    build_claim_record,
+    build_claims_document,
+    decision_kwargs_from_contract,
+)
 from honua_fire.cli import ExitCode
 from honua_fire.cli import main as cli_main
 from honua_fire.contracts import (
@@ -83,6 +90,38 @@ def _block_all_network(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _load_repo_inventory() -> dict[str, Any]:
     return json.loads(REPO_INVENTORY.read_text(encoding="utf-8"))
+
+
+def _write_unpinned_stub_inventory(tmp_path: Path) -> tuple[Path, dict[str, Any], str]:
+    """Copy REPO_INVENTORY without expected_contract_digest so stub tests isolate downstream controls."""
+    inv = _load_repo_inventory()
+    for study in inv.get("studies", {}).values():
+        for comp in study.get("protocols_and_comparisons", []):
+            comp.pop("expected_contract_digest", None)
+    out = tmp_path / "stub_inventory_unpinned.json"
+    out.write_text(json.dumps(inv, indent=2, sort_keys=True), encoding="utf-8")
+    return out, inv, compute_inventory_digest(inv)
+
+
+def _assert_all_markdown_tables_valid(md_text: str) -> int:
+    """Assert every GFM table in md_text has exact column parity after respecting escaped pipes."""
+    lines = md_text.splitlines()
+    idx = 0
+    tables = 0
+    while idx < len(lines):
+        if lines[idx].startswith("| "):
+            tables += 1
+            expected_cols = len(re.split(r"(?<!\\)\|", lines[idx].strip().strip("|")))
+            idx += 1
+            while idx < len(lines) and lines[idx].startswith("|"):
+                actual_cols = len(re.split(r"(?<!\\)\|", lines[idx].strip().strip("|")))
+                assert actual_cols == expected_cols, (
+                    f"Markdown table row split into {actual_cols} cells (expected {expected_cols}): {lines[idx]}"
+                )
+                idx += 1
+        else:
+            idx += 1
+    return tables
 
 
 def _make_historical_stub_bundle(
@@ -168,7 +207,7 @@ def _make_historical_stub_bundle(
         ci_low=0.0007,
         ci_high=0.0129,
         n_independent_units=38,
-        min_independent_units=5,
+        **decision_kwargs_from_contract(contract),
     )
     claims_doc = build_claims_document(
         run_id=run_id,
@@ -208,8 +247,7 @@ def _make_historical_stub_bundle(
 
 
 def test_w0_negative_control_duplicate_comparison_ids_fail_closed(tmp_path: Path) -> None:
-    inv = _load_repo_inventory()
-    inv_digest = compute_inventory_digest(inv)
+    inv_path, inv, inv_digest = _write_unpinned_stub_inventory(tmp_path)
     runs_dir = tmp_path / "dup_runs"
     runs_dir.mkdir()
 
@@ -231,7 +269,7 @@ def test_w0_negative_control_duplicate_comparison_ids_fail_closed(tmp_path: Path
             "summarize-suite",
             str(runs_dir),
             "--inventory",
-            str(REPO_INVENTORY),
+            str(inv_path),
             "--out",
             str(tmp_path / "out_dup"),
             "--json",
@@ -320,8 +358,7 @@ def test_w0_negative_control_stale_bundles_fail_closed(tmp_path: Path) -> None:
 
 
 def test_w0_negative_control_changed_comparator_rejected(tmp_path: Path) -> None:
-    inv = _load_repo_inventory()
-    inv_digest = compute_inventory_digest(inv)
+    inv_path, inv, inv_digest = _write_unpinned_stub_inventory(tmp_path)
     runs_dir = tmp_path / "swapped_comp"
     runs_dir.mkdir()
 
@@ -340,7 +377,7 @@ def test_w0_negative_control_changed_comparator_rejected(tmp_path: Path) -> None
             "summarize-suite",
             str(runs_dir),
             "--inventory",
-            str(REPO_INVENTORY),
+            str(inv_path),
             "--out",
             str(tmp_path / "out_comp"),
             "--json",
@@ -416,6 +453,7 @@ def test_w0_negative_control_missing_artifacts_and_level_inflation(tmp_path: Pat
     assert build_california_reconciliation_manifest(inv, runs_dir=runs_d3).evaluated_historical_count == 0
 
     # (d4) Evidence level inflation above inventory ceiling (L3 on L2-capped legacy320m arm)
+    unpin_path, unpin_inv, unpin_digest = _write_unpinned_stub_inventory(tmp_path)
     runs_d4 = tmp_path / "inflated_level"
     runs_d4.mkdir()
     _make_historical_stub_bundle(
@@ -424,13 +462,13 @@ def test_w0_negative_control_missing_artifacts_and_level_inflation(tmp_path: Pat
         comparison_id="E1.retro.n38.clay4x_vs_legacy320m",
         comparator_id="legacy_320m_clay",
         evidence_level=EvidenceLevel.L3_MODEL_REPLAY,
-        inventory_digest=inv_digest,
+        inventory_digest=unpin_digest,
     )
-    rep_d4 = summarize_suite(runs_d4, REPO_INVENTORY, tmp_path / "out_d4")
+    rep_d4 = summarize_suite(runs_d4, unpin_path, tmp_path / "out_d4")
     assert rep_d4.has_corrupt_or_inconsistent_bundles is True
     assert rep_d4.evaluated_arm_count == 0
     assert rep_d4.error_rows[0].error_type == "EVIDENCE_LEVEL_INFLATION"
-    assert build_california_reconciliation_manifest(inv, runs_dir=runs_d4).evaluated_historical_count == 0
+    assert build_california_reconciliation_manifest(unpin_inv, runs_dir=runs_d4).evaluated_historical_count == 0
 
     # (d5) Study ID mismatch (E2 claiming an E1 arm) -> rejected by both summarize_suite and manifest
     runs_d5 = tmp_path / "study_mismatch"
@@ -918,13 +956,16 @@ def test_w0_full_california_archive_reconciliation_18_of_23(tmp_path: Path) -> N
     all_emitted = e1_b + e2_b + e3_b + e4_b + e5_b + e6_b
     assert len(all_emitted) == 18
 
-    # Verify every single bundle offline (INTACT + MATCHED + zero workstation paths).
+    # Verify every single bundle offline (INTACT + level-accurate recomputation + zero workstation paths).
     for item in all_emitted:
         bp = Path(item["bundle_path"])
         ver = verify_firebundle(bp)
         assert ver.ok is True, f"{bp.name} failed verify: {ver.errors}"
         assert ver.integrity_status == "INTACT"
-        assert ver.recomputation_status == "MATCHED"
+        if item["evidence_level"] == EvidenceLevel.L1_INTEGRITY.value:
+            assert ver.recomputation_status == "SUMMARY_DIGEST_ONLY"
+        else:
+            assert ver.recomputation_status == "MATCHED"
         meta = read_firebundle_metadata(bp)
         assert meta["manifest"]["is_synthetic_demo"] is False
         assert_no_workstation_paths(meta)
@@ -970,19 +1011,40 @@ def test_w0_full_california_archive_reconciliation_18_of_23(tmp_path: Path) -> N
 
     assert by_id["E5.mosquito.conformal_leakage_canary"].achieved_evidence_level == EvidenceLevel.L3_MODEL_REPLAY.value
     assert by_id["E6.reference.behave_and_rotation"].achieved_evidence_level == EvidenceLevel.L3_MODEL_REPLAY.value
-    # E1 retrospective uses prespecified 0.01 AUROC practical MME -> +0.0068 [+0.0007, +0.0129] is INCONCLUSIVE.
+    # E1 retrospective uses retrospective sensitivity 0.01 AUROC MME -> +0.0068 [+0.0007, +0.0129] is INCONCLUSIVE.
     assert by_id["E1.retro.n38.clay4x_vs_hgbc7"].claim_state == ClaimState.INCONCLUSIVE.value
     e1_hgbc_meta = read_firebundle_metadata(runs_dir / "e1_retro_n38_clay4x_vs_hgbc7.firebundle")
     assert e1_hgbc_meta["metrics"]["minimum_meaningful_effect"] == pytest.approx(0.01)
+    assert "retrospective sensitivity choice" in e1_hgbc_meta["metrics"]["minimum_meaningful_effect_basis"]
     assert e1_hgbc_meta["metrics"]["directional_ci_low_gt_zero"] is True
     assert any("Directional positivity" in lim for lim in e1_hgbc_meta["claims"]["what_this_does_not_show"])
 
-    # Historical Wave-5 parity discrepancies (>1e-4 point or 95% CI shift) MUST appear in Discrepancy Table!
+    # Finding 8: E6 historical spread claim preserves None for absent full_perimeter vs control comparison!
+    e6_sp_meta = read_firebundle_metadata(runs_dir / "e6_spread_historical_8fire_hh.firebundle")
+    e6_sp_claim = e6_sp_meta["claims"]["claims"][0]
+    assert e6_sp_claim["candidate_name"] == "hh_full_perimeter_baseline"
+    assert e6_sp_claim["oriented_effect"] is None
+    assert e6_sp_claim["ci_low"] is None
+    assert e6_sp_claim["ci_high"] is None
+    assert e6_sp_meta["metrics"]["arm_summaries"]["full_perimeter"]["vs_rot180"] is None
+    assert e6_sp_meta["metrics"]["arm_summaries"]["goes_plus_viirs_soft"]["vs_rot180"] is not None
+
+    # Historical Wave-5 parity discrepancies (>1e-4 point or 95% CI shift) MUST appear in Discrepancy Table,
+    # record actual n_bootstrap (1000 for E2 protoA, 2000 for E1), and keep unexplained CI shifts status="open"!
     disc_by_id = {d.discrepancy_id: d for d in rep.discrepancies}
     assert "e1-retro-n38-clay4x_vs_hgbc7-hist-parity" in disc_by_id
-    assert "+0.0004" in disc_by_id["e1-retro-n38-clay4x_vs_hgbc7-hist-parity"].historical_reference
-    assert "+0.0007" in disc_by_id["e1-retro-n38-clay4x_vs_hgbc7-hist-parity"].recomputed_value
+    e1_disc = disc_by_id["e1-retro-n38-clay4x_vs_hgbc7-hist-parity"]
+    assert "+0.0004" in e1_disc.historical_reference
+    assert "+0.0007" in e1_disc.recomputed_value
+    assert e1_disc.status == "open"
+    assert "n_bootstrap=2000" in e1_disc.notes
+    assert "unexplained" in e1_disc.notes
+
     assert "e2-protoa-loeo15-hrrr_vs_gridmet-hist-parity" in disc_by_id
+    e2_disc = disc_by_id["e2-protoa-loeo15-hrrr_vs_gridmet-hist-parity"]
+    assert e2_disc.status == "open"
+    assert "n_bootstrap=1000" in e2_disc.notes
+    assert "n_bootstrap=2000" not in e2_disc.notes
     assert "e2-protob-f00-hgbr-pooled-rmse" in disc_by_id
     assert "e4-prefire-canopy-3dep-vs-geometry-hist-parity" in disc_by_id
     assert "e5-historical-mosquito-peer-leakage" in disc_by_id
@@ -999,9 +1061,94 @@ def test_w0_full_california_archive_reconciliation_18_of_23(tmp_path: Path) -> N
         row = next(r for r in manifest.rows if r.comparison_id == f"E1.causal.day{day}.clay4x_vs_spectral_linear")
         assert row.availability_mode == AvailabilityMode.MODELLED_LATENCY.value
     rep_md = rep.to_markdown()
-    assert "INTACT / SELF-CONSISTENT" in rep_md
-    assert "internal bundle hashes and recomputation" in rep_md
+    assert "INTACT / L1 DIGEST & CLAIM-RULE ONLY (no aligned rows)" in rep_md
+    assert "INTACT / L2 ALIGNED METRIC/CI MATCHED" in rep_md
+    assert "INTACT / L3 MODEL/CALIBRATION REPLAY MATCHED" in rep_md
     assert "L3_MODEL_REPLAY: 2** (1 deterministic/full, 1 partial over fixed upstream scores)" in rep_md
     assert "`L3_MODEL_REPLAY` (partial: `fixed_upstream_scores`; ceiling `L3_MODEL_REPLAY`)" in rep_md
+    assert _assert_all_markdown_tables_valid(rep_md) >= 3
     manifest_md = manifest.to_markdown()
     assert "`L3_MODEL_REPLAY` (partial: `fixed_upstream_scores`)" in manifest_md
+    assert _assert_all_markdown_tables_valid(manifest_md) >= 1
+
+
+def test_frozen_inventory_digests_and_honest_discrepancy_and_e6_interval_identity() -> None:
+    """Offline checks for Finding 1 (frozen inventory digests), Finding 4 (actual draws/open), Finding 8 (identity)."""
+    inv = _load_repo_inventory()
+    frozen_count = 0
+    for study in inv["studies"].values():
+        for comp in study["protocols_and_comparisons"]:
+            if comp.get("status") != "blocked_missing_inputs":
+                digest = comp.get("expected_contract_digest")
+                assert isinstance(digest, str) and len(digest) == 64, (
+                    f"Missing frozen expected_contract_digest for {comp['comparison_id']}"
+                )
+                frozen_count += 1
+    assert frozen_count == 18
+
+    # Finding 4: actual n_bootstrap & seed rendered (never hardcoded 2000); CI-only shift stays open!
+    d_1000 = _historical_parity_discrepancy(
+        discrepancy_id="d-1000",
+        claim_id="c-1",
+        historical_source="hist.json",
+        metric_label="delta RMSE",
+        hist_mean=-0.5000,
+        hist_ci_low=-0.8000,
+        hist_ci_high=-0.2000,
+        recomp_mean=-0.5000,
+        recomp_ci_low=-0.8100,
+        recomp_ci_high=-0.1900,
+        n_bootstrap=1000,
+        seed=20261213,
+    )
+    assert d_1000 is not None
+    assert d_1000.status == "open"
+    assert "n_bootstrap=1000" in d_1000.notes
+    assert "n_bootstrap=2000" not in d_1000.notes
+    assert "unexplained" in d_1000.notes
+
+    d_unk = _historical_parity_discrepancy(
+        discrepancy_id="d-unk",
+        claim_id="c-2",
+        historical_source="hist.json",
+        metric_label="delta AUROC",
+        hist_mean=0.0068,
+        hist_ci_low=0.0004,
+        hist_ci_high=0.0132,
+        recomp_mean=0.0068,
+        recomp_ci_low=0.0007,
+        recomp_ci_high=0.0129,
+    )
+    assert d_unk is not None
+    assert d_unk.status == "open"
+    assert "n_bootstrap=unknown" in d_unk.notes
+
+    # Finding 8: _extract_matched_arm_interval enforces arm/comparator identity and preserves None.
+    class _DummyArm:
+        arm_id = "full_perimeter"
+        vs_rot180 = None
+
+    assert _extract_matched_arm_interval(
+        {"full_perimeter": _DummyArm()},
+        arm_id="full_perimeter",
+        expected_arm_id="full_perimeter",
+        comparator_attr="vs_rot180",
+        expected_comparator="vs_rot180",
+    ) == (None, None, None)
+
+    with pytest.raises(ValueError, match="Candidate arm mismatch"):
+        _extract_matched_arm_interval(
+            {"full_perimeter": _DummyArm()},
+            arm_id="goes_plus_viirs_soft",
+            expected_arm_id="full_perimeter",
+            comparator_attr="vs_rot180",
+            expected_comparator="vs_rot180",
+        )
+    with pytest.raises(ValueError, match="Comparator mismatch"):
+        _extract_matched_arm_interval(
+            {"full_perimeter": _DummyArm()},
+            arm_id="full_perimeter",
+            expected_arm_id="full_perimeter",
+            comparator_attr="vs_uniform_collar",
+            expected_comparator="vs_rot180",
+        )

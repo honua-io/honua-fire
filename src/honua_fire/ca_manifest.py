@@ -33,6 +33,7 @@ from honua_fire.claims import (
     DiscrepancyRecord,
     build_claim_record,
     build_claims_document,
+    decision_kwargs_from_contract,
 )
 from honua_fire.contracts import (
     AvailabilityMode,
@@ -59,9 +60,9 @@ from honua_fire.metrics.typed_metrics import (
 )
 from honua_fire.reports import (
     _index_inventory_artifacts,
-    _is_synthetic_demo_bundle,
-    _path_matches_missing_archive,
+    _md_cell,
     _peek_bundle_comparison_id,
+    _validate_historical_bundle,
     compute_inventory_digest,
 )
 
@@ -153,10 +154,11 @@ class CaliforniaReconciliationManifest(BaseModel):
             else:
                 level_cell = "—"
             lines.append(
-                f"| {row.study_id} | `{row.comparison_id}` | `{row.candidate}` | `{row.comparator}` "
-                f"| `{row.protocol}` | `{row.cutoff}` | {level_cell} "
-                f"| `{row.status}` | `{row.claim_state}` | {f'`{row.bundle_name}`' if row.bundle_name else '—'} "
-                f"| {row.blocking_reason or '—'} |"
+                f"| {_md_cell(row.study_id)} | `{_md_cell(row.comparison_id)}` | `{_md_cell(row.candidate)}` "
+                f"| `{_md_cell(row.comparator)}` | `{_md_cell(row.protocol)}` | `{_md_cell(row.cutoff)}` "
+                f"| {_md_cell(level_cell)} | `{_md_cell(row.status)}` | `{_md_cell(row.claim_state)}` "
+                f"| {f'`{_md_cell(row.bundle_name)}`' if row.bundle_name else '—'} "
+                f"| {_md_cell(row.blocking_reason or '—')} |"
             )
         lines.append("")
         return "\n".join(lines)
@@ -212,15 +214,20 @@ def _historical_parity_discrepancy(
     recomp_mean: float,
     recomp_ci_low: float,
     recomp_ci_high: float,
+    n_bootstrap: int | None = None,
+    seed: int | None = None,
     tol: float = HISTORICAL_PARITY_SHIFT_TOL,
 ) -> DiscrepancyRecord | None:
-    """Emit a DiscrepancyRecord whenever recomputed point estimate or 95% CI shifts by > tol."""
+    """Emit an open DiscrepancyRecord whenever recomputed point estimate or 95% CI shifts by > tol."""
     d_mean = abs(float(recomp_mean) - float(hist_mean))
     d_lo = abs(float(recomp_ci_low) - float(hist_ci_low))
     d_hi = abs(float(recomp_ci_high) - float(hist_ci_high))
     if max(d_mean, d_lo, d_hi) <= tol:
         return None
     point_shifted = d_mean > tol
+    seed_str = str(seed) if seed is not None else "unknown"
+    draws_str = str(n_bootstrap) if n_bootstrap is not None else "unknown"
+    boot_meta = f"honua-fire rerun settings: seed={seed_str}, n_bootstrap={draws_str}"
     return DiscrepancyRecord(
         discrepancy_id=discrepancy_id,
         claim_id=claim_id,
@@ -235,14 +242,15 @@ def _historical_parity_discrepancy(
         first_divergent_stage=(
             "point_estimate_recomputation" if point_shifted else "paired_cluster_bootstrap_ci"
         ),
-        status="open" if point_shifted else "explained",
+        status="open",
         notes=(
-            "Recomputed point estimate diverged by >1e-4 from archived Wave-5 report."
+            f"Recomputed point estimate diverged by >{tol:g} from archived report ({boot_meta}); "
+            "unexplained — requires controlled rerun with recorded historical settings."
             if point_shifted
             else (
-                "Point estimate matches archived Wave-5 report within 1e-4; 95% CI bound shift "
-                "exceeding 1e-4 reflects bootstrap resampling PRNG/iteration differences vs "
-                "honua-fire locked seed=20261213 (n_bootstrap=2000)."
+                f"Point estimate matches archived report within {tol:g}, but 95% CI endpoint shift "
+                f"exceeds {tol:g} ({boot_meta}; historical bootstrap settings unverified); "
+                "unexplained — requires controlled rerun with recorded historical bootstrap settings."
             )
         ),
     )
@@ -358,6 +366,362 @@ def _extract_e4_historical_arm4_vs_arm1(note_text: str) -> tuple[float, float, f
 # ---------------------------------------------------------------------------
 
 
+def _package_e1_retro_arm(
+    *,
+    archive_root: Path,
+    out_dir: Path,
+    report: Any,
+    planned_comp: dict[str, Any],
+    comp_id: str,
+    cohort_name: str,
+    cand_arm: str,
+    comp_arm: str,
+    frame: pd.DataFrame,
+    rel_inputs: tuple[str, ...],
+    checks: list[CheckResult],
+    req_map: dict[str, CheckStatus],
+    e1_hist_results: dict[str, Any],
+    inventory_digest: str,
+    ts: str,
+) -> dict[str, Any]:
+    """Package a single E1 retrospective clear-scene arm into an L2 .firebundle."""
+    from honua_fire.studies.e1_triage import E1_RETROSPECTIVE_MME_BASIS
+
+    comp_res = report.get_comparator(
+        cohort=cohort_name,
+        regime="retrospective_clear_scene",
+        candidate_arm=cand_arm,
+        comparator_arm=comp_arm,
+    )
+    contract = comp_res.contract.model_copy(
+        update={
+            "study_id": "E1",
+            "decision": comp_res.contract.decision.model_copy(
+                update={"comparator_id": str(planned_comp["comparator"])}
+            ),
+        }
+    )
+    aligned = pd.DataFrame(
+        {
+            "unit_id": frame["fire_key"].astype(str),
+            "cluster_id": frame["fire_key"].astype(str),
+            "candidate_value": frame[f"{cand_arm}_auc"].to_numpy(dtype=np.float64),
+            "baseline_value": frame[f"{comp_arm}_auc"].to_numpy(dtype=np.float64),
+        }
+    )
+    pb = comp_res.bootstrap
+    assert pb is not None
+    run_id = f"e1-hist-{comp_id.lower().replace('.', '-')}"
+    mme = float(contract.decision.minimum_meaningful_effect)
+    extra_lims: list[str] = [
+        "Retrospective clear-scene imagery has unknown operational acquisition timing; do not interpret as causal operational lead-time performance.",
+    ]
+    if mme > 0.0:
+        extra_lims.append(
+            f"Minimum meaningful effect threshold of +{mme:.4f} AUROC is a {E1_RETROSPECTIVE_MME_BASIS}."
+        )
+    if (
+        pb.oriented_ci_low is not None
+        and pb.oriented_effect is not None
+        and pb.oriented_ci_low > 0.0
+        and mme > 0.0
+        and pb.oriented_ci_low <= mme
+    ):
+        extra_lims.append(
+            f"Directional positivity observed (95% CI lower bound {pb.oriented_ci_low:+.4f} > 0, "
+            f"point estimate {pb.oriented_effect:+.4f} AUROC), but the interval does not clear the "
+            f"retrospective sensitivity threshold of +{mme:.4f} AUROC ({E1_RETROSPECTIVE_MME_BASIS})."
+        )
+    claim = build_claim_record(
+        claim_id=comp_res.claim.claim_id,
+        run_id=run_id,
+        study_id="E1",
+        contract_digest=contract.sha256(),
+        evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+        study_status=StudyStatus.EXPLORATORY,
+        availability_mode=contract.time_and_geography.availability_mode,
+        candidate_name=cand_arm,
+        baseline_name=comp_arm,
+        metric_name="mean_incident_auroc",
+        metric_units="auroc",
+        required_checks=req_map,
+        has_observed_truth=True,
+        oriented_effect=pb.oriented_effect,
+        ci_low=pb.oriented_ci_low,
+        ci_high=pb.oriented_ci_high,
+        n_independent_units=pb.n_valid_clusters,
+        extra_limitations=tuple(extra_lims),
+        **decision_kwargs_from_contract(contract),
+    )
+    retro_discrepancies: list[DiscrepancyRecord] = []
+    hist_vals = _extract_e1_historical_retro_contrast(
+        e1_hist_results,
+        cohort_name=cohort_name,
+        cand_arm=cand_arm,
+        comp_arm=comp_arm,
+    )
+    if (
+        hist_vals is not None
+        and pb.oriented_effect is not None
+        and pb.oriented_ci_low is not None
+        and pb.oriented_ci_high is not None
+    ):
+        disc = _historical_parity_discrepancy(
+            discrepancy_id=f"{comp_id.lower().replace('.', '-')}-hist-parity",
+            claim_id=claim.claim_id,
+            historical_source="w5_decisive_tests/damage_39fire_forward/results.json & damage_39fire_forward_report.md",
+            metric_label="paired mean AUROC diff",
+            hist_mean=hist_vals[0],
+            hist_ci_low=hist_vals[1],
+            hist_ci_high=hist_vals[2],
+            recomp_mean=pb.oriented_effect,
+            recomp_ci_low=pb.oriented_ci_low,
+            recomp_ci_high=pb.oriented_ci_high,
+            n_bootstrap=pb.n_bootstrap,
+            seed=pb.seed,
+        )
+        if disc is not None:
+            retro_discrepancies.append(disc)
+    claims_doc = build_claims_document(
+        run_id=run_id,
+        study_id="E1",
+        contract_digest=contract.sha256(),
+        evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+        claims=[claim],
+        discrepancies=retro_discrepancies,
+    )
+    bundle_path = out_dir / f"{comp_id.lower().replace('.', '_')}.firebundle"
+    missing_arts: dict[str, str] = {
+        "clay_v1_5_weights_and_raw_s2": "Clay v1.5 weights and raw Sentinel-2 rasters omitted; L4 replay unavailable."
+    }
+    if comp_arm == "legacy_320m_clay":
+        missing_arts["legacy_320m_clay_vectors"] = (
+            "Legacy 320 m Clay feature vectors omitted; capped at L2_METRIC_REPLAY over archived predictions."
+        )
+    create_firebundle(
+        bundle_path,
+        contract=contract,
+        run_id=run_id,
+        comparison_id=comp_id,
+        adapter_id="tabular_archived_predictions_l2",
+        adapter_stages=("score", "decide"),
+        omitted_stages=("fit", "calibrate", "predict"),
+        evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+        folds={
+            "cohort": cohort_name,
+            "protocol": str(planned_comp["protocol"]),
+            "n_fires": int(comp_res.n_fires),
+            "excluded_from_forward": dict(report.reconciliation.excluded_from_forward),
+        },
+        metrics={
+            "paired_bootstrap": pb.model_dump(mode="json"),
+            "candidate_mean_auroc": comp_res.candidate_mean_auroc,
+            "comparator_mean_auroc": comp_res.comparator_mean_auroc,
+            "mean_paired_auroc_diff": comp_res.mean_paired_auroc_diff,
+            "additional_destroyed_in_budget": comp_res.additional_destroyed_in_budget,
+            "candidate_destroyed_found": comp_res.candidate_destroyed_found,
+            "comparator_destroyed_found": comp_res.comparator_destroyed_found,
+            "wins": comp_res.wins,
+            "losses": comp_res.losses,
+            "ties": comp_res.ties,
+            "minimum_meaningful_effect": mme,
+            "minimum_meaningful_effect_basis": E1_RETROSPECTIVE_MME_BASIS if mme > 0.0 else "directional_zero",
+            "directional_ci_low_gt_zero": bool(
+                pb.oriented_ci_low is not None and pb.oriented_ci_low > 0.0
+            ),
+            "coverage_summary": (
+                f"n_fires={comp_res.n_fires} | delta_auroc={comp_res.mean_paired_auroc_diff:+.4f} "
+                f"| extra_destroyed_top20={comp_res.additional_destroyed_in_budget:+.1f}"
+            ),
+        },
+        checks=checks,
+        claims_doc=claims_doc,
+        aligned_rows=aligned,
+        seeds={"bootstrap": contract.inference.seed},
+        input_digests=_collect_archive_hashes(archive_root, rel_inputs),
+        missing_artifacts=missing_arts,
+        is_synthetic_demo=False,
+        inventory_digest=inventory_digest,
+        replay_scope="archived_predictions_l2_metric_replay",
+        created_utc=ts,
+    )
+    return {
+        "study_id": "E1",
+        "comparison_id": comp_id,
+        "bundle": bundle_path.name,
+        "bundle_path": bundle_path,
+        "evidence_level": EvidenceLevel.L2_METRIC_REPLAY.value,
+        "claim_state": claim.state.value,
+        "contract_digest": contract.sha256(),
+    }
+
+
+def _package_e1_causal_arm(
+    *,
+    archive_root: Path,
+    out_dir: Path,
+    report: Any,
+    planned_comp: dict[str, Any],
+    day: int,
+    checks: list[CheckResult],
+    req_map: dict[str, CheckStatus],
+    e1_causal_hist_results: dict[str, Any],
+    inventory_digest: str,
+    ts: str,
+) -> dict[str, Any]:
+    """Package a single E1 causal Day +N tabular arm into an L2 .firebundle."""
+    comp_id = f"E1.causal.day{day}.clay4x_vs_spectral_linear"
+    comp_res = report.get_comparator(
+        cohort="forward_n38",
+        regime=f"causal_day_{day}",
+        candidate_arm="clay_4x_plus_spectral_py",
+        comparator_arm="spectral_linear_py",
+    )
+    day_rel = f"w5_decisive_tests/damage_39fire_forward/data/causal39_forward_day{day}.csv"
+    day_df = pd.read_csv(archive_root / day_rel)
+    sub = day_df[day_df["year"].astype(int) > 2018].copy()
+    sub = sub.assign(
+        fire_key=sub["case"].astype(str) + " (" + sub["year"].astype(str) + ") [" + sub["group"].astype(str) + "]"
+    ).sort_values("fire_key").reset_index(drop=True)
+
+    contract = comp_res.contract.model_copy(
+        update={
+            "study_id": "E1",
+            "decision": comp_res.contract.decision.model_copy(
+                update={"comparator_id": str(planned_comp["comparator"])}
+            ),
+        }
+    )
+    aligned = pd.DataFrame(
+        {
+            "unit_id": sub["fire_key"].astype(str),
+            "cluster_id": sub["fire_key"].astype(str),
+            "candidate_value": sub["auc_clay_4x_plus_spectral_py"].to_numpy(dtype=np.float64),
+            "baseline_value": sub["auc_spectral_linear_py"].to_numpy(dtype=np.float64),
+        }
+    )
+    pb = comp_res.bootstrap
+    assert pb is not None
+    run_id = f"e1-hist-causal-day{day}-clay4x-vs-spectral-linear"
+    claim = build_claim_record(
+        claim_id=comp_res.claim.claim_id,
+        run_id=run_id,
+        study_id="E1",
+        contract_digest=contract.sha256(),
+        evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+        study_status=StudyStatus.EXPLORATORY,
+        availability_mode=contract.time_and_geography.availability_mode,
+        candidate_name="clay_4x_plus_spectral_py",
+        baseline_name="spectral_linear_py",
+        metric_name=f"causal_day{day}_mean_incident_auroc",
+        metric_units="auroc",
+        required_checks=req_map,
+        has_observed_truth=True,
+        oriented_effect=pb.oriented_effect,
+        ci_low=pb.oriented_ci_low,
+        ci_high=pb.oriented_ci_high,
+        n_independent_units=pb.n_valid_clusters,
+        extra_limitations=(
+            f"Operational causal Day +{day} fixed-count Top-100 ranking kept strictly separate from retrospective top-20% arms.",
+        ),
+        **decision_kwargs_from_contract(contract),
+    )
+    causal_discrepancies: list[DiscrepancyRecord] = []
+    hist_causal = _extract_e1_historical_causal_contrast(
+        e1_causal_hist_results,
+        day=day,
+        cand_arm="clay_4x_plus_spectral_py",
+        comp_arm="spectral_linear_py",
+    )
+    if (
+        hist_causal is not None
+        and pb.oriented_effect is not None
+        and pb.oriented_ci_low is not None
+        and pb.oriented_ci_high is not None
+    ):
+        disc = _historical_parity_discrepancy(
+            discrepancy_id=f"{comp_id.lower().replace('.', '-')}-hist-parity",
+            claim_id=claim.claim_id,
+            historical_source="w5_decisive_tests/damage_39fire_forward/data/causal39_forward_results.json & damage_39fire_forward_report.md",
+            metric_label=f"causal Day +{day} paired mean AUROC diff",
+            hist_mean=hist_causal[0],
+            hist_ci_low=hist_causal[1],
+            hist_ci_high=hist_causal[2],
+            recomp_mean=pb.oriented_effect,
+            recomp_ci_low=pb.oriented_ci_low,
+            recomp_ci_high=pb.oriented_ci_high,
+            n_bootstrap=pb.n_bootstrap,
+            seed=pb.seed,
+        )
+        if disc is not None:
+            causal_discrepancies.append(disc)
+    claims_doc = build_claims_document(
+        run_id=run_id,
+        study_id="E1",
+        contract_digest=contract.sha256(),
+        evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+        claims=[claim],
+        discrepancies=causal_discrepancies,
+    )
+    rel_inputs = (
+        day_rel,
+        "w5_decisive_tests/damage_39fire_forward/data/causal39_forward_results.json",
+        "w4_causal39_and_prithvi/data/part1b_causal39_predictions.parquet",
+    )
+    bundle_path = out_dir / f"e1_causal_day{day}_clay4x_vs_spectral_linear.firebundle"
+    create_firebundle(
+        bundle_path,
+        contract=contract,
+        run_id=run_id,
+        comparison_id=comp_id,
+        adapter_id="tabular_archived_predictions_l2",
+        adapter_stages=("score", "decide"),
+        omitted_stages=("fit", "calibrate", "predict"),
+        evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+        folds={
+            "cohort": "forward_n38",
+            "protocol": str(planned_comp["protocol"]),
+            "cutoff": f"day+{day}",
+            "n_fires": int(comp_res.n_fires),
+        },
+        metrics={
+            "paired_bootstrap": pb.model_dump(mode="json"),
+            "candidate_mean_auroc": comp_res.candidate_mean_auroc,
+            "comparator_mean_auroc": comp_res.comparator_mean_auroc,
+            "mean_paired_auroc_diff": comp_res.mean_paired_auroc_diff,
+            "additional_destroyed_in_budget_top100": comp_res.additional_destroyed_in_budget,
+            "wins": comp_res.wins,
+            "losses": comp_res.losses,
+            "ties": comp_res.ties,
+            "coverage_summary": (
+                f"day+{day} | n_fires={comp_res.n_fires} | delta_auroc={comp_res.mean_paired_auroc_diff:+.4f} "
+                f"| extra_destroyed_top100={comp_res.additional_destroyed_in_budget:+.1f}"
+            ),
+        },
+        checks=checks,
+        claims_doc=claims_doc,
+        aligned_rows=aligned,
+        seeds={"bootstrap": contract.inference.seed},
+        input_digests=_collect_archive_hashes(archive_root, rel_inputs),
+        missing_artifacts={
+            "clay_v1_5_weights_and_raw_s2": "Clay v1.5 weights and raw Sentinel-2 rasters omitted; archived causal metrics replayed at L2."
+        },
+        is_synthetic_demo=False,
+        inventory_digest=inventory_digest,
+        replay_scope="archived_predictions_l2_metric_replay",
+        created_utc=ts,
+    )
+    return {
+        "study_id": "E1",
+        "comparison_id": comp_id,
+        "bundle": bundle_path.name,
+        "bundle_path": bundle_path,
+        "evidence_level": EvidenceLevel.L2_METRIC_REPLAY.value,
+        "claim_state": claim.state.value,
+        "contract_digest": contract.sha256(),
+    }
+
+
 def package_e1_bundles(
     archive_root: Path,
     out_dir: Path,
@@ -390,389 +754,60 @@ def package_e1_bundles(
         else {}
     )
 
-    emitted: list[dict[str, Any]] = []
-
+    base_inputs = (
+        "w5_decisive_tests/damage_39fire_forward/data/per_fire_forward_n38.csv",
+        "w5_decisive_tests/damage_39fire_forward/data/predictions_forward_n38.parquet",
+        "w5_decisive_tests/damage_39fire_forward/results.json",
+    )
+    legacy_inputs = (
+        *base_inputs[:2],
+        "w5_decisive_tests/damage_39fire_forward/data/s3_legacy_prior_scores.parquet",
+        base_inputs[2],
+    )
     retro_specs: tuple[tuple[str, str, str, str, pd.DataFrame, tuple[str, ...]], ...] = (
-        (
-            "E1.retro.n38.clay4x_vs_legacy320m",
-            "forward_n38",
-            "clay_4x_plus_spectral",
-            "legacy_320m_clay",
-            pf38,
-            (
-                "w5_decisive_tests/damage_39fire_forward/data/per_fire_forward_n38.csv",
-                "w5_decisive_tests/damage_39fire_forward/data/predictions_forward_n38.parquet",
-                "w5_decisive_tests/damage_39fire_forward/data/s3_legacy_prior_scores.parquet",
-                "w5_decisive_tests/damage_39fire_forward/results.json",
-            ),
-        ),
-        (
-            "E1.retro.n38.clay4x_vs_legacy_terrain",
-            "forward_n38",
-            "clay_4x_plus_spectral",
-            "legacy_terrain_no_clay",
-            pf38,
-            (
-                "w5_decisive_tests/damage_39fire_forward/data/per_fire_forward_n38.csv",
-                "w5_decisive_tests/damage_39fire_forward/data/predictions_forward_n38.parquet",
-                "w5_decisive_tests/damage_39fire_forward/data/s3_legacy_prior_scores.parquet",
-                "w5_decisive_tests/damage_39fire_forward/results.json",
-            ),
-        ),
-        (
-            "E1.retro.n38.clay4x_vs_hgbc7",
-            "forward_n38",
-            "clay_4x_plus_spectral",
-            "hgbc_boa_7band",
-            pf38,
-            (
-                "w5_decisive_tests/damage_39fire_forward/data/per_fire_forward_n38.csv",
-                "w5_decisive_tests/damage_39fire_forward/data/predictions_forward_n38.parquet",
-                "w5_decisive_tests/damage_39fire_forward/results.json",
-            ),
-        ),
-        (
-            "E1.retro.n24_2021_2025.clay4x_vs_hgbc7",
-            "forward_2021_2025_n24",
-            "clay_4x_plus_spectral",
-            "hgbc_boa_7band",
-            pf24,
-            (
-                "w5_decisive_tests/damage_39fire_forward/data/per_fire_forward_n38.csv",
-                "w5_decisive_tests/damage_39fire_forward/data/predictions_forward_n38.parquet",
-                "w5_decisive_tests/damage_39fire_forward/results.json",
-            ),
-        ),
+        ("E1.retro.n38.clay4x_vs_legacy320m", "forward_n38", "clay_4x_plus_spectral", "legacy_320m_clay", pf38, legacy_inputs),
+        ("E1.retro.n38.clay4x_vs_legacy_terrain", "forward_n38", "clay_4x_plus_spectral", "legacy_terrain_no_clay", pf38, legacy_inputs),
+        ("E1.retro.n38.clay4x_vs_hgbc7", "forward_n38", "clay_4x_plus_spectral", "hgbc_boa_7band", pf38, base_inputs),
+        ("E1.retro.n24_2021_2025.clay4x_vs_hgbc7", "forward_2021_2025_n24", "clay_4x_plus_spectral", "hgbc_boa_7band", pf24, base_inputs),
     )
 
     checks = list(report.check_results)
     req_map = _required_checks_map(checks)
-
-    for comp_id, cohort_name, cand_arm, comp_arm, frame, rel_inputs in retro_specs:
-        comp_res = report.get_comparator(
-            cohort=cohort_name,
-            regime="retrospective_clear_scene",
-            candidate_arm=cand_arm,
-            comparator_arm=comp_arm,
-        )
-        planned_comp = planned[comp_id][1]
-        contract = comp_res.contract.model_copy(
-            update={
-                "study_id": "E1",
-                "decision": comp_res.contract.decision.model_copy(
-                    update={"comparator_id": str(planned_comp["comparator"])}
-                ),
-            }
-        )
-        aligned = pd.DataFrame(
-            {
-                "unit_id": frame["fire_key"].astype(str),
-                "cluster_id": frame["fire_key"].astype(str),
-                "candidate_value": frame[f"{cand_arm}_auc"].to_numpy(dtype=np.float64),
-                "baseline_value": frame[f"{comp_arm}_auc"].to_numpy(dtype=np.float64),
-            }
-        )
-        pb = comp_res.bootstrap
-        assert pb is not None
-        run_id = f"e1-hist-{comp_id.lower().replace('.', '-')}"
-        mme = float(contract.decision.minimum_meaningful_effect)
-        extra_lims: list[str] = [
-            "Retrospective clear-scene imagery has unknown operational acquisition timing; do not interpret as causal operational lead-time performance.",
-        ]
-        if (
-            pb.oriented_ci_low is not None
-            and pb.oriented_effect is not None
-            and pb.oriented_ci_low > 0.0
-            and mme > 0.0
-            and pb.oriented_ci_low <= mme
-        ):
-            extra_lims.append(
-                f"Directional positivity observed (95% CI lower bound {pb.oriented_ci_low:+.4f} > 0, "
-                f"point estimate {pb.oriented_effect:+.4f} AUROC), but the interval does not clear the "
-                f"prespecified practical minimum meaningful effect of +{mme:.4f} AUROC (1 percentage point)."
-            )
-        claim = build_claim_record(
-            claim_id=comp_res.claim.claim_id,
-            run_id=run_id,
-            study_id="E1",
-            contract_digest=contract.sha256(),
-            evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
-            study_status=StudyStatus.EXPLORATORY,
-            availability_mode=contract.time_and_geography.availability_mode,
-            candidate_name=cand_arm,
-            baseline_name=comp_arm,
-            metric_name="mean_incident_auroc",
-            metric_units="auroc",
-            required_checks=req_map,
-            has_observed_truth=True,
-            oriented_effect=pb.oriented_effect,
-            ci_low=pb.oriented_ci_low,
-            ci_high=pb.oriented_ci_high,
-            primary_rule="directional",
-            decision_threshold=mme,
-            n_independent_units=pb.n_valid_clusters,
-            min_independent_units=contract.inference.minimum_independent_units,
-            extra_limitations=tuple(extra_lims),
-        )
-        retro_discrepancies: list[DiscrepancyRecord] = []
-        hist_vals = _extract_e1_historical_retro_contrast(
-            e1_hist_results,
+    emitted = [
+        _package_e1_retro_arm(
+            archive_root=archive_root,
+            out_dir=out_dir,
+            report=report,
+            planned_comp=planned[comp_id][1],
+            comp_id=comp_id,
             cohort_name=cohort_name,
             cand_arm=cand_arm,
             comp_arm=comp_arm,
-        )
-        if (
-            hist_vals is not None
-            and pb.oriented_effect is not None
-            and pb.oriented_ci_low is not None
-            and pb.oriented_ci_high is not None
-        ):
-            disc = _historical_parity_discrepancy(
-                discrepancy_id=f"{comp_id.lower().replace('.', '-')}-hist-parity",
-                claim_id=claim.claim_id,
-                historical_source="w5_decisive_tests/damage_39fire_forward/results.json & damage_39fire_forward_report.md",
-                metric_label="paired mean AUROC diff",
-                hist_mean=hist_vals[0],
-                hist_ci_low=hist_vals[1],
-                hist_ci_high=hist_vals[2],
-                recomp_mean=pb.oriented_effect,
-                recomp_ci_low=pb.oriented_ci_low,
-                recomp_ci_high=pb.oriented_ci_high,
-            )
-            if disc is not None:
-                retro_discrepancies.append(disc)
-        claims_doc = build_claims_document(
-            run_id=run_id,
-            study_id="E1",
-            contract_digest=contract.sha256(),
-            evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
-            claims=[claim],
-            discrepancies=retro_discrepancies,
-        )
-        slug = comp_id.lower().replace(".", "_")
-        bundle_path = out_dir / f"{slug}.firebundle"
-        input_digests = _collect_archive_hashes(archive_root, rel_inputs)
-        missing_arts: dict[str, str] = {
-            "clay_v1_5_weights_and_raw_s2": "Clay v1.5 weights and raw Sentinel-2 rasters omitted; L4 replay unavailable."
-        }
-        if comp_arm == "legacy_320m_clay":
-            missing_arts["legacy_320m_clay_vectors"] = (
-                "Legacy 320 m Clay feature vectors omitted; capped at L2_METRIC_REPLAY over archived predictions."
-            )
-        create_firebundle(
-            bundle_path,
-            contract=contract,
-            run_id=run_id,
-            comparison_id=comp_id,
-            adapter_id="tabular_archived_predictions_l2",
-            adapter_stages=("score", "decide"),
-            omitted_stages=("fit", "calibrate", "predict"),
-            evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
-            folds={
-                "cohort": cohort_name,
-                "protocol": str(planned_comp["protocol"]),
-                "n_fires": int(comp_res.n_fires),
-                "excluded_from_forward": dict(report.reconciliation.excluded_from_forward),
-            },
-            metrics={
-                "paired_bootstrap": pb.model_dump(mode="json"),
-                "candidate_mean_auroc": comp_res.candidate_mean_auroc,
-                "comparator_mean_auroc": comp_res.comparator_mean_auroc,
-                "mean_paired_auroc_diff": comp_res.mean_paired_auroc_diff,
-                "additional_destroyed_in_budget": comp_res.additional_destroyed_in_budget,
-                "candidate_destroyed_found": comp_res.candidate_destroyed_found,
-                "comparator_destroyed_found": comp_res.comparator_destroyed_found,
-                "wins": comp_res.wins,
-                "losses": comp_res.losses,
-                "ties": comp_res.ties,
-                "minimum_meaningful_effect": mme,
-                "directional_ci_low_gt_zero": bool(
-                    pb.oriented_ci_low is not None and pb.oriented_ci_low > 0.0
-                ),
-                "coverage_summary": (
-                    f"n_fires={comp_res.n_fires} | delta_auroc={comp_res.mean_paired_auroc_diff:+.4f} "
-                    f"| extra_destroyed_top20={comp_res.additional_destroyed_in_budget:+.1f}"
-                ),
-            },
+            frame=frame,
+            rel_inputs=rel_inputs,
             checks=checks,
-            claims_doc=claims_doc,
-            aligned_rows=aligned,
-            seeds={"bootstrap": contract.inference.seed},
-            input_digests=input_digests,
-            missing_artifacts=missing_arts,
-            is_synthetic_demo=False,
+            req_map=req_map,
+            e1_hist_results=e1_hist_results,
             inventory_digest=inventory_digest,
-            replay_scope="archived_predictions_l2_metric_replay",
-            created_utc=ts,
+            ts=ts,
         )
-        emitted.append(
-            {
-                "study_id": "E1",
-                "comparison_id": comp_id,
-                "bundle": bundle_path.name,
-                "bundle_path": bundle_path,
-                "evidence_level": EvidenceLevel.L2_METRIC_REPLAY.value,
-                "claim_state": claim.state.value,
-                "contract_digest": contract.sha256(),
-            }
-        )
-
-    # 4 causal Day +3/+7/+14/+30 tabular arms (E1.causal.day*.clay4x_vs_spectral_linear)
-    for day in (3, 7, 14, 30):
-        comp_id = f"E1.causal.day{day}.clay4x_vs_spectral_linear"
-        planned_comp = planned[comp_id][1]
-        comp_res = report.get_comparator(
-            cohort="forward_n38",
-            regime=f"causal_day_{day}",
-            candidate_arm="clay_4x_plus_spectral_py",
-            comparator_arm="spectral_linear_py",
-        )
-        day_rel = f"w5_decisive_tests/damage_39fire_forward/data/causal39_forward_day{day}.csv"
-        day_df = pd.read_csv(archive_root / day_rel)
-        sub = day_df[day_df["year"].astype(int) > 2018].copy()
-        sub = sub.assign(
-            fire_key=sub["case"].astype(str) + " (" + sub["year"].astype(str) + ") [" + sub["group"].astype(str) + "]"
-        ).sort_values("fire_key").reset_index(drop=True)
-
-        contract = comp_res.contract.model_copy(
-            update={
-                "study_id": "E1",
-                "decision": comp_res.contract.decision.model_copy(
-                    update={"comparator_id": str(planned_comp["comparator"])}
-                ),
-            }
-        )
-        aligned = pd.DataFrame(
-            {
-                "unit_id": sub["fire_key"].astype(str),
-                "cluster_id": sub["fire_key"].astype(str),
-                "candidate_value": sub["auc_clay_4x_plus_spectral_py"].to_numpy(dtype=np.float64),
-                "baseline_value": sub["auc_spectral_linear_py"].to_numpy(dtype=np.float64),
-            }
-        )
-        pb = comp_res.bootstrap
-        assert pb is not None
-        run_id = f"e1-hist-causal-day{day}-clay4x-vs-spectral-linear"
-        claim = build_claim_record(
-            claim_id=comp_res.claim.claim_id,
-            run_id=run_id,
-            study_id="E1",
-            contract_digest=contract.sha256(),
-            evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
-            study_status=StudyStatus.EXPLORATORY,
-            availability_mode=contract.time_and_geography.availability_mode,
-            candidate_name="clay_4x_plus_spectral_py",
-            baseline_name="spectral_linear_py",
-            metric_name=f"causal_day{day}_mean_incident_auroc",
-            metric_units="auroc",
-            required_checks=req_map,
-            has_observed_truth=True,
-            oriented_effect=pb.oriented_effect,
-            ci_low=pb.oriented_ci_low,
-            ci_high=pb.oriented_ci_high,
-            primary_rule="directional",
-            decision_threshold=0.0,
-            n_independent_units=pb.n_valid_clusters,
-            min_independent_units=contract.inference.minimum_independent_units,
-            extra_limitations=(
-                f"Operational causal Day +{day} fixed-count Top-100 ranking kept strictly separate from retrospective top-20% arms.",
-            ),
-        )
-        causal_discrepancies: list[DiscrepancyRecord] = []
-        hist_causal = _extract_e1_historical_causal_contrast(
-            e1_causal_hist_results,
+        for comp_id, cohort_name, cand_arm, comp_arm, frame, rel_inputs in retro_specs
+    ]
+    emitted.extend(
+        _package_e1_causal_arm(
+            archive_root=archive_root,
+            out_dir=out_dir,
+            report=report,
+            planned_comp=planned[f"E1.causal.day{day}.clay4x_vs_spectral_linear"][1],
             day=day,
-            cand_arm="clay_4x_plus_spectral_py",
-            comp_arm="spectral_linear_py",
-        )
-        if (
-            hist_causal is not None
-            and pb.oriented_effect is not None
-            and pb.oriented_ci_low is not None
-            and pb.oriented_ci_high is not None
-        ):
-            disc = _historical_parity_discrepancy(
-                discrepancy_id=f"{comp_id.lower().replace('.', '-')}-hist-parity",
-                claim_id=claim.claim_id,
-                historical_source="w5_decisive_tests/damage_39fire_forward/data/causal39_forward_results.json & damage_39fire_forward_report.md",
-                metric_label=f"causal Day +{day} paired mean AUROC diff",
-                hist_mean=hist_causal[0],
-                hist_ci_low=hist_causal[1],
-                hist_ci_high=hist_causal[2],
-                recomp_mean=pb.oriented_effect,
-                recomp_ci_low=pb.oriented_ci_low,
-                recomp_ci_high=pb.oriented_ci_high,
-            )
-            if disc is not None:
-                causal_discrepancies.append(disc)
-        claims_doc = build_claims_document(
-            run_id=run_id,
-            study_id="E1",
-            contract_digest=contract.sha256(),
-            evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
-            claims=[claim],
-            discrepancies=causal_discrepancies,
-        )
-        rel_inputs = (
-            day_rel,
-            "w5_decisive_tests/damage_39fire_forward/data/causal39_forward_results.json",
-            "w4_causal39_and_prithvi/data/part1b_causal39_predictions.parquet",
-        )
-        bundle_path = out_dir / f"e1_causal_day{day}_clay4x_vs_spectral_linear.firebundle"
-        create_firebundle(
-            bundle_path,
-            contract=contract,
-            run_id=run_id,
-            comparison_id=comp_id,
-            adapter_id="tabular_archived_predictions_l2",
-            adapter_stages=("score", "decide"),
-            omitted_stages=("fit", "calibrate", "predict"),
-            evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
-            folds={
-                "cohort": "forward_n38",
-                "protocol": str(planned_comp["protocol"]),
-                "cutoff": f"day+{day}",
-                "n_fires": int(comp_res.n_fires),
-            },
-            metrics={
-                "paired_bootstrap": pb.model_dump(mode="json"),
-                "candidate_mean_auroc": comp_res.candidate_mean_auroc,
-                "comparator_mean_auroc": comp_res.comparator_mean_auroc,
-                "mean_paired_auroc_diff": comp_res.mean_paired_auroc_diff,
-                "additional_destroyed_in_budget_top100": comp_res.additional_destroyed_in_budget,
-                "wins": comp_res.wins,
-                "losses": comp_res.losses,
-                "ties": comp_res.ties,
-                "coverage_summary": (
-                    f"day+{day} | n_fires={comp_res.n_fires} | delta_auroc={comp_res.mean_paired_auroc_diff:+.4f} "
-                    f"| extra_destroyed_top100={comp_res.additional_destroyed_in_budget:+.1f}"
-                ),
-            },
             checks=checks,
-            claims_doc=claims_doc,
-            aligned_rows=aligned,
-            seeds={"bootstrap": contract.inference.seed},
-            input_digests=_collect_archive_hashes(archive_root, rel_inputs),
-            missing_artifacts={
-                "clay_v1_5_weights_and_raw_s2": "Clay v1.5 weights and raw Sentinel-2 rasters omitted; archived causal metrics replayed at L2."
-            },
-            is_synthetic_demo=False,
+            req_map=req_map,
+            e1_causal_hist_results=e1_causal_hist_results,
             inventory_digest=inventory_digest,
-            replay_scope="archived_predictions_l2_metric_replay",
-            created_utc=ts,
+            ts=ts,
         )
-        emitted.append(
-            {
-                "study_id": "E1",
-                "comparison_id": comp_id,
-                "bundle": bundle_path.name,
-                "bundle_path": bundle_path,
-                "evidence_level": EvidenceLevel.L2_METRIC_REPLAY.value,
-                "claim_state": claim.state.value,
-                "contract_digest": contract.sha256(),
-            }
-        )
-
+        for day in (3, 7, 14, 30)
+    )
     return emitted
 
 
@@ -889,12 +924,14 @@ def package_e2_bundles(
         )
         p_cand = loeo_df[cand_col].to_numpy(dtype=np.float64)
         p_base = loeo_df[base_col].to_numpy(dtype=np.float64)
+        cand_vals = [_rmse(y_all[ep_arr == e], p_cand[ep_arr == e]) for e in ep_ids]
+        base_vals = [_rmse(y_all[ep_arr == e], p_base[ep_arr == e]) for e in ep_ids]
         aligned = pd.DataFrame(
             {
                 "unit_id": ep_ids,
                 "cluster_id": ep_ids,
-                "candidate_value": [float(_rmse(y_all[ep_arr == e], p_cand[ep_arr == e]) or np.nan) for e in ep_ids],
-                "baseline_value": [float(_rmse(y_all[ep_arr == e], p_base[ep_arr == e]) or np.nan) for e in ep_ids],
+                "candidate_value": [float(v) if v is not None else np.nan for v in cand_vals],
+                "baseline_value": [float(v) if v is not None else np.nan for v in base_vals],
             }
         )
         pb = comp_res.bootstrap
@@ -917,13 +954,11 @@ def package_e2_bundles(
             oriented_effect=pb.oriented_effect,
             ci_low=pb.oriented_ci_low,
             ci_high=pb.oriented_ci_high,
-            primary_rule="directional",
-            decision_threshold=0.0,
             n_independent_units=pb.n_valid_clusters,
-            min_independent_units=contract.inference.minimum_independent_units,
             extra_limitations=(
                 "Primary contract evaluates strictly causal HRRR f01 HGBR equal-episode RMSE; f00 analysis, Ridge, pooled, coastal subset, and PPEC1 sensitivity are recorded separately in metrics.json.",
             ),
+            **decision_kwargs_from_contract(contract),
         )
         proto_a_discrepancies: list[DiscrepancyRecord] = []
         hist_e2 = _extract_e2_historical_proto_a_contrast(e2_hist_results, comp_kind=comp_kind)
@@ -944,6 +979,8 @@ def package_e2_bundles(
                 recomp_mean=pb.native_diff,
                 recomp_ci_low=pb.native_ci_low,
                 recomp_ci_high=pb.native_ci_high,
+                n_bootstrap=pb.n_bootstrap,
+                seed=pb.seed,
             )
             if disc is not None:
                 proto_a_discrepancies.append(disc)
@@ -1073,13 +1110,11 @@ def package_e2_bundles(
             oriented_effect=comp_res.claim.oriented_effect,
             ci_low=comp_res.claim.ci_low,
             ci_high=comp_res.claim.ci_high,
-            primary_rule="directional",
-            decision_threshold=0.0,
             n_independent_units=comp_res.n_episodes,
-            min_independent_units=contract.inference.minimum_independent_units,
             extra_limitations=(
                 "Protocol B row-level predictions are not separately archived; results.json supports an L1_INTEGRITY attributed summary only (INSUFFICIENT_EVIDENCE for skill claims).",
             ),
+            **decision_kwargs_from_contract(contract),
         )
         discrepancies: list[DiscrepancyRecord] = []
         if comp_kind == "hourly_hrrr_vs_daily_gridmet" and report.protocol_b_audit.discrepancy_notes:
@@ -1269,10 +1304,9 @@ def package_e3_bundles(
             oriented_effect=desc_diff,
             ci_low=None,
             ci_high=None,
-            primary_rule="directional",
             n_independent_units=2,
-            min_independent_units=5,
             extra_limitations=tuple(report.caveats),
+            **decision_kwargs_from_contract(contract),
         )
         claims_doc = build_claims_document(
             run_id=run_id,
@@ -1453,11 +1487,9 @@ def package_e4_bundles(
         oriented_effect=pb.oriented_effect,
         ci_low=pb.oriented_ci_low,
         ci_high=pb.oriented_ci_high,
-        primary_rule="directional",
-        decision_threshold=0.0,
         n_independent_units=pb.n_valid_clusters,
-        min_independent_units=contract.inference.minimum_independent_units,
         extra_limitations=tuple(report.caveats),
+        **decision_kwargs_from_contract(contract),
     )
     e4_discrepancies: list[DiscrepancyRecord] = []
     e4_note_path = archive_root / "p3_prefire_gap" / "prefire_vulnerability_note.md"
@@ -1480,6 +1512,8 @@ def package_e4_bundles(
                 recomp_mean=pb.oriented_effect,
                 recomp_ci_low=pb.oriented_ci_low,
                 recomp_ci_high=pb.oriented_ci_high,
+                n_bootstrap=pb.n_bootstrap,
+                seed=pb.seed,
             )
             if disc is not None:
                 e4_discrepancies.append(disc)
@@ -1625,6 +1659,7 @@ def package_e5_historical_bundle(
         p_opt_col="arm_c_boa_viirs",
         p_uni_col="arm_d_unified",
         mode="pooled",
+        quantile_rule="historical_wave2_v1",
     )
     trace = clean_pipe(d, te_mask, {})
     te_df = d.loc[te_mask].copy()
@@ -1820,11 +1855,11 @@ def package_e5_historical_bundle(
             "single_incident_canary_only_does_not_establish_population_coverage",
         ],
         n_independent_units=1,
-        min_independent_units=5,
         extra_limitations=(
             "Partial historical replay scope (partial_fixed_upstream_scores): replays blind-spot cross-fit, 72nd-percentile gate selection, conformal calibration, and triage decisions over fixed archived Arm C/D scores; upstream Sentinel-2/SAR rasters and base models are omitted.",
             "Clean nested-LOFO invariance on 1 held-out incident (Mosquito CATNF 001371, 667 structures) verifies leakage elimination for the replayed calibration stages only and does not establish multi-incident conformal coverage guarantees.",
         ),
+        **decision_kwargs_from_contract(contract),
     )
 
     f_thr = faulty_canary.thresholds_changed.get("blindspot_gate_thr")
@@ -1941,6 +1976,46 @@ def package_e5_historical_bundle(
 # ---------------------------------------------------------------------------
 
 
+def _extract_matched_arm_interval(
+    arm_summaries: dict[str, Any],
+    *,
+    arm_id: str,
+    expected_arm_id: str,
+    comparator_attr: str,
+    expected_comparator: str,
+) -> tuple[float | None, float | None, float | None]:
+    """Attach a paired interval only after asserting exact candidate arm and comparator identity."""
+    if arm_id != expected_arm_id:
+        raise ValueError(
+            f"Candidate arm mismatch when attaching E6 interval: got {arm_id!r}, expected {expected_arm_id!r}."
+        )
+    if comparator_attr != expected_comparator:
+        raise ValueError(
+            f"Comparator mismatch when attaching E6 interval: got {comparator_attr!r}, expected {expected_comparator!r}."
+        )
+    arm = arm_summaries.get(arm_id)
+    if arm is None:
+        return None, None, None
+    if getattr(arm, "arm_id", arm_id) != expected_arm_id:
+        raise ValueError(
+            f"Arm summary identity mismatch: stored={getattr(arm, 'arm_id', None)!r}, expected={expected_arm_id!r}."
+        )
+    interval = getattr(arm, comparator_attr, None)
+    if interval is None:
+        return None, None, None
+    return interval.oriented_effect, interval.oriented_ci_low, interval.oriented_ci_high
+
+
+def _serialize_paired_interval(interval: Any | None) -> dict[str, float | None] | None:
+    if interval is None:
+        return None
+    return {
+        "oriented_effect": interval.oriented_effect,
+        "ci_low": interval.oriented_ci_low,
+        "ci_high": interval.oriented_ci_high,
+    }
+
+
 def package_e6_bundles(
     archive_root: Path | None,
     out_dir: Path,
@@ -1954,22 +2029,38 @@ def package_e6_bundles(
     from honua_fire.studies.e6_physics_and_spread import (
         CALIFORNIA_8FIRE_SLUGS,
         E6_REQUIRED_FILES,
+        build_e6_reference_contract,
         build_e6_spread_contract,
         run_e6_study,
     )
 
-    report = e6_report if e6_report is not None else run_e6_study(archive_root)
     planned = _inventory_planned_map(inventory)
     out_dir.mkdir(parents=True, exist_ok=True)
     ts = created_utc or datetime.now(UTC).isoformat()
     emitted: list[dict[str, Any]] = []
 
-    # 1. E6.reference.behave_and_rotation (L3_MODEL_REPLAY — runs offline even without archive_root!)
+    # 1. Freeze E6.reference.behave_and_rotation contract BEFORE scoring (Finding 3)!
     ref_comp_id = "E6.reference.behave_and_rotation"
     ref_planned = planned[ref_comp_id][1]
+    ref_contract = build_e6_reference_contract(comparator_id=str(ref_planned["comparator"]))
+    report = (
+        e6_report
+        if e6_report is not None
+        else run_e6_study(archive_root, reference_contract=ref_contract)
+    )
     ref_suite = report.reference_cases
+    if getattr(ref_suite, "reference_contract", None) is not None and e6_report is not None:
+        ref_contract = ref_suite.reference_contract.model_copy(
+            update={
+                "decision": ref_suite.reference_contract.decision.model_copy(
+                    update={"comparator_id": str(ref_planned["comparator"])}
+                )
+            }
+        )
     golden = ref_suite.clean.golden
     rotation = ref_suite.clean.rotation
+    finney_lb = ref_suite.finney_lb_check
+    held_out = ref_suite.held_out_diagnostics
     case_ids = tuple(c.case_id for c in golden.cases)
     rel_errs = [float(c.ros_rel_error) for c in golden.cases]
     zeros = [0.0 for _ in golden.cases]
@@ -1981,8 +2072,8 @@ def package_e6_bundles(
         metric_name="behave_ros_relative_error",
         units="relative_error",
         higher_is_better=False,
-        n_bootstrap=1000,
-        seed=20261213,
+        n_bootstrap=int(ref_contract.decision.thresholds.get("n_bootstrap", 1000)),
+        seed=int(ref_contract.inference.seed),
     )
     ref_aligned = pd.DataFrame(
         [
@@ -1997,89 +2088,26 @@ def package_e6_bundles(
             for c in golden.cases
         ]
     )
-    ref_truth_hash = sha256_canonical(
-        [
-            {
-                "case_id": c.case_id,
-                "expected_ros_mps": round(c.expected_ros_mps, 8),
-                "expected_flame_length_m": round(c.expected_flame_length_m, 8),
-            }
-            for c in golden.cases
-        ]
-    )
-    ref_contract = EvaluationContract(
-        contract_id="e6.reference.behave_golden_and_rotation.v1",
-        study_id="E6",
-        population=PopulationContract(
-            task="fire_spread_physics",
-            endpoint="behave_ros_and_4cardinal_rotation_symmetry",
-            label_version="usfs_anderson1982_int122_table_v1",
-            ordered_unit_ids=case_ids,
-            truth_hash=ref_truth_hash,
-            eligible_roster=case_ids,
-            exclusions={},
-            missing_data_rules="all_6_published_int122_fuel_models_evaluated",
-            coverage_policy="100pct_published_int122_reference_cases",
-        ),
-        time_and_geography=TimeAndGeographyContract(
-            scenario="independent_behave_golden_and_rotation_symmetry",
-            prediction_origin_per_unit="deterministic_physics_benchmark",
-            cutoff="deterministic_physics_benchmark",
-            horizon="static_point_and_360s_symmetric_grid",
-            product_vintage="pyrothermel_usfs_behave_cpp_and_2d_upwind",
-            availability_mode=AvailabilityMode.ARCHIVE_VERIFIED,
-            folds="6_published_anderson1982_int122_models_plus_4cardinal_rotations",
-            incident_groups=case_ids,
-            spatial_buffers="synthetic_symmetric_51x51_grid",
-        ),
-        decision=DecisionContract(
-            comparator_id=str(ref_planned["comparator"]),
-            comparator_version="anderson1982_int122_8pct_dead_100pct_live_5mph",
-            operating_budget="published_int122_table_per_case_tolerance_and_15pct_mean_margin",
-            tie_rule="deterministic_case_id_order",
-            thresholds={
-                "max_case_ros_rel_tol": 0.22,
-                "max_case_flame_length_rel_tol": 0.08,
-                "mean_ros_equivalence_margin": 0.15,
-                "min_rotation_iou": 1.0,
-            },
-            minimum_meaningful_effect=0.0,
-        ),
-        inference=InferenceContract(
-            metric_version="behave_ros_relative_error",
-            units="relative_error",
-            direction=MetricDirection.LOWER_IS_BETTER,
-            weights="equal_case",
-            aggregation="equal_case_mean",
-            resampling_unit="fuel_model_case",
-            seed=20261213,
-            interval_method="paired_cluster_bootstrap",
-            test_family="equivalence",
-            equivalence_margin=0.15,
-            minimum_independent_units=5,
-        ),
-        validity=ValidityContract(
-            required_checks=(
-                "g1_inputs_units_and_rights",
-                "g2_physics_behave_golden",
-                "g2_physics_wind_rotation_symmetry",
-                "g5_comparison_orthogonal_fault_detection",
-            ),
-            required_evidence_level=EvidenceLevel.L3_MODEL_REPLAY,
-            study_status=StudyStatus.EXPLORATORY,
-        ),
-        candidate_features={"implementation": "pyrothermel_and_2d_upwind_stencil"},
-    )
+    ref_truth_hash = ref_contract.population.truth_hash
     ref_checks = [
         CheckResult(
             check_id="g1_inputs_units_and_rights",
             family=CheckFamily.G1_INPUTS,
             status=CheckStatus.PASS,
             severity=CheckSeverity.REQUIRED,
-            reason="Explicit pint SI/USFS unit conversions verified over 6 published USDA FS Anderson (1982, GTR INT-122) fuel models at 5 mi/h midflame wind, 8% dead, 100% live moisture.",
+            reason=(
+                "Explicit pint SI/USFS unit conversions verified over six selected USDA FS "
+                "Anderson (1982, GTR INT-122) fuel models (exploratory regression check) "
+                "at 5 mi/h midflame wind, 8% dead, 100% live moisture."
+            ),
         ),
         golden.to_check_result("g2_physics_behave_golden"),
+        finney_lb.to_check_result("g2_physics_finney_eq13_lb"),
         rotation.to_check_result("g2_physics_wind_rotation_symmetry"),
+        held_out.to_check_result(
+            "g2_physics_held_out_fm7_diagnostic",
+            severity=CheckSeverity.DIAGNOSTIC,
+        ),
         CheckResult(
             check_id="g5_comparison_orthogonal_fault_detection",
             family=CheckFamily.G5_COMPARISON,
@@ -2109,11 +2137,9 @@ def package_e6_bundles(
         oriented_effect=pb_ref.oriented_effect,
         ci_low=pb_ref.oriented_ci_low,
         ci_high=pb_ref.oriented_ci_high,
-        primary_rule="equivalence",
-        equivalence_margin=0.15,
         n_independent_units=pb_ref.n_valid_clusters,
-        min_independent_units=5,
         extra_limitations=tuple(ref_suite.caveats),
+        **decision_kwargs_from_contract(ref_contract),
     )
     ref_claims_doc = build_claims_document(
         run_id=ref_run_id,
@@ -2141,6 +2167,21 @@ def package_e6_bundles(
                 "max_ros_rel_error": golden.max_ros_rel_error,
                 "max_flame_length_rel_error": golden.max_flame_length_rel_error,
             },
+            "finney_eq13_lb_check": {
+                "status": finney_lb.status.value,
+                "n_cases": finney_lb.n_cases,
+                "n_passed": finney_lb.n_passed,
+                "summary": finney_lb.summary,
+            },
+            "held_out_diagnostics": {
+                "status": held_out.status.value,
+                "n_cases": held_out.n_cases,
+                "n_passed": held_out.n_passed,
+                "max_ros_rel_error": held_out.max_ros_rel_error,
+                "max_flame_length_rel_error": held_out.max_flame_length_rel_error,
+                "summary": held_out.summary,
+                "cases": [c.model_dump(mode="json") for c in held_out.cases],
+            },
             "rotation_symmetry": {
                 "min_mask_iou": rotation.min_mask_iou,
                 "max_phi_abs_diff": rotation.max_phi_abs_diff,
@@ -2155,14 +2196,15 @@ def package_e6_bundles(
             },
             "point_calculation_establishes_forecast_skill": False,
             "coverage_summary": (
-                f"{golden.n_passed}/{golden.n_cases} Behave golden cases PASS "
-                f"(max ROS err {100.0 * golden.max_ros_rel_error:.2f}%), 4-cardinal IoU={rotation.min_mask_iou:.4f}"
+                f"{golden.n_passed}/{golden.n_cases} selected INT-122 cases PASS "
+                f"(max ROS err {100.0 * golden.max_ros_rel_error:.2f}%), 4-cardinal IoU={rotation.min_mask_iou:.4f}; "
+                f"held-out FM7 diagnostic: {held_out.n_passed}/{held_out.n_cases}"
             ),
         },
         checks=ref_checks,
         claims_doc=ref_claims_doc,
         aligned_rows=ref_aligned,
-        seeds={"bootstrap": 20261213},
+        seeds={"bootstrap": int(ref_contract.inference.seed)},
         input_digests={"usfs_behave_golden_references": ref_truth_hash},
         missing_artifacts={},
         is_synthetic_demo=False,
@@ -2223,9 +2265,15 @@ def package_e6_bundles(
             *spread.check_results,
         ]
         sp_run_id = "e6-hist-spread-8fire-hh"
-        # Use goes_plus_viirs_soft vs rot180 diagnostic if present while keeping verdict strictly INSUFFICIENT_EVIDENCE at L1.
-        soft_arm = spread.arm_summaries.get("goes_plus_viirs_soft")
-        soft_vs_rot = soft_arm.vs_rot180 if soft_arm else None
+        # Finding 8: Assert candidate/comparator identity strictly on full_perimeter; preserve None
+        # for absent full-perimeter vs rotated/collar comparisons (NEVER substitute goes_plus_viirs_soft!).
+        fp_effect, fp_ci_low, fp_ci_high = _extract_matched_arm_interval(
+            spread.arm_summaries,
+            arm_id="full_perimeter",
+            expected_arm_id="full_perimeter",
+            comparator_attr="vs_rot180",
+            expected_comparator="vs_rot180",
+        )
         sp_claim = build_claim_record(
             claim_id="e6.spread.historical_8fire_hh_reconciliation",
             run_id=sp_run_id,
@@ -2241,13 +2289,12 @@ def package_e6_bundles(
             required_checks=_required_checks_map(sp_checks),
             has_observed_truth=True,
             missing_evidence_reasons=["spread_perimeter_masks_not_archived_L1_summary_only"],
-            oriented_effect=soft_vs_rot.oriented_effect if soft_vs_rot else None,
-            ci_low=soft_vs_rot.oriented_ci_low if soft_vs_rot else None,
-            ci_high=soft_vs_rot.oriented_ci_high if soft_vs_rot else None,
-            primary_rule="directional",
+            oriented_effect=fp_effect,
+            ci_low=fp_ci_low,
+            ci_high=fp_ci_high,
             n_independent_units=8,
-            min_independent_units=5,
             extra_limitations=tuple(report.caveats),
+            **decision_kwargs_from_contract(sp_contract),
         )
         sp_claims_doc = build_claims_document(
             run_id=sp_run_id,
@@ -2288,6 +2335,8 @@ def package_e6_bundles(
                         "mean_area_ratio": v.mean_area_ratio,
                         "n_fires_exceeding_3x_area": v.n_fires_exceeding_3x_area,
                         "n_fires_using_fallback": v.n_fires_using_fallback,
+                        "vs_rot180": _serialize_paired_interval(v.vs_rot180),
+                        "vs_uniform_collar": _serialize_paired_interval(v.vs_uniform_collar),
                         "claim_vs_rot180": v.claim_vs_rot180.state.value if v.claim_vs_rot180 else None,
                         "claim_vs_uniform_collar": (
                             v.claim_vs_uniform_collar.state.value if v.claim_vs_uniform_collar else None
@@ -2335,6 +2384,99 @@ def package_e6_bundles(
 # ---------------------------------------------------------------------------
 
 
+def _build_manifest_row(
+    *,
+    sid: str,
+    comp: dict[str, Any],
+    matched: tuple[str, str, dict[str, Any], dict[str, Any], dict[str, Any]] | None,
+    missing_reasons: dict[str, str],
+    rejected_reason_by_comp: dict[str, list[str]],
+) -> CaliforniaArmManifestRow:
+    comp_id = str(comp["comparison_id"])
+    ceiling = str(comp.get("highest_feasible_evidence_level", EvidenceLevel.L1_INTEGRITY.value))
+    inv_status = str(comp.get("status", ""))
+    base_kwargs = {
+        "study_id": sid,
+        "comparison_id": comp_id,
+        "protocol": str(comp.get("protocol", "")),
+        "cutoff": str(comp.get("cutoff", "")),
+        "candidate": str(comp.get("model_variant", "")),
+        "comparator": str(comp.get("comparator", "")),
+        "inventory_ceiling": ceiling,
+        "is_synthetic_demo": False,
+    }
+    if matched is not None:
+        rel_name, bundle_sha, manifest, contract, claims_raw = matched
+        claims_list = claims_raw.get("claims", [])
+        primary = claims_list[0] if claims_list else {}
+        achieved = str(manifest["evidence_level"])
+        input_digests = {
+            str(k): str(v) for k, v in sorted((manifest.get("input_digests") or {}).items())
+        }
+        replay_scope = str(manifest.get("replay_scope") or "historical_archive_replay")
+        bundle_avail = str(
+            contract.get("time_and_geography", {}).get(
+                "availability_mode",
+                comp.get("availability_mode", AvailabilityMode.UNKNOWN.value),
+            )
+        )
+        blocking_parts: list[str] = [str(r) for r in (primary.get("blocking_reasons") or [])]
+        if replay_scope.startswith("partial_"):
+            blocking_parts.append(f"partial_replay_scope:{replay_scope}")
+        if EvidenceLevel(achieved).rank < EvidenceLevel(ceiling).rank:
+            blocking_parts.append(f"achieved_{achieved}_below_inventory_ceiling_{ceiling}")
+        return CaliforniaArmManifestRow(
+            **base_kwargs,
+            availability_mode=bundle_avail,
+            achieved_evidence_level=achieved,
+            status="EVALUATED_HISTORICAL",
+            claim_state=str(primary.get("state") or ClaimState.INSUFFICIENT_EVIDENCE.value),
+            claim_id=str(primary.get("claim_id")) if primary.get("claim_id") else None,
+            contract_digest=str(manifest["contract_digest"]),
+            bundle_name=rel_name,
+            bundle_sha256=bundle_sha,
+            replay_scope=replay_scope,
+            input_provenance=tuple(sorted(input_digests.keys())),
+            input_sha256=input_digests,
+            blocking_reason="; ".join(dict.fromkeys(blocking_parts)),
+            reconciliation_notes=f"Verified intact archive-backed bundle ({rel_name}) reconciled against {sid} study runner.",
+        )
+
+    avail = str(comp.get("availability_mode", AvailabilityMode.UNKNOWN.value))
+    if inv_status == "blocked_missing_inputs":
+        reason = missing_reasons.get(
+            comp_id,
+            str(comp.get("missing_input_policy", "Required archive inputs absent.")),
+        )
+        return CaliforniaArmManifestRow(
+            **base_kwargs,
+            availability_mode=avail,
+            achieved_evidence_level=None,
+            status="BLOCKED_MISSING_INPUTS",
+            claim_state=ClaimState.INSUFFICIENT_EVIDENCE.value,
+            replay_scope="blocked_missing_inputs",
+            blocking_reason=reason,
+            reconciliation_notes="Blocked in frozen inventory; no retrospective or synthetic substitution permitted.",
+        )
+
+    rej_notes = rejected_reason_by_comp.get(comp_id, [])
+    blocking_msg = (
+        f"Rejected invalid bundle(s): {'; '.join(rej_notes)}"
+        if rej_notes
+        else "No verified historical archive .firebundle produced for this planned arm."
+    )
+    return CaliforniaArmManifestRow(
+        **base_kwargs,
+        availability_mode=avail,
+        achieved_evidence_level=None,
+        status="UNRESOLVED_GAP",
+        claim_state=ClaimState.INSUFFICIENT_EVIDENCE.value,
+        replay_scope="unresolved_missing_run",
+        blocking_reason=blocking_msg,
+        reconciliation_notes="Requires local archive execution via `honua-fire run --suite california --root <archive>`.",
+    )
+
+
 def build_california_reconciliation_manifest(
     inventory: dict[str, Any],
     *,
@@ -2377,96 +2519,22 @@ def build_california_reconciliation_manifest(
             if manifest.get("is_intentional_challenge", False):
                 continue
 
-            comp_id = str(manifest.get("comparison_id") or "")
-            if _is_synthetic_demo_bundle(manifest, contract):
-                synthetic_demo_excluded += 1
+            comp_id, err_type, err_reason = _validate_historical_bundle(
+                rel_name=rel_name,
+                manifest=manifest,
+                contract=contract,
+                planned_by_comp=planned,
+                current_inv_digest=inv_digest,
+                inventory_file_hashes=inventory_file_hashes,
+                missing_archive_paths=missing_archive_paths,
+            )
+            if err_type is not None:
+                if err_type == "SYNTHETIC_DEMO_SUBSTITUTION":
+                    synthetic_demo_excluded += 1
                 if comp_id in planned:
                     rejected_reason_by_comp.setdefault(comp_id, []).append(
-                        f"SYNTHETIC_DEMO_SUBSTITUTION ({rel_name})"
+                        f"{err_type} ({rel_name}: {err_reason})"
                     )
-                continue
-
-            if not comp_id or comp_id not in planned:
-                continue
-
-            planned_study_id, comp_meta = planned[comp_id]
-            bundle_study = str(manifest.get("study_id", ""))
-            if bundle_study != planned_study_id and not bundle_study.startswith(
-                f"{planned_study_id}_"
-            ):
-                rejected_reason_by_comp.setdefault(comp_id, []).append(
-                    f"STUDY_ID_MISMATCH ({rel_name}: {bundle_study} != {planned_study_id})"
-                )
-                continue
-
-            if str(comp_meta.get("status", "")) == "blocked_missing_inputs":
-                rejected_reason_by_comp.setdefault(comp_id, []).append(
-                    f"BLOCKED_ARM_MISSING_INPUTS ({rel_name})"
-                )
-                continue
-
-            input_digests = manifest.get("input_digests")
-            if not isinstance(input_digests, dict) or len(input_digests) == 0:
-                rejected_reason_by_comp.setdefault(comp_id, []).append(
-                    f"MISSING_PROVENANCE ({rel_name}: empty input_digests)"
-                )
-                continue
-
-            if any(
-                _path_matches_missing_archive(str(ref), missing_archive_paths)
-                for ref in input_digests
-            ):
-                rejected_reason_by_comp.setdefault(comp_id, []).append(
-                    f"MISSING_ARCHIVE_ARTIFACT ({rel_name})"
-                )
-                continue
-
-            bundle_inv_digest = manifest.get("inventory_digest")
-            if not bundle_inv_digest or str(bundle_inv_digest) != inv_digest:
-                rejected_reason_by_comp.setdefault(comp_id, []).append(
-                    f"STALE_BUNDLE inventory_digest mismatch ({rel_name})"
-                )
-                continue
-
-            if any(
-                str(rel_p) in inventory_file_hashes
-                and str(sha) != inventory_file_hashes[str(rel_p)]
-                for rel_p, sha in input_digests.items()
-            ):
-                rejected_reason_by_comp.setdefault(comp_id, []).append(
-                    f"STALE_BUNDLE input SHA-256 drift ({rel_name})"
-                )
-                continue
-
-            expected_contract_digest = comp_meta.get("expected_contract_digest")
-            if expected_contract_digest and str(manifest["contract_digest"]) != str(
-                expected_contract_digest
-            ):
-                rejected_reason_by_comp.setdefault(comp_id, []).append(
-                    f"STALE_BUNDLE contract_digest mismatch ({rel_name})"
-                )
-                continue
-
-            planned_comparator = str(comp_meta.get("comparator", ""))
-            bundle_comparator = str(contract.get("decision", {}).get("comparator_id", ""))
-            if planned_comparator and bundle_comparator != planned_comparator:
-                rejected_reason_by_comp.setdefault(comp_id, []).append(
-                    f"COMPARATOR_MISMATCH ({rel_name}: {bundle_comparator} != {planned_comparator})"
-                )
-                continue
-
-            ceiling_lvl = EvidenceLevel(
-                str(
-                    comp_meta.get(
-                        "highest_feasible_evidence_level", EvidenceLevel.L1_INTEGRITY.value
-                    )
-                )
-            )
-            achieved_lvl = EvidenceLevel(str(manifest["evidence_level"]))
-            if achieved_lvl.rank > ceiling_lvl.rank:
-                rejected_reason_by_comp.setdefault(comp_id, []).append(
-                    f"EVIDENCE_LEVEL_INFLATION ({rel_name}: {achieved_lvl.value} > {ceiling_lvl.value})"
-                )
                 continue
 
             candidates_by_comp.setdefault(comp_id, []).append(
@@ -2489,118 +2557,20 @@ def build_california_reconciliation_manifest(
     rows: list[CaliforniaArmManifestRow] = []
     studies = inventory.get("studies", {})
     for sid in sorted(studies.keys()):
-        study = studies[sid]
         comparisons = sorted(
-            study.get("protocols_and_comparisons", []),
+            studies[sid].get("protocols_and_comparisons", []),
             key=lambda c: str(c.get("comparison_id", "")),
         )
         for comp in comparisons:
-            comp_id = str(comp["comparison_id"])
-            ceiling = str(comp.get("highest_feasible_evidence_level", EvidenceLevel.L1_INTEGRITY.value))
-            inv_status = str(comp.get("status", ""))
-            matched = matched_bundles.get(comp_id)
-
-            if matched is not None:
-                rel_name, bundle_sha, manifest, contract, claims_raw = matched
-                claims_list = claims_raw.get("claims", [])
-                primary = claims_list[0] if claims_list else {}
-                achieved = str(manifest["evidence_level"])
-                claim_state = str(primary.get("state") or ClaimState.INSUFFICIENT_EVIDENCE.value)
-                claim_id = str(primary.get("claim_id")) if primary.get("claim_id") else None
-                input_digests = {
-                    str(k): str(v) for k, v in sorted((manifest.get("input_digests") or {}).items())
-                }
-                replay_scope = str(manifest.get("replay_scope") or "historical_archive_replay")
-                bundle_avail = str(
-                    contract.get("time_and_geography", {}).get(
-                        "availability_mode",
-                        comp.get("availability_mode", AvailabilityMode.UNKNOWN.value),
-                    )
+            rows.append(
+                _build_manifest_row(
+                    sid=sid,
+                    comp=comp,
+                    matched=matched_bundles.get(str(comp["comparison_id"])),
+                    missing_reasons=missing_reasons,
+                    rejected_reason_by_comp=rejected_reason_by_comp,
                 )
-                blocking_parts: list[str] = []
-                if primary.get("blocking_reasons"):
-                    blocking_parts.extend(str(r) for r in primary["blocking_reasons"])
-                if replay_scope.startswith("partial_"):
-                    blocking_parts.append(f"partial_replay_scope:{replay_scope}")
-                if EvidenceLevel(achieved).rank < EvidenceLevel(ceiling).rank:
-                    blocking_parts.append(f"achieved_{achieved}_below_inventory_ceiling_{ceiling}")
-                rows.append(
-                    CaliforniaArmManifestRow(
-                        study_id=sid,
-                        comparison_id=comp_id,
-                        protocol=str(comp.get("protocol", "")),
-                        cutoff=str(comp.get("cutoff", "")),
-                        candidate=str(comp.get("model_variant", "")),
-                        comparator=str(comp.get("comparator", "")),
-                        availability_mode=bundle_avail,
-                        inventory_ceiling=ceiling,
-                        achieved_evidence_level=achieved,
-                        status="EVALUATED_HISTORICAL",
-                        claim_state=claim_state,
-                        claim_id=claim_id,
-                        contract_digest=str(manifest["contract_digest"]),
-                        bundle_name=rel_name,
-                        bundle_sha256=bundle_sha,
-                        replay_scope=replay_scope,
-                        is_synthetic_demo=False,
-                        input_provenance=tuple(sorted(input_digests.keys())),
-                        input_sha256=input_digests,
-                        blocking_reason="; ".join(dict.fromkeys(blocking_parts)),
-                        reconciliation_notes=(
-                            f"Verified intact archive-backed bundle ({rel_name}) reconciled against {sid} study runner."
-                        ),
-                    )
-                )
-            elif inv_status == "blocked_missing_inputs":
-                reason = missing_reasons.get(
-                    comp_id,
-                    str(comp.get("missing_input_policy", "Required archive inputs absent.")),
-                )
-                rows.append(
-                    CaliforniaArmManifestRow(
-                        study_id=sid,
-                        comparison_id=comp_id,
-                        protocol=str(comp.get("protocol", "")),
-                        cutoff=str(comp.get("cutoff", "")),
-                        candidate=str(comp.get("model_variant", "")),
-                        comparator=str(comp.get("comparator", "")),
-                        availability_mode=str(comp.get("availability_mode", AvailabilityMode.UNKNOWN.value)),
-                        inventory_ceiling=ceiling,
-                        achieved_evidence_level=None,
-                        status="BLOCKED_MISSING_INPUTS",
-                        claim_state=ClaimState.INSUFFICIENT_EVIDENCE.value,
-                        replay_scope="blocked_missing_inputs",
-                        is_synthetic_demo=False,
-                        blocking_reason=reason,
-                        reconciliation_notes="Blocked in frozen inventory; no retrospective or synthetic substitution permitted.",
-                    )
-                )
-            else:
-                rej_notes = rejected_reason_by_comp.get(comp_id, [])
-                blocking_msg = (
-                    f"Rejected invalid bundle(s): {'; '.join(rej_notes)}"
-                    if rej_notes
-                    else "No verified historical archive .firebundle produced for this planned arm."
-                )
-                rows.append(
-                    CaliforniaArmManifestRow(
-                        study_id=sid,
-                        comparison_id=comp_id,
-                        protocol=str(comp.get("protocol", "")),
-                        cutoff=str(comp.get("cutoff", "")),
-                        candidate=str(comp.get("model_variant", "")),
-                        comparator=str(comp.get("comparator", "")),
-                        availability_mode=str(comp.get("availability_mode", AvailabilityMode.UNKNOWN.value)),
-                        inventory_ceiling=ceiling,
-                        achieved_evidence_level=None,
-                        status="UNRESOLVED_GAP",
-                        claim_state=ClaimState.INSUFFICIENT_EVIDENCE.value,
-                        replay_scope="unresolved_missing_run",
-                        is_synthetic_demo=False,
-                        blocking_reason=blocking_msg,
-                        reconciliation_notes="Requires local archive execution via `honua-fire run --suite california --root <archive>`.",
-                    )
-                )
+            )
 
     evaluated_count = sum(1 for r in rows if r.status == "EVALUATED_HISTORICAL")
     blocked_count = sum(1 for r in rows if r.status == "BLOCKED_MISSING_INPUTS")

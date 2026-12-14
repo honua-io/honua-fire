@@ -26,6 +26,7 @@ from honua_fire.claims import (
     DiscrepancyRecord,
     build_claim_record,
     build_claims_document,
+    decision_kwargs_from_contract,
 )
 from honua_fire.cli import ExitCode
 from honua_fire.cli import main as cli_main
@@ -38,6 +39,7 @@ from honua_fire.contracts import (
     ContractMismatchError,
     EvaluationContract,
     EvidenceLevel,
+    MetricDirection,
     StudyStatus,
 )
 from honua_fire.inventory import sha256_file
@@ -310,9 +312,12 @@ def test_compare_accepts_identical_contracts_and_refuses_mismatch_with_diffs(
 
 
 def test_external_ledger_rejects_git_worktree_and_tracks_looks(tmp_path: Path) -> None:
-    # Refuses storing inside the repository Git worktree.
+    # Refuses storing inside a Git worktree (tested against a temp fake repo so non-Git snapshots pass too).
+    fake_git_dir = tmp_path / "repo" / ".git"
+    fake_git_dir.mkdir(parents=True)
+    (fake_git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
     with pytest.raises(ValueError, match="outside Git"):
-        EvaluationLedger(REPO_ROOT / "runs" / "illegal_ledger.jsonl")
+        EvaluationLedger(tmp_path / "repo" / "runs" / "illegal_ledger.jsonl")
 
     ledger = EvaluationLedger(tmp_path / "eval_ledger.jsonl")
     ledger.append(
@@ -667,6 +672,7 @@ def test_forecast_no_truth_bundle_and_replay_divergence_exit_codes(tmp_path: Pat
         metric_units="dice",
         required_checks={"g1": CheckStatus.PASS},
         has_observed_truth=False,
+        **decision_kwargs_from_contract(contract),
     )
     no_truth_doc = build_claims_document(
         run_id="run-maui-prospective",
@@ -738,6 +744,7 @@ def test_paired_bootstrap_bundle_verification_and_cached_inputs_path_guard(tmp_p
         units="auroc",
         direction="higher_is_better",
         seed=42,
+        minimum_independent_units=5,
     )
     contract_dict["validity"] = dict(
         contract_dict["validity"],
@@ -783,7 +790,7 @@ def test_paired_bootstrap_bundle_verification_and_cached_inputs_path_guard(tmp_p
         ci_low=pb.oriented_ci_low,
         ci_high=pb.oriented_ci_high,
         n_independent_units=len(clusters),
-        min_independent_units=5,
+        **decision_kwargs_from_contract(contract),
     )
     claims_doc = build_claims_document(
         run_id="run-pb",
@@ -850,4 +857,361 @@ def test_paired_bootstrap_bundle_verification_and_cached_inputs_path_guard(tmp_p
     assert ver_div.integrity_status == "INTACT"
     assert ver_div.recomputation_status == "DIVERGED"
     assert any("oriented_ci_low" in err for err in ver_div.errors)
+
+
+def test_decision_kwargs_from_contract_and_producer_threshold_mismatch_fails_closed(
+    tmp_path: Path,
+) -> None:
+    """Finding 1: decision_kwargs_from_contract derives rules strictly; claim vs contract mismatch fails closed."""
+    meta = read_firebundle_metadata(DEMO_BUNDLE)
+    base_contract = EvaluationContract.model_validate(meta["contract"])
+
+    # 1. Independent expected-value checks for directional 0.0, directional 0.01, and equivalence 0.15.
+    dir_zero = base_contract.model_copy(
+        update={
+            "decision": base_contract.decision.model_copy(update={"minimum_meaningful_effect": 0.0}),
+            "inference": base_contract.inference.model_copy(
+                update={"test_family": "directional", "equivalence_margin": None, "minimum_independent_units": 5}
+            ),
+        }
+    )
+    assert decision_kwargs_from_contract(dir_zero) == {
+        "primary_rule": "directional",
+        "decision_threshold": 0.0,
+        "equivalence_margin": None,
+        "min_independent_units": 5,
+    }
+
+    dir_mme = dir_zero.model_copy(
+        update={
+            "decision": dir_zero.decision.model_copy(update={"minimum_meaningful_effect": 0.01}),
+            "validity": dir_zero.validity.model_copy(update={"required_checks": ("g1",)}),
+        }
+    )
+    assert decision_kwargs_from_contract(dir_mme) == {
+        "primary_rule": "directional",
+        "decision_threshold": 0.01,
+        "equivalence_margin": None,
+        "min_independent_units": 5,
+    }
+
+    equiv = dir_zero.model_copy(
+        update={
+            "inference": dir_zero.inference.model_copy(
+                update={"test_family": "equivalence", "equivalence_margin": 0.15, "minimum_independent_units": 6}
+            )
+        }
+    )
+    assert decision_kwargs_from_contract(equiv) == {
+        "primary_rule": "equivalence",
+        "decision_threshold": 0.0,
+        "equivalence_margin": 0.15,
+        "min_independent_units": 6,
+    }
+
+    # 2. Simulated producer error (mme.py): contract declares 0.01, but claim uses threshold 0.0 -> SUPERIOR!
+    bad_claim = build_claim_record(
+        claim_id="e1.producer_mismatch",
+        run_id="run-mme-bug",
+        study_id="E1",
+        contract_digest=dir_mme.sha256(),
+        evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+        study_status=StudyStatus.EXPLORATORY,
+        availability_mode=AvailabilityMode.UNKNOWN,
+        candidate_name="clay_4x",
+        baseline_name="hgbc_7",
+        metric_name="mean_incident_auroc",
+        metric_units="auroc",
+        required_checks={"g1": CheckStatus.PASS},
+        oriented_effect=0.0068,
+        ci_low=0.0007,
+        ci_high=0.0129,
+        primary_rule="directional",
+        decision_threshold=0.0,  # producer bug! contract requires 0.01
+        n_independent_units=38,
+        min_independent_units=5,
+    )
+    assert bad_claim.state == ClaimState.SUPERIOR
+    bad_bundle = create_firebundle(
+        tmp_path / "mme_mismatch.firebundle",
+        contract=dir_mme,
+        run_id="run-mme-bug",
+        comparison_id="E1.retro.n38.clay4x_vs_hgbc7",
+        adapter_id="tabular_archived_predictions_l2",
+        adapter_stages=("score", "decide"),
+        omitted_stages=("fit", "calibrate", "predict"),
+        evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+        folds={"n": 38},
+        metrics={"minimum_meaningful_effect": 0.01},
+        checks=[CheckResult(check_id="g1", family=CheckFamily.G1_INPUTS, status=CheckStatus.PASS)],
+        claims_doc=build_claims_document(
+            run_id="run-mme-bug",
+            study_id="E1",
+            contract_digest=dir_mme.sha256(),
+            evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+            claims=[bad_claim],
+        ),
+    )
+    ver_bad = verify_firebundle(bad_bundle)
+    assert ver_bad.ok is False
+    assert ver_bad.integrity_status == "INTACT"
+    assert ver_bad.recomputation_status == "DIVERGED"
+    assert any("decision_threshold" in err for err in ver_bad.errors)
+    assert any("state diverged" in err for err in ver_bad.errors)
+
+
+def test_l2_replay_requires_metric_inputs_and_catches_rank_perturbation(tmp_path: Path) -> None:
+    """Finding 7: archived-predictions replay must recompute AUROC from truth+candidate+comparator, not self-compare."""
+    meta = read_firebundle_metadata(DEMO_BUNDLE)
+    base_contract = EvaluationContract.model_validate(meta["contract"])
+    l2_contract = base_contract.model_copy(
+        update={
+            "study_id": "E1",
+            "inference": base_contract.inference.model_copy(
+                update={
+                    "metric_version": "binary_auroc",
+                    "units": "auroc",
+                    "direction": MetricDirection.HIGHER_IS_BETTER,
+                    "test_family": "directional",
+                    "minimum_independent_units": 5,
+                }
+            ),
+            "validity": base_contract.validity.model_copy(
+                update={
+                    "required_checks": ("g1",),
+                    "required_evidence_level": EvidenceLevel.L2_METRIC_REPLAY,
+                }
+            ),
+        }
+    )
+
+    # 1. Incomplete aligned_rows.csv (unit_id, score, decision only) -> MUST withhold L2!
+    weak_rows = pd.DataFrame(
+        {
+            "unit_id": ["u1", "u2", "u3", "u4"],
+            "score": [0.15, 0.42, 0.78, 0.91],
+            "decision": ["auto_clear", "review", "auto_flag", "auto_flag"],
+        }
+    )
+    weak_claim = build_claim_record(
+        claim_id="e1.weak_l2",
+        run_id="run-weak-l2",
+        study_id="E1",
+        contract_digest=l2_contract.sha256(),
+        evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+        study_status=StudyStatus.EXPLORATORY,
+        availability_mode=l2_contract.time_and_geography.availability_mode,
+        candidate_name="cand",
+        baseline_name="base",
+        metric_name="paired_auroc",
+        metric_units="auroc",
+        required_checks={"g1": CheckStatus.PASS},
+        oriented_effect=0.25,
+        ci_low=0.05,
+        ci_high=0.45,
+        n_independent_units=10,
+        **decision_kwargs_from_contract(l2_contract),
+    )
+    weak_bundle = create_firebundle(
+        tmp_path / "weak_l2.firebundle",
+        contract=l2_contract,
+        run_id="run-weak-l2",
+        comparison_id="E1.weak",
+        adapter_id="tabular_archived_predictions_l2",
+        adapter_stages=("score", "decide"),
+        omitted_stages=("fit", "calibrate", "predict"),
+        evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+        folds={"n": 4},
+        metrics={"auroc_diff": 0.25},
+        checks=[CheckResult(check_id="g1", family=CheckFamily.G1_INPUTS, status=CheckStatus.PASS)],
+        claims_doc=build_claims_document(
+            run_id="run-weak-l2",
+            study_id="E1",
+            contract_digest=l2_contract.sha256(),
+            evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+            claims=[weak_claim],
+        ),
+        aligned_rows=weak_rows,
+    )
+    weak_receipt = replay_firebundle(
+        weak_bundle,
+        mode="archived-predictions",
+        offline=True,
+        receipt_out=tmp_path / "weak_receipt.json",
+    )
+    assert weak_receipt.matched is False
+    assert weak_receipt.achieved_evidence_level == EvidenceLevel.L1_INTEGRITY
+    assert any("withholding L2_METRIC_REPLAY" in d for d in weak_receipt.divergences)
+
+    # 2. Genuine row-level AUROC inputs: candidate AUROC = 1.0, baseline AUROC = 0.75 -> diff = +0.25!
+    good_rows = pd.DataFrame(
+        {
+            "unit_id": ["u1", "u2", "u3", "u4"],
+            "y_true": [0, 0, 1, 1],
+            "candidate_score": [0.10, 0.20, 0.80, 0.90],
+            "baseline_score": [0.10, 0.60, 0.50, 0.90],
+        }
+    )
+    good_bundle = create_firebundle(
+        tmp_path / "good_l2.firebundle",
+        contract=l2_contract,
+        run_id="run-weak-l2",
+        comparison_id="E1.good",
+        adapter_id="tabular_archived_predictions_l2",
+        adapter_stages=("score", "decide"),
+        omitted_stages=("fit", "calibrate", "predict"),
+        evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+        folds={"n": 4},
+        metrics={"candidate_auroc": 1.0, "baseline_auroc": 0.75, "auroc_diff": 0.25},
+        checks=[CheckResult(check_id="g1", family=CheckFamily.G1_INPUTS, status=CheckStatus.PASS)],
+        claims_doc=build_claims_document(
+            run_id="run-weak-l2",
+            study_id="E1",
+            contract_digest=l2_contract.sha256(),
+            evidence_level=EvidenceLevel.L2_METRIC_REPLAY,
+            claims=[weak_claim],
+        ),
+        aligned_rows=good_rows,
+    )
+    good_receipt = replay_firebundle(
+        good_bundle,
+        mode="archived-predictions",
+        offline=True,
+        receipt_out=tmp_path / "good_receipt.json",
+    )
+    assert good_receipt.matched is True
+    assert good_receipt.achieved_evidence_level == EvidenceLevel.L2_METRIC_REPLAY
+
+    # 3. Rank-changing perturbation on candidate_score (CSV stays valid & manifest updated!) -> MUST FAIL parity!
+    perturbed_rows = good_rows.copy()
+    perturbed_rows["candidate_score"] = [0.95, 0.85, 0.20, 0.10]  # inverted ranking -> AUROC=0.0!
+    perturbed_bundle = _rewrite_zip_member(
+        good_bundle,
+        tmp_path / "perturbed_l2.firebundle",
+        "aligned_rows.csv",
+        perturbed_rows.to_csv(index=False).encode("utf-8"),
+        update_manifest=True,
+    )
+    ver_pert = verify_firebundle(perturbed_bundle)
+    assert ver_pert.integrity_status == "INTACT"
+    assert ver_pert.ok is False
+    assert ver_pert.recomputation_status == "DIVERGED"
+
+    pert_receipt = replay_firebundle(
+        perturbed_bundle,
+        mode="archived-predictions",
+        offline=True,
+        receipt_out=tmp_path / "pert_receipt.json",
+    )
+    assert pert_receipt.matched is False
+    assert pert_receipt.achieved_evidence_level == EvidenceLevel.L1_INTEGRITY
+    assert any("AUROC" in d for d in pert_receipt.divergences)
+
+
+def test_markdown_tables_escape_pipes_and_preserve_exact_column_counts() -> None:
+    """Finding 4: literal '|' in Markdown cells must be escaped so every table row preserves column count."""
+    import re
+
+    from honua_fire.reports import SuiteArmRow, SuiteErrorRow, SuiteExceptionRow, SuiteSummaryReport
+
+    rep = SuiteSummaryReport(
+        suite="california",
+        generated_utc="2026-12-14T00:00:00+00:00",
+        inventory_digest="a" * 64,
+        inventory_study_count=1,
+        planned_arm_count=2,
+        evaluated_arm_count=2,
+        missing_arm_count=0,
+        corrupt_or_inconsistent_count=1,
+        has_corrupt_or_inconsistent_bundles=True,
+        scientific_rows=(
+            SuiteArmRow(
+                study_id="E1",
+                comparison_id="E1.l2",
+                protocol="proto",
+                cutoff="retro",
+                model_variant="cand",
+                comparator="base",
+                inventory_ceiling="L2_METRIC_REPLAY",
+                outcome_status="EVALUATED",
+                integrity_status="INTACT",
+                recomputation_status="MATCHED",
+                claim_id="c1",
+                claim_state="INCONCLUSIVE",
+                contract_digest="b" * 64,
+                achieved_evidence_level="L2_METRIC_REPLAY",
+                run_id="r1",
+                bundle_name="e1.firebundle",
+            ),
+            SuiteArmRow(
+                study_id="E2",
+                comparison_id="E2.l1",
+                protocol="proto",
+                cutoff="fwd",
+                model_variant="cand",
+                comparator="base",
+                inventory_ceiling="L1_INTEGRITY",
+                outcome_status="EVALUATED",
+                integrity_status="INTACT",
+                recomputation_status="SUMMARY_DIGEST_ONLY",
+                claim_id="c2",
+                claim_state="INSUFFICIENT_EVIDENCE",
+                contract_digest="c" * 64,
+                achieved_evidence_level="L1_INTEGRITY",
+                run_id="r2",
+                bundle_name="e2.firebundle",
+            ),
+        ),
+        exception_rows=(
+            SuiteExceptionRow(
+                study_id="E2",
+                comparison_id="E2.l1",
+                exception_kind="L1_SUMMARY_ONLY",
+                achieved_evidence_level="L1_INTEGRITY",
+                inventory_ceiling="L1_INTEGRITY",
+                claim_state="INSUFFICIENT_EVIDENCE",
+                reason="L1 summary | no aligned rows",
+            ),
+        ),
+        challenge_rows=(),
+        error_rows=(
+            SuiteErrorRow(
+                bundle_name="bad.firebundle",
+                error_type="STALE_BUNDLE",
+                reason="digest mismatch | expected vs actual",
+            ),
+        ),
+        discrepancies=(
+            DiscrepancyRecord(
+                discrepancy_id="e1-hist-parity",
+                claim_id="c1",
+                historical_reference="diff +0.0068 [+0.0004, +0.0132]",
+                recomputed_value="diff +0.0068 [+0.0007, +0.0129] (|d_mean|=0.0000, |d_ci_lo|=0.0003, |d_ci_hi|=0.0003)",
+                first_divergent_stage="paired_cluster_bootstrap_ci",
+                status="open",
+                notes="unexplained",
+            ),
+        ),
+        what_this_does_not_show=("Exploratory only.",),
+    )
+    md = rep.to_markdown()
+    assert "INTACT / L1 DIGEST & CLAIM-RULE ONLY (no aligned rows)" in md
+    assert "INTACT / L2 ALIGNED METRIC/CI MATCHED" in md
+
+    # Verify EVERY rendered Markdown table has exact consistent column count across header, separator & data rows.
+    lines = md.splitlines()
+    idx = 0
+    table_count = 0
+    while idx < len(lines):
+        if lines[idx].startswith("| "):
+            table_count += 1
+            header_cols = len(re.split(r"(?<!\\)\|", lines[idx].strip().strip("|")))
+            idx += 1
+            while idx < len(lines) and lines[idx].startswith("|"):
+                row_cols = len(re.split(r"(?<!\\)\|", lines[idx].strip().strip("|")))
+                assert row_cols == header_cols, f"Table row column mismatch ({row_cols} != {header_cols}): {lines[idx]}"
+                idx += 1
+        else:
+            idx += 1
+    assert table_count == 4
 

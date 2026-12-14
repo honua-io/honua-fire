@@ -10,11 +10,20 @@ import pytest
 
 from honua_fire.checks.physics_golden import (
     BEHAVE_GOLDEN_REFERENCES,
+    BEHAVE_HELD_OUT_DIAGNOSTIC_REFERENCES,
+    E6_REFERENCE_SELECTION_RATIONALE,
+    FINNEY_EQ13_LB_REFERENCES,
     UREG,
+    GoldenReferenceCase,
+    anderson_length_to_breadth,
+    build_e6_reference_contract,
     check_behave_golden_values,
+    check_behave_held_out_diagnostics,
     check_cardinal_wind_rotation_symmetry,
+    check_finney_length_to_breadth,
     evaluate_behave_surface_point,
     run_physics_challenge_suite,
+    simulate_symmetric_spread_2d,
 )
 from honua_fire.contracts import (
     CheckSeverity,
@@ -60,7 +69,7 @@ def test_e6_golden_behave_clean_passes_independent_references() -> None:
     assert res.max_flame_length_rel_error <= 0.08
 
     # Anti-circularity proof: none of the published INT-122 table values equal round(pyrothermel, 2),
-    # and custom 8%/100% moisture matches INT-122 (~81.08 ch/h for FM1, NOT D2L2 93.89 ch/h).
+    # passing the exact explicit *_pct moisture values used in production (RH-13).
     for ref in BEHAVE_GOLDEN_REFERENCES:
         assert ref.dead_1h_pct == 8.0
         assert ref.live_woody_pct == 100.0
@@ -69,6 +78,11 @@ def test_e6_golden_behave_clean_passes_independent_references() -> None:
             midflame_wind_mps=ref.midflame_wind_mps,
             dead_moisture_class=ref.dead_moisture_class,
             live_moisture_class=ref.live_moisture_class,
+            dead_1h_pct=ref.dead_1h_pct,
+            dead_10h_pct=ref.dead_10h_pct,
+            dead_100h_pct=ref.dead_100h_pct,
+            live_herb_pct=ref.live_herb_pct,
+            live_woody_pct=ref.live_woody_pct,
             slope_deg=ref.slope_deg,
         )
         ros_ch_h = float((out["ros_mps"] * UREG("m / s")).to("chain / hour").magnitude)
@@ -101,6 +115,134 @@ def test_e6_golden_behave_clean_passes_independent_references() -> None:
     assert ros_d2l2 == pytest.approx(93.89, abs=0.1)
 
 
+def test_e6_rh13_moisture_hygiene_and_empty_reference_fail_closed() -> None:
+    """RH-13: reject mixed/partial moisture inputs, keep omitted==None consistent, fail on 0/0."""
+    fm1_wind_mps = float((5.0 * UREG("mi / hour")).to("m / s").magnitude)
+
+    # Omitted moisture args and explicit (None, None) must agree identically (no 93.89 vs 81.08 drift).
+    omitted = evaluate_behave_surface_point("1", midflame_wind_mps=fm1_wind_mps)
+    explicit_none = evaluate_behave_surface_point(
+        "1",
+        midflame_wind_mps=fm1_wind_mps,
+        dead_moisture_class=None,
+        live_moisture_class=None,
+    )
+    ros_omitted = float((omitted["ros_mps"] * UREG("m / s")).to("chain / hour").magnitude)
+    ros_none = float((explicit_none["ros_mps"] * UREG("m / s")).to("chain / hour").magnitude)
+    assert ros_omitted == pytest.approx(81.08, abs=0.1)
+    assert ros_none == pytest.approx(ros_omitted, abs=1e-12)
+
+    # Mixing preset classes with explicit percentages must raise ValueError.
+    with pytest.raises(ValueError, match="Cannot mix moisture preset classes"):
+        evaluate_behave_surface_point(
+            "1",
+            midflame_wind_mps=fm1_wind_mps,
+            dead_moisture_class=3,
+            live_moisture_class=1,
+            dead_1h_pct=8.0,
+            dead_10h_pct=8.0,
+            dead_100h_pct=8.0,
+            live_herb_pct=100.0,
+            live_woody_pct=100.0,
+        )
+
+    # Partial preset or partial custom percentages must raise ValueError.
+    with pytest.raises(ValueError, match="dead_moisture_class"):
+        evaluate_behave_surface_point("1", midflame_wind_mps=fm1_wind_mps, dead_moisture_class=2)
+    with pytest.raises(ValueError, match="all five"):
+        evaluate_behave_surface_point("1", midflame_wind_mps=fm1_wind_mps, dead_1h_pct=8.0)
+
+    # GoldenReferenceCase rejects mixed or missing moisture inputs.
+    with pytest.raises(ValueError, match="cannot mix"):
+        GoldenReferenceCase(
+            case_id="bad_mixed",
+            source_citation="test",
+            fuel_model="1",
+            dead_moisture_class=2,
+            live_moisture_class=2,
+            dead_1h_pct=8.0,
+            dead_10h_pct=8.0,
+            dead_100h_pct=8.0,
+            live_herb_pct=100.0,
+            live_woody_pct=100.0,
+            midflame_wind_mph=5.0,
+            expected_ros_ch_per_h=78.0,
+            expected_flame_length_ft=4.0,
+        )
+
+    # Empty reference set must fail closed (0/0 must NEVER pass).
+    empty_res = check_behave_golden_values(references=())
+    assert empty_res.status == CheckStatus.FAIL
+    assert empty_res.n_cases == 0
+    assert empty_res.n_passed == 0
+    assert "0/0" in empty_res.summary
+
+    with pytest.raises(ValueError, match="empty reference list"):
+        build_e6_reference_contract(references=())
+
+
+def test_e6_reference_contract_freezes_per_case_tolerances_and_publishes_held_out_fm7() -> None:
+    """Finding 3: mutating any scoring input (incl. FM1 tolerance) MUST change contract.sha256(); FM7 published honestly."""
+    base_contract = build_e6_reference_contract()
+    assert base_contract.population.coverage_policy == E6_REFERENCE_SELECTION_RATIONALE
+    assert base_contract.decision.thresholds["selection_rationale"] == E6_REFERENCE_SELECTION_RATIONALE
+    assert base_contract.decision.thresholds["per_case_tolerances"]["anderson1982_fm1_int122"]["ros_rel_tol"] == 0.06
+    assert base_contract.inference.equivalence_margin == 0.15
+
+    # Mutating FM1's spread tolerance from 6% to 3% MUST change contract.sha256() and fail FM1 (5/6).
+    fm1_tighter = BEHAVE_GOLDEN_REFERENCES[0].model_copy(update={"ros_rel_tol": 0.03})
+    mutated_refs = (fm1_tighter, *BEHAVE_GOLDEN_REFERENCES[1:])
+    mutated_contract = build_e6_reference_contract(references=mutated_refs)
+    assert mutated_contract.sha256() != base_contract.sha256()
+    diffs = base_contract.diff(mutated_contract)
+    assert "decision.thresholds.per_case_tolerances.anderson1982_fm1_int122.ros_rel_tol" in diffs
+
+    mutated_golden = check_behave_golden_values(references=mutated_refs)
+    assert mutated_golden.status == CheckStatus.FAIL
+    assert mutated_golden.n_passed == 5
+
+    # Mutating equivalence margin or selection rationale also changes digest.
+    assert build_e6_reference_contract(equivalence_margin=0.10).sha256() != base_contract.sha256()
+    assert (
+        build_e6_reference_contract(selection_rationale="custom_rationale").sha256()
+        != base_contract.sha256()
+    )
+
+    # Held-out FM7 diagnostic (INT-122 p. 10: 20 ch/h, 5 ft vs pyrothermel ~26.12 ch/h, 5.58 ft)
+    # must be published transparently as FAIL (+30.61% ROS / +11.63% FL).
+    assert len(BEHAVE_HELD_OUT_DIAGNOSTIC_REFERENCES) == 1
+    fm7 = check_behave_held_out_diagnostics()
+    assert fm7.status == CheckStatus.FAIL
+    assert fm7.n_cases == 1
+    assert fm7.n_passed == 0
+    assert fm7.cases[0].fuel_model == "7"
+    assert fm7.cases[0].ros_signed_rel_error == pytest.approx(0.3061, abs=0.005)
+    assert fm7.cases[0].flame_length_signed_rel_error == pytest.approx(0.1163, abs=0.005)
+    assert fm7.to_check_result(severity=CheckSeverity.DIAGNOSTIC).severity == CheckSeverity.DIAGNOSTIC
+
+
+def test_e6_finney_eq13_absolute_length_to_breadth_in_mps_before_symmetry() -> None:
+    """Finding 5: Finney (1998) RMRS-RP-4 Eq. 13 must evaluate U directly in m/s (NOT mph)."""
+    # Independent absolute L/B reference points BEFORE symmetry checks.
+    assert anderson_length_to_breadth(0.0) == pytest.approx(1.0, abs=1e-9)
+    assert anderson_length_to_breadth(2.2352) == pytest.approx(1.59015, abs=1e-5)
+    assert anderson_length_to_breadth(5.0) == pytest.approx(3.19217, abs=1e-5)
+    assert anderson_length_to_breadth(10.0) == pytest.approx(8.0, abs=1e-9)
+    with pytest.raises(ValueError, match="non-negative"):
+        anderson_length_to_breadth(-0.5)
+
+    lb_check = check_finney_length_to_breadth()
+    assert lb_check.status == CheckStatus.PASS
+    assert lb_check.n_cases == len(FINNEY_EQ13_LB_REFERENCES) == 4
+    assert lb_check.n_passed == 4
+    assert check_finney_length_to_breadth(references=()).status == CheckStatus.FAIL
+
+    # With m/s Eq. 13 (L/B = 1.59015), 0-deg flat footprint is 59 burned cells (not 48 from mph bug).
+    sim0 = simulate_symmetric_spread_2d(wind_direction_deg=0.0)
+    assert sim0["burned_cells"] == 59.0
+    assert sim0["length_to_breadth"] == pytest.approx(1.59015, abs=1e-5)
+
+
 def test_e6_cardinal_wind_rotation_symmetry_clean_passes() -> None:
     """Clean 2D symmetric spread must be exact under 0, 90, 180, and 270 deg wind rotations."""
     res = check_cardinal_wind_rotation_symmetry(fault="none")
@@ -108,6 +250,10 @@ def test_e6_cardinal_wind_rotation_symmetry_clean_passes() -> None:
     assert res.min_mask_iou == 1.0
     assert res.max_phi_abs_diff < 1e-9
     assert [c.angle_deg for c in res.comparisons] == [90, 180, 270]
+
+    faulty = check_cardinal_wind_rotation_symmetry(fault="ns_upwind_stencil")
+    assert faulty.status == CheckStatus.FAIL
+    assert faulty.min_mask_iou == pytest.approx(0.4217, abs=1e-3)
 
 
 def test_e6_orthogonal_fault_injections_caught_for_intended_reasons() -> None:

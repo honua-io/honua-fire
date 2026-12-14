@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from collections.abc import Sequence
 from pathlib import Path
@@ -176,15 +177,49 @@ def predict_l2_logistic(model: dict[str, Any], X: np.ndarray) -> np.ndarray:
     return np.asarray(expit(Xs @ coef + bias), dtype=np.float64)
 
 
-def conformal_quantile(scores: np.ndarray, alpha: float) -> float:
-    """Finite-sample upper quantile ceil((n+1)*(1-alpha))/n matching Wave-2 calibration."""
+ConformalQuantileRule = Literal["split_conformal_exact_v2", "historical_wave2_v1"]
+
+
+def conformal_quantile(
+    scores: np.ndarray,
+    alpha: float,
+    *,
+    quantile_rule: ConformalQuantileRule = "split_conformal_exact_v2",
+    upper_bound: float = 1.0,
+) -> float:
+    """Compute finite-sample conformal threshold under an explicitly versioned quantile rule.
+
+    - ``split_conformal_exact_v2`` (default): exact split-conformal order statistic
+      ``k = math.ceil((n + 1) * (1.0 - alpha))``. Returns conservative ``upper_bound``
+      (``1.0`` for bounded ``[0, 1]`` scores) when ``k > n`` or ``n == 0``, and
+      ``sorted_scores[k - 1]`` otherwise.
+    - ``historical_wave2_v1``: faithful reproduction of the archived Wave-2 script
+      (``np.quantile(s, min(1.0, ceil((n+1)*(1-alpha))/n), method='higher')``).
+    """
+    if not (0.0 < alpha < 1.0):
+        raise ValueError(f"alpha must lie strictly in (0, 1), got {alpha}.")
     s = np.asarray(scores, dtype=np.float64)
     s = s[np.isfinite(s)]
     n = len(s)
     if n == 0:
-        return 1.0
-    level = min(1.0, float(np.ceil((n + 1) * (1.0 - alpha)) / n))
-    return float(np.quantile(s, level, method="higher"))
+        return float(upper_bound)
+
+    if quantile_rule == "split_conformal_exact_v2":
+        k = math.ceil((n + 1) * (1.0 - alpha))
+        if k <= 0:
+            return float(np.min(s))
+        if k > n:
+            return float(upper_bound)
+        sorted_scores = np.sort(s)
+        return float(sorted_scores[k - 1])
+
+    if quantile_rule == "historical_wave2_v1":
+        level = min(1.0, float(math.ceil((n + 1) * (1.0 - alpha)) / n))
+        return float(np.quantile(s, level, method="higher"))
+
+    raise ValueError(
+        f"Unknown quantile_rule {quantile_rule!r}; expected 'split_conformal_exact_v2' or 'historical_wave2_v1'."
+    )
 
 
 def fit_zero_label_conformal(
@@ -195,6 +230,7 @@ def fit_zero_label_conformal(
     alpha: float = 0.05,
     mode: Literal["pooled", "hierarchical"] = "pooled",
     fire_safety_quantile: float = 0.85,
+    quantile_rule: ConformalQuantileRule = "split_conformal_exact_v2",
 ) -> dict[str, Any]:
     """Fit class-conditional conformal thresholds strictly on supplied calibration rows."""
     p = np.asarray(cal_probs, dtype=np.float64)
@@ -207,8 +243,8 @@ def fit_zero_label_conformal(
     s0_all = p[~y]
 
     if mode == "pooled":
-        q1 = conformal_quantile(s1_all, alpha)
-        q0 = conformal_quantile(s0_all, alpha)
+        q1 = conformal_quantile(s1_all, alpha, quantile_rule=quantile_rule)
+        q0 = conformal_quantile(s0_all, alpha, quantile_rule=quantile_rule)
     elif mode == "hierarchical":
         q1_fires: list[float] = []
         q0_fires: list[float] = []
@@ -216,24 +252,29 @@ def fit_zero_label_conformal(
             m = fires == f
             p_f, y_f = p[m], y[m]
             if int(y_f.sum()) >= 15:
-                q1_fires.append(conformal_quantile(1.0 - p_f[y_f], alpha))
+                q1_fires.append(
+                    conformal_quantile(1.0 - p_f[y_f], alpha, quantile_rule=quantile_rule)
+                )
             if int((~y_f).sum()) >= 15:
-                q0_fires.append(conformal_quantile(p_f[~y_f], alpha))
+                q0_fires.append(
+                    conformal_quantile(p_f[~y_f], alpha, quantile_rule=quantile_rule)
+                )
         q1 = (
             float(np.quantile(q1_fires, fire_safety_quantile, method="higher"))
             if q1_fires
-            else conformal_quantile(s1_all, alpha)
+            else conformal_quantile(s1_all, alpha, quantile_rule=quantile_rule)
         )
         q0 = (
             float(np.quantile(q0_fires, fire_safety_quantile, method="higher"))
             if q0_fires
-            else conformal_quantile(s0_all, alpha)
+            else conformal_quantile(s0_all, alpha, quantile_rule=quantile_rule)
         )
     else:
         raise ValueError(f"Unknown conformal mode: {mode!r}")
 
     return {
         "mode": mode,
+        "quantile_rule": quantile_rule,
         "alpha": float(alpha),
         "q1": float(q1),
         "q0": float(q0),
@@ -318,6 +359,7 @@ def make_e5_faulty_pipeline(
     stale_block_threshold: float = 0.10,
     alpha: float = 0.05,
     mode: Literal["pooled", "hierarchical"] = "pooled",
+    quantile_rule: ConformalQuantileRule = "split_conformal_exact_v2",
     l2: float = 3.0,
     min_cal_rows: int = 50,
 ) -> PipelineCallable:
@@ -386,6 +428,7 @@ def make_e5_faulty_pipeline(
             inc_codes[cal_mask],
             alpha=alpha,
             mode=mode,
+            quantile_rule=quantile_rule,
         )
         wide = fit_zero_label_conformal(
             p_uni[tr & eligible],
@@ -393,6 +436,7 @@ def make_e5_faulty_pipeline(
             inc_codes[tr & eligible],
             alpha=alpha,
             mode=mode,
+            quantile_rule=quantile_rule,
         )
 
         # Stage 4: Held-out triage decisions
@@ -476,6 +520,7 @@ def make_e5_clean_pipeline(
     stale_block_threshold: float = 0.10,
     alpha: float = 0.05,
     mode: Literal["pooled", "hierarchical"] = "pooled",
+    quantile_rule: ConformalQuantileRule = "split_conformal_exact_v2",
     l2: float = 3.0,
     min_cal_rows: int = 50,
 ) -> PipelineCallable:
@@ -565,6 +610,7 @@ def make_e5_clean_pipeline(
             tr_inc_codes[cal_mask_tr],
             alpha=alpha,
             mode=mode,
+            quantile_rule=quantile_rule,
         )
         wide = fit_zero_label_conformal(
             p_uni_tr[elig_tr],
@@ -572,6 +618,7 @@ def make_e5_clean_pipeline(
             tr_inc_codes[elig_tr],
             alpha=alpha,
             mode=mode,
+            quantile_rule=quantile_rule,
         )
 
         # Stage 4: Held-out triage decisions
@@ -863,6 +910,7 @@ def run_e5_paired_study(
     p_opt_col: str = "p_opt",
     p_uni_col: str = "p_uni",
     mode: Literal["pooled", "hierarchical"] = "pooled",
+    quantile_rule: ConformalQuantileRule = "split_conformal_exact_v2",
     input_digests: dict[str, str] | None = None,
 ) -> E5PairedRunResult:
     """Execute paired faulty-vs-clean E5 pipelines on a prepared structure DataFrame."""
@@ -875,6 +923,7 @@ def run_e5_paired_study(
         "p_opt_col": p_opt_col,
         "p_uni_col": p_uni_col,
         "mode": mode,
+        "quantile_rule": quantile_rule,
     }
     faulty_fn = make_e5_faulty_pipeline(**common_kwargs)
     clean_fn = make_e5_clean_pipeline(**common_kwargs)
@@ -1151,6 +1200,7 @@ def run_e5_historical_mosquito(
     held_out_case: str = "Mosquito",
     cutoff_day: int = 30,
     mode: Literal["pooled", "hierarchical"] = "pooled",
+    quantile_rule: ConformalQuantileRule = "historical_wave2_v1",
 ) -> E5PairedRunResult:
     """Replay the archived Wave-2 Day +30 fixed-score Mosquito calibration leakage audit.
 
@@ -1232,5 +1282,6 @@ def run_e5_historical_mosquito(
         p_opt_col="arm_c_boa_viirs",
         p_uni_col="arm_d_unified",
         mode=mode,
+        quantile_rule=quantile_rule,
         input_digests=digests,
     )

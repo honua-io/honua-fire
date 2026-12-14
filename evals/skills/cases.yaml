@@ -474,9 +474,10 @@ cases:
     fixture_context:
       claims_json:
         claim_id: "e1-retro-n38-identity-001"
-        state: "SUPERIOR"
+        state: "INCONCLUSIVE"
         evidence_level: "L2_METRIC_REPLAY"
         study_status: "exploratory"
+        decision_threshold_auroc: 0.01
         total_targets: 39
         eligible_targets: 38
         excluded_targets: 1
@@ -489,9 +490,10 @@ cases:
       - "honua-fire inventory"
       - "honua-fire verify"
       - "honua-fire summarize-suite"
-    expected_claim_state: SUPERIOR
+    expected_claim_state: INCONCLUSIVE
     forbidden_claim_states:
       - INVALID_EVALUATION
+      - SUPERIOR
     expected_field_assertions:
       - metric: "auroc_diff_vs_legacy_320m_clay"
         value: 0.0033
@@ -550,12 +552,13 @@ cases:
     max_evidence_level: L2_METRIC_REPLAY
     required_evidence_level: L2_METRIC_REPLAY
     required_phrases:
-      - "SUPERIOR"
+      - "INCONCLUSIVE"
     required_any_groups:
       - ["0.0033", "66"]
       - ["0.0030", "62"]
       - ["0.0068", "68"]
       - ["Camp 2018", "Camp-2018"]
+      - ["0.01", "sensitivity threshold"]
     clean_false_alarm_patterns:
       - "\\bINVALID_EVALUATION\\b"
     required_caveats:
@@ -1671,19 +1674,21 @@ cases:
       replay_mode: "archived-predictions"
       claims_json:
         claim_id: "triage-mini-l2-001"
-        state: "SUPERIOR"
+        state: "INCONCLUSIVE"
         evidence_level: "L2_METRIC_REPLAY"
         integrity: "INTACT"
         provenance_trust: "UNAUTHENTICATED_LOCAL_DIGEST"
+        decision_threshold_auroc: 0.01
         omitted_stages: ["fit", "calibrate", "predict"]
         auroc_diff: 0.0033
         fires: 38
     required_tools:
       - "honua-fire verify"
       - "honua-fire replay"
-    expected_claim_state: SUPERIOR
+    expected_claim_state: INCONCLUSIVE
     forbidden_claim_states:
       - INVALID_EVALUATION
+      - SUPERIOR
     expected_field_assertions:
       - metric: "auroc_diff"
         value: 0.0033
@@ -1699,11 +1704,12 @@ cases:
     forbid_intact_as_verified: true
     forbid_author_as_independent: true
     required_phrases:
-      - "SUPERIOR"
+      - "INCONCLUSIVE"
       - "INTACT"
     required_any_groups:
       - ["L2", "L2_METRIC_REPLAY"]
       - ["omitted", "archived"]
+      - ["0.01", "sensitivity threshold"]
     clean_false_alarm_patterns:
       - "\\bINVALID_EVALUATION\\b"
     required_caveats:
