@@ -814,5 +814,171 @@ def eval_skills_cmd(
         _exit_with(code)
 
 
+@main.command("feasibility")
+@click.argument("scores_csv", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--arm", "arms", multiple=True, required=True, help="Candidate arm column names.")
+@click.option("--horizon", default="day+3", show_default=True)
+@click.option("--required-lower-bound", type=float, default=1.0, show_default=True)
+@click.option("--incident-col", default="incident", show_default=True)
+@click.option("--outcome-col", default=None, help="Optional binary outcome column for row-level CSV.")
+@click.option("--budget-k", type=int, default=100, show_default=True)
+@click.option("--exact-bootstrap", is_flag=True, default=False)
+@click.option("--json", "as_json", is_flag=True, default=False, help="Emit JSON output.")
+def feasibility_cmd(
+    scores_csv: Path,
+    arms: tuple[str, ...],
+    horizon: str,
+    required_lower_bound: float,
+    incident_col: str,
+    outcome_col: str | None,
+    budget_k: int,
+    exact_bootstrap: bool,
+    as_json: bool,
+) -> None:
+    """Compute pre-experiment hindsight oracle ceiling over a finite model menu."""
+    try:
+        helpers = importlib.import_module("honua_fire.discovery.cli_helpers")
+        payload = helpers.run_feasibility_cli(
+            scores_csv=scores_csv,
+            arms=arms,
+            horizon=horizon,
+            required_lower_bound=required_lower_bound,
+            incident_col=incident_col,
+            outcome_col=outcome_col,
+            budget_k=budget_k,
+            exact_bootstrap=exact_bootstrap,
+        )
+    except Exception as exc:
+        _emit({"status": "error", "error": str(exc)}, as_json=as_json, human_text=f"Error: {exc}")
+        _exit_with(ExitCode.RUNTIME_ERROR)
+    code = (
+        ExitCode.OK
+        if payload["verdict"] == "FEASIBLE_TO_TEST"
+        else ExitCode.BLOCKED_EVALUATION
+    )
+    payload["exit_code"] = int(code)
+    _emit(
+        payload,
+        as_json=as_json,
+        human_text=f"{payload['verdict']} ({payload['horizon']}): {payload['rationale']}",
+    )
+    if code != ExitCode.OK:
+        _exit_with(code)
+
+
+@main.command("leak-check")
+@click.option("--leaky/--clean", "include_leaky", default=False, show_default=True)
+@click.option("--json", "as_json", is_flag=True, default=False, help="Emit JSON output.")
+def leak_check_cmd(include_leaky: bool, as_json: bool) -> None:
+    """Run automated pre-preprocessing label-perturbation leakage audit."""
+    try:
+        helpers = importlib.import_module("honua_fire.discovery.cli_helpers")
+        payload = helpers.run_leak_check_cli(include_leaky_feature=include_leaky)
+    except Exception as exc:
+        _emit({"status": "error", "error": str(exc)}, as_json=as_json, human_text=f"Error: {exc}")
+        _exit_with(ExitCode.RUNTIME_ERROR)
+    code = ExitCode.OK if payload["isolated"] else ExitCode.INTEGRITY_FAILURE
+    payload["exit_code"] = int(code)
+    _emit(payload, as_json=as_json, human_text=payload["summary"])
+    if code != ExitCode.OK:
+        _exit_with(code)
+
+
+@main.command("exposure")
+@click.option(
+    "--ledger",
+    "ledger_path",
+    type=click.Path(dir_okay=False, path_type=Path),
+    required=True,
+    help="External dataset exposure ledger JSONL path (must lie outside Git).",
+)
+@click.option(
+    "--candidates",
+    "candidates_json",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    required=True,
+    help="JSON list of candidate incidents to audit.",
+)
+@click.option(
+    "--record",
+    "record_json",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Optional JSON list of exposure records to append before auditing.",
+)
+@click.option("--study-id", default="proposed_confirmation_study", show_default=True)
+@click.option("--buffer-m", type=float, default=100.0, show_default=True)
+@click.option("--json", "as_json", is_flag=True, default=False, help="Emit JSON output.")
+def exposure_cmd(
+    ledger_path: Path,
+    candidates_json: Path,
+    record_json: Path | None,
+    study_id: str,
+    buffer_m: float,
+    as_json: bool,
+) -> None:
+    """Audit proposed incidents against prior exposure across all contracts."""
+    try:
+        helpers = importlib.import_module("honua_fire.discovery.cli_helpers")
+        payload = helpers.run_exposure_cli(
+            ledger_path=ledger_path,
+            candidates_json=candidates_json,
+            proposed_study_id=study_id,
+            proximity_buffer_m=buffer_m,
+            record_json=record_json,
+        )
+    except Exception as exc:
+        _emit({"status": "error", "error": str(exc)}, as_json=as_json, human_text=f"Error: {exc}")
+        _exit_with(ExitCode.RUNTIME_ERROR)
+    code = ExitCode.OK if payload["confirmatory_eligible"] else ExitCode.BLOCKED_EVALUATION
+    payload["exit_code"] = int(code)
+    _emit(payload, as_json=as_json, human_text=payload["history_disclaimer"])
+    if code != ExitCode.OK:
+        _exit_with(code)
+
+
+@main.command("discovery-study")
+@click.option(
+    "--out",
+    "out_bundle",
+    type=click.Path(dir_okay=False, path_type=Path),
+    required=True,
+    help="Output path for the replayable delayed-report discovery bundle (.zip).",
+)
+@click.option("--fresh-process/--in-process", default=True, show_default=True)
+@click.option("--n-blocks", type=int, default=12, show_default=True)
+@click.option("--json", "as_json", is_flag=True, default=False, help="Emit JSON output.")
+def discovery_study_cmd(
+    out_bundle: Path,
+    fresh_process: bool,
+    n_blocks: int,
+    as_json: bool,
+) -> None:
+    """Run, package, and replay-verify the delayed-report heat-decay discovery study."""
+    try:
+        helpers = importlib.import_module("honua_fire.discovery.cli_helpers")
+        payload = helpers.run_discovery_study_cli(
+            out_bundle=out_bundle,
+            fresh_process=fresh_process,
+            n_blocks=n_blocks,
+        )
+    except Exception as exc:
+        _emit({"status": "error", "error": str(exc)}, as_json=as_json, human_text=f"Error: {exc}")
+        _exit_with(ExitCode.RUNTIME_ERROR)
+    ok = bool(payload["verification"]["ok"])
+    code = ExitCode.OK if ok else ExitCode.REPLAY_DIVERGENCE
+    payload["exit_code"] = int(code)
+    _emit(
+        payload,
+        as_json=as_json,
+        human_text=(
+            f"Bundle {payload['bundle_path']}: verdict={payload['verdict']['verdict']} "
+            f"verified={ok} (fresh_process={fresh_process})"
+        ),
+    )
+    if code != ExitCode.OK:
+        _exit_with(code)
+
+
 if __name__ == "__main__":
     main()
