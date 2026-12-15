@@ -33,7 +33,7 @@ total_ceiling = 8000
 modules = [
   "__init__.py", "contract.py", "predictions.py", "stats.py", "claims.py",
   "run.py", "sources.py", "modelcards.py", "fit.py", "asof.py", "leakage.py", "physics/",
-  "workspace.py", "ledger.py", "bundle.py",
+  "workspace.py", "ledger.py", "bundle.py", "policy.py", "netguard.py",
 ]
 
 # The complete public interface of each module, described in docs/API.md.
@@ -86,6 +86,11 @@ modules = [
   "NOT_SHOWN", "BundleError", "Level", "Member", "Manifest", "Receipt",
   "build_evidence", "write_bundle", "verify_bundle", "replay_bundle",
 ]
+"policy.py" = [
+  "DEFAULT_LICENCES", "PolicyError", "Policy",
+  "default_policy", "load_policy", "parse_spend_cap", "check_spend", "file_sha256", "check_weights",
+]
+"netguard.py" = ["NetworkRefused", "Transport", "check_url", "check_address", "fetch"]
 "physics/__init__.py" = []
 "physics/_args.py" = []
 "physics/humidity.py" = [
@@ -151,6 +156,12 @@ NOT_SHOWN = [
   "A bundle shows that its parts agree with each other. It does not show who made it.",
   "The checks other than ledger.recorded are taken as stored. They are not run again.",
   "The predictions were not produced again from the recorded inputs.",
+]
+
+[constants."policy.py"]
+DEFAULT_LICENCES = [
+  "apache-2.0", "bsd-2-clause", "bsd-3-clause", "cc-by-4.0", "cc0-1.0", "isc", "mit", "noaa-nodd",
+  "us-public-domain",
 ]
 
 [constants."physics/fwi.py"]

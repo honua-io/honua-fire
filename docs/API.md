@@ -1,7 +1,7 @@
-# honua-fire interface, stages 2, 3a, 3b, 3c, 4a and 4b
+# honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b and 4c
 
 Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build.
-Version 6. Text marked **(v6)** is new or changed since version 5; **(v5)**, **(v4)**, **(v3)** and **(v2)** mark what those versions brought. The last five sections list every change.
+Version 7. Text marked **(v7)** is new or changed since version 6; **(v6)** to **(v2)** mark what those versions brought. The last six sections list every change.
 
 It lists every public name of the modules built so far. Each module sets `__all__` to exactly the names listed for it.
 `tests/standard/test_api.py` checks this, and the values of the public constants. Everything else starts with an underscore.
@@ -11,7 +11,7 @@ Common rules:
 - Every refusal raises `ValueError` or a subclass. Nothing returns a default in place of a refusal.
 - **(v2)** A value of the wrong kind is refused like any other bad value: text or a boolean where a number is expected, a number or text where a boolean is expected, one string where a sequence is expected.
 - Models are pydantic models that are frozen, reject unknown fields and use strict mode, so text is never read as a number or as true or false. Build one from text with `Model.model_validate_json(text)`.
-- No function reads the clock, the environment or the network. No function writes a file except the two `write_` functions, **(v5)** the four functions of ledger.py that add a line and **(v6)** `write_bundle`.
+- No function reads the clock, the environment or the network, **(v7)** except `fetch` of netguard.py, which is the one place the network is used. No function writes a file except the two `write_` functions, **(v5)** the four functions of ledger.py that add a line and **(v6)** `write_bundle`.
 - `__init__.py` exports `__version__` and nothing else.
 
 ## contract.py (rule R1)
@@ -703,11 +703,79 @@ A problem at step 1 ends the check, and so does one at step 2. With no problem t
 
 **`replay_bundle`** does all of `verify_bundle`. With a problem there it returns that receipt. Otherwise it goes on, and the level stays `L1_INTACT` unless step 5 is reached without a problem:
 
-3. Members. The four JSON members are canonical JSON and validate as a `Contract`, a `RunRecord`, a list of `CheckResult`, a `Comparison` or `null`, and a `Claim`; the ledger member parses with `parse_ledger`; the Parquet members read with `read_predictions` and `read_truth`. The contract has the digest of the manifest. The predictions, the run record, the manifest and the claim name one run id. The ledger is not empty and ends at `ledger_head`. A truth that is present has the digest the manifest names. A problem here ends the replay. `verdict` is that of `claims.json` from here on.
+3. Members. The five JSON members other than the manifest are canonical JSON and validate as a `Contract`, a `RunRecord`, a list of `CheckResult`, a `Comparison` or `null`, and a `Claim`; the ledger member parses with `parse_ledger`; the Parquet members read with `read_predictions` and `read_truth`. The contract has the digest of the manifest. The predictions, the run record, the manifest and the claim name one run id. The ledger is not empty and ends at `ledger_head`. A truth that is present has the digest the manifest names. A problem here ends the replay, and `verdict` stays `None`: a bundle whose parts disagree shows no verdict. **(v7)** Without a problem `verdict` is that of `claims.json` from here on.
 4. Truth left out. When `truth_digest` is given and `truth.parquet` is absent, nothing can be recomputed: the receipt has no problem, level `L1_INTACT`, and a note that says so.
 5. Recomputing. `build_evidence` is called with the contract, predictions and truth of the bundle, the stored checks without `ledger.recorded`, and the entries of the ledger member. A refusal there is a problem. Its comparison and claim are compared with `results.json` and `claims.json`, and the claim's checks with `checks.json`: as JSON values, where two numbers of which one is not whole agree when `math.isclose(a, b, rel_tol=REPLAY_REL_TOL, abs_tol=REPLAY_ABS_TOL)`, and everything else agrees when equal and of the same kind. Each difference is a problem that names the member and the field. The ledger member must also hold a `result` line with the contract digest, the run id, the verdict and `claim_digest` of the stored claim. With no problem the level is `L2_RECOMPUTED`.
 
+**(v7)** Stated after stage 4b, as built: `verify_bundle` asks for no order of the members; only stored and deflated members are read, a stored member whose two sizes differ is a problem, and so is an entry with the encrypted bit; whole numbers are compared exactly and a boolean never equals a number; with no truth at all `truth_included` is false and `truth_digest` is `None`; in predictions.py text in place of a `Path`, a text file object and an object that cannot be read or written raise `FormatError`, and so does a corrupt file, while a missing file or a folder raises `OSError`.
+
 The two tolerances are constants of the package. Nothing in a bundle can change them: a manifest with a further key does not validate.
+
+## policy.py (licence, spend and weights; rule R11) **(v7)**
+
+```python
+DEFAULT_LICENCES = ("apache-2.0", "bsd-2-clause", "bsd-3-clause", "cc-by-4.0", "cc0-1.0", "isc", "mit", "noaa-nodd", "us-public-domain")
+
+class PolicyError(ValueError)
+class Policy(BaseModel):
+    licences_allowed: tuple[str, ...]       # passed to check_fit by the caller
+    network_hosts: tuple[str, ...]          # the allow-list of netguard.py
+    spend_cap_usd: float
+
+def default_policy() -> Policy              # DEFAULT_LICENCES, no host, a cap of 0
+def load_policy(path: Path) -> Policy       # Policy.model_validate_json(read_document(path))
+def parse_spend_cap(value: object) -> float
+def check_spend(cost: Cost | None, policy: Policy) -> None
+def file_sha256(path: Path) -> str
+def check_weights(path: Path, card: ModelCard) -> str
+```
+
+The default is offline, free and permissive: no host may be reached, nothing may be spent, and only the licences of `DEFAULT_LICENCES` are allowed. Everything wider is written down in a policy file by a person.
+
+- `Policy` is refused when a licence does not match `[a-z0-9][a-z0-9.+-]*` or is given twice; when a host is given twice or is not a plain host name; when the cap is negative or not finite. A plain host name is lower-case ASCII, at most 253 characters, at least two labels joined by dots, each label 1 to 63 characters of `a-z`, `0-9` and `-` that neither starts nor ends with `-`, and a last label that is not all digits. So an address, a port, a wildcard, a scheme and a path are all refused. All three fields are required in a policy file.
+- `parse_spend_cap` turns what a person typed into a cap. It accepts an `int` or a `float` that is finite and not negative, and text of the form `[0-9]+(\.[0-9]+)?`, nothing around it. It refuses with `PolicyError` everything else: a boolean, `"false"`, `"true"`, `"yes"`, `""`, `" 5"`, `"-1"`, `"1e3"`, `"inf"`, `"nan"`, `"$5"`, `None`. A number too large for a `float` is refused, as a whole number and as text. The digits are ASCII digits. Nothing is ever read as "no cap".
+- `check_spend` returns `None` when `cost` is `None`, or when `cost.estimate_usd <= cost.cap_usd` and `cost.cap_usd <= policy.spend_cap_usd`. Otherwise it raises `PolicyError` with the three amounts. Arguments of the wrong kind are refused.
+- `file_sha256` is the SHA-256 of the file's bytes as lower-case hex, read in pieces.
+- `check_weights` returns `file_sha256(path)` when it equals the `sha256` of the card's `weights`. It raises `PolicyError` when the card names no hash, and when the hashes differ, with both hashes in the message. Weights whose card has no hash cannot be loaded.
+
+## netguard.py (the one way out; rule R11) **(v7)**
+
+```python
+class NetworkRefused(ValueError)
+
+class Transport(Protocol):
+    def resolve(self, host: str) -> Sequence[str]
+    def get(self, host: str, address: str, target: str, timeout_s: float) -> tuple[int, Mapping[str, str], Iterable[bytes]]
+
+def check_url(url: str, policy: Policy) -> str
+def check_address(address: str) -> None
+def fetch(url: str, policy: Policy, *, max_bytes: int, expected_sha256: str | None = None, timeout_s: float = 30.0, transport: Transport | None = None) -> bytes
+```
+
+Only this module imports a network library, and `fetch` is the only function of the package that reaches the network. Every refusal of the guard raises `NetworkRefused`.
+
+`check_url` reads no network. It returns the URL in the form `https://<host><target>`, where the target is the path, `/` when there is none, followed by `?` and the query when the query is not empty. It refuses:
+
+1. a value that is not text, empty text, text that is not ASCII, and text with a space, a control character or a backslash;
+2. any scheme but `https`, written in any case; so `http://`, `file://`, `ftp://`, `s3://` and a GDAL path such as `/vsicurl/https://...` are refused;
+3. user information (`user@`), a fragment, and a `#` anywhere;
+4. a port other than 443;
+5. a host that is not a plain host name as policy.py defines it, after lower-casing; so every address written as a host is refused;
+6. a host that is not, exactly, one of `policy.network_hosts`. A subdomain of an allowed host is another host.
+
+`check_address` takes one address as text and raises unless it is an address of the public internet: `ipaddress.ip_address(address)` must parse, an IPv4-mapped IPv6 address is judged by the IPv4 address inside it, and the address must be global and not multicast. Loopback, private ranges, link-local addresses (the metadata address of a cloud among them), the unspecified address and reserved ranges are all refused.
+
+`fetch`, in this order:
+
+1. refuses arguments of the wrong kind with a plain `ValueError`: `max_bytes` an `int` above 0, `timeout_s` a finite number above 0, `expected_sha256` 64 lower-case hex characters or `None`; a boolean is not a number;
+2. `check_url`;
+3. `transport.resolve(host)`: no address, or one address that `check_address` refuses, refuses the whole call. Nothing is sent before every address has passed;
+4. `transport.get(host, first address, target, timeout_s)`: the connection goes to the address that was checked, never to the name again;
+5. a status other than 200 is refused. A redirect is never followed;
+6. a `Content-Length` that is given twice, is not digits or is above `max_bytes` is refused before the body is read. The body is read piece by piece and the call is refused as soon as more than `max_bytes` have arrived. A body whose length differs from a given `Content-Length` is refused;
+7. with `expected_sha256`, a body with another hash is refused.
+
+It returns the body. With `transport=None` it uses the module's own transport: `socket.getaddrinfo` for the addresses, a TCP connection to the checked address on port 443, TLS with the default context and the host name for the certificate, one `GET` with `Host` and `Connection: close`, no proxy from the environment, no redirect. That transport cannot run without a network; it is read by the checker and run for the first time in the validation stage. Everything else in this module is tested with a transport given by the test.
 
 ## physics/ (reference formulas; rule R10) **(v4)**
 
@@ -908,5 +976,13 @@ New module: bundle.py, stage 4b.
 predictions.py: the two writers and the two readers also take a binary file object.
 
 ledger.py: new public function `parse_ledger`; `read_ledger` is built on it. The three reading functions refuse `entries` that is not a sequence of `Entry`. The answers to the questions of stage 4a are now part of the text; no change to the code follows from them.
+
+Line ceilings: unchanged.
+
+## Changes in version 7
+
+New modules: policy.py and netguard.py, stage 4c.
+
+bundle.py: the receipt of a replay that ends at step 3 has no verdict. The text now says so, as built. The answers to the questions of stage 4b are part of the text; no change to the code follows.
 
 Line ceilings: unchanged.
