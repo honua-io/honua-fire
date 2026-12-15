@@ -15,7 +15,7 @@ total_ceiling = 8000
 "sources.py" = 200
 "fit.py" = 240
 "asof.py" = 120
-"leakage.py" = 600
+"leakage.py" = 400
 "stats.py" = 500
 "claims.py" = 350
 "ledger.py" = 450
@@ -32,7 +32,7 @@ total_ceiling = 8000
 [active]
 modules = [
   "__init__.py", "contract.py", "predictions.py", "stats.py", "claims.py",
-  "run.py", "sources.py", "modelcards.py", "fit.py", "asof.py",
+  "run.py", "sources.py", "modelcards.py", "fit.py", "asof.py", "leakage.py",
 ]
 
 # The complete public interface of each module, described in docs/API.md.
@@ -71,6 +71,9 @@ modules = [
 ]
 "fit.py" = ["check_fit", "check_fit_record"]
 "asof.py" = ["check_asof"]
+"leakage.py" = [
+  "CANARY_KINDS", "CanaryTask", "canary_tasks", "check_clusters_disjoint", "check_label_canary",
+]
 
 # Public constants and the value each must have, written as a literal in its module.
 [constants."contract.py"]
@@ -97,7 +100,10 @@ REQUIRED_CHECKS = [
 ]
 
 [constants."run.py"]
-RUN_SCHEMA = "honua.fire.run.v1"
+RUN_SCHEMA = "honua.fire.run.v2"
+
+[constants."leakage.py"]
+CANARY_KINDS = ["mirror", "draw"]
 
 # Data files of the package, each with its SHA-256. They are standard files: commit unchanged.
 # Any other file under package_root that is not a Python file fails test_data.py.

@@ -57,16 +57,16 @@ A changed contract is a new contract with `supersedes` set.
 - **Cannot catch.** An error in the model's own documentation. Cards are dated so stale ones are visible.
 
 ### R3 Time honesty
-- **Requirement.** In `forecast` mode every prediction has an `issued_at` time, and every input declares the latest data time it used relative to issue. Each source card states its delivery delay. The check fails when data time plus delay is later than issue time. In `hindcast` mode the check is `NOT_APPLICABLE` and the verdict carries `HINDCAST`.
+- **Requirement.** In `forecast` mode every prediction has an `issued_at` time, and every input declares the latest data time it used relative to issue. Each source card states its delivery delay. The check fails when data time plus delay is later than issue time. A fold that was fitted on labels states the time of the newest label it used, and the check fails when that is later than the fold's first forecast. In `hindcast` mode the check is `NOT_APPLICABLE` and the verdict carries `HINDCAST`.
 - **Prevents.** Scoring a "forecast" that used data which only arrived later, such as next-day gridded weather. In this project, made-up timing records were labelled as checked against the archive.
-- **Tested by.** A planted late input fails. The same run declared as a hindcast passes with the stamp.
-- **Cannot catch.** A producer that mis-declares what it used.
+- **Tested by.** A planted late input fails. A fold fitted on labels newer than its first forecast fails. The same run declared as a hindcast passes with the stamp.
+- **Cannot catch.** A producer that mis-declares what it used. A label that was observed before the forecast and published after it: the record gives the time of the label, not the day it became available.
 
 ### R4 No leakage
-- **Requirement.** A cluster MUST NOT be scored by a model fitted on that cluster's labels. The RunRecord lists, for every fold, the clusters scored and the clusters fitted on, and the check compares them. When a run fits anything on study labels the label test is also required: the tool issues a copy of the truth in which the labels of one fold's scored clusters are changed, the producer runs again, and that fold's predictions MUST be identical. A run that fits nothing says so and the label test is `NOT_APPLICABLE`.
+- **Requirement.** A cluster MUST NOT be scored by a model fitted on that cluster's labels. The RunRecord lists, for every fold, the clusters scored and the clusters fitted on, and the check compares them. When a run fits anything on study labels the label test is also required. For every fold the tool issues copies of the truth in which only the labels of that fold's scored clusters are changed, once mirrored and once drawn from other rows. The producer runs again on each copy and once more on the unchanged truth, and the fold's predictions MUST be identical in every one of these runs. When the run on the unchanged truth already differs, the producer does not repeat itself and the test is `NOT_RUN`: it cannot tell a leak from noise. A changed truth is marked synthetic, so a verdict computed on it by mistake carries `SYNTHETIC`. A run that fits nothing says so and the label test is `NOT_APPLICABLE`.
 - **Prevents.** A calibration step that quietly reads held-out labels. The earlier code had two leak detectors and missed 8 of 21 planted leaks.
-- **Tested by.** A catalogue of planted leaks. Each is caught, or is listed here as out of reach with the reason. Clean pipelines pass.
-- **Cannot catch.** Leakage inside a pretrained model's own training data (R2 covers the stated training period only). Leakage through features copied from labels before the data reached the producer. A producer that ignores the changed labels on purpose.
+- **Tested by.** A catalogue of planted leaks, `tests/standard/leak_catalogue.py`. Each is caught, or is listed here as out of reach with the reason. Clean pipelines pass. The test writes the rates to `docs/generated/leak_catalogue.json`.
+- **Cannot catch.** Leakage inside a pretrained model's own training data (R2 covers the stated training period only). A feature copied from the label before the data reached the producer: changing the label does not change the feature. The same row under another id in a training cluster: its label is not changed with the scored one. A value tuned on scored labels in an earlier run and kept outside the run: the reruns read the kept value. A producer that ignores the labels it is given. A record that says nothing was fitted when something was. A choice made with scored labels that neither changed truth flips: the catalogue gives the rate for one such case.
 
 ### R5 Honest statistics
 - **Requirement.** Section 7. One estimand, one deciding interval, a bar set in advance, a floor on the number of clusters.
@@ -169,10 +169,10 @@ TruthSet columns: `unit_id`, `cluster_id`, `truth` (float). File metadata: schem
 Every arm MUST cover exactly the same units as the truth. Duplicates, non-finite values and unknown columns are errors.
 The digest is taken over rows sorted by arm and unit, each written as a canonical JSON array, so it does not depend on how the file was encoded.
 
-### 6.3 RunPlan and RunRecord (`honua.fire.run.v1`)
+### 6.3 RunPlan and RunRecord (`honua.fire.run.v2`)
 
 RunPlan, the input of `check-fit`: model card id or null, the sources fed to the model, every source the run reads, requested variables, area, lead hours, and the first and last scored time.
-RunRecord: the plan that was run, `run_id`, times, code version and digest, weights hash and licence, `fitted` (did this run fit anything on study labels), `folds` (for each fold the clusters scored and the clusters fitted on), `inputs` (source id, data time range, latest data time relative to issue, content digest), `seed`, `device`, `synthetic`, `cost` (estimate and cap).
+RunRecord: the plan that was run, `run_id`, times, code version and digest, weights hash and licence, `fitted` (did this run fit anything on study labels), `folds` (for each fold the clusters scored, the clusters fitted on and the time of the newest label fitted on), `inputs` (source id, data time range, latest data time relative to issue, content digest), `seed`, `device`, `synthetic`, `cost` (estimate and cap).
 
 ### 6.4 Checks
 
@@ -249,3 +249,5 @@ This file and the tests under `tests/standard/` are the standard. The builder co
 A change is a new version, and the outside checker records the hashes of every version.
 
 Version 2, 2026-12-14. Sections 6.3 and 6.7 follow the interface of stage 3a: a plan names the sources fed to the model and the scored span; a card has a name, a publisher, notes and, for a model, the publisher's own test period; a model card no longer lists training sources apart from its inputs; a source card has no coverage and no namespace until a check uses them. The cards became standard files. `docs/API.md` lists the changes to the interface.
+
+Version 3, 2026-12-14. Rule R4 states the label test in full: every fold, two kinds of change, a run on the unchanged truth, and what it cannot catch. Rule R3 covers the labels a fold was fitted on as well as its inputs, so a fold states the time of its newest label and the run format is `honua.fire.run.v2`. The catalogue of planted leaks is a standard file. `docs/API.md` lists the changes to the interface.

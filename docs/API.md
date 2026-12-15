@@ -1,7 +1,7 @@
-# honua-fire interface, stages 2 and 3a
+# honua-fire interface, stages 2, 3a and 3b
 
 Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build.
-Version 2. Text marked **(v2)** is new or changed since version 1. The last section lists every change.
+Version 3. Text marked **(v3)** is new or changed since version 2, and **(v2)** marks what version 2 brought. The last two sections list every change.
 
 It lists every public name of the modules built so far. Each module sets `__all__` to exactly the names listed for it.
 `tests/standard/test_api.py` checks this, and the values of the public constants. Everything else starts with an underscore.
@@ -66,7 +66,7 @@ def load_contract(path: Path) -> Contract
 - `min_clusters_floor` is the smallest n with `2 ** (1 - n) <= alpha / family_size`. It refuses an alpha that is not strictly between 0 and 1 and a family size below 1.
 - `cluster_digest(ids)` is `sha256_hex(canonical_json(sorted(set(ids))))`.
 - `diff` maps a dotted field path such as `"inference.alpha"` to the pair (own value, other value), for every leaf that differs. A list counts as one leaf. Equal contracts give `{}`. **(v2)** The values are those of `model_dump(mode="json")`. An argument that is not a `Contract` is refused.
-- **(v2)** `read_document` reads a `.json`, `.yaml` or `.yml` file as UTF-8 and returns its content as canonical JSON text. The ending is compared without regard to case; any other ending is refused. It refuses a file in which a mapping gives the same key twice, at any depth; a YAML file holding more than one document; a key that is not text; and a value JSON cannot express, such as a date or NaN. Every file this package reads as JSON or YAML goes through this function. In a YAML file a date or a time is therefore written as quoted text.
+- **(v2)** `read_document` reads a `.json`, `.yaml` or `.yml` file as UTF-8 and returns its content as canonical JSON text. The ending is compared without regard to case; any other ending is refused. It refuses a file in which a mapping gives the same key twice, at any depth; a YAML file holding more than one document; a key that is not text; and a value JSON cannot express, such as a date or NaN. Every file this package reads as JSON or YAML goes through this function. In a YAML file a date or a time is therefore written as quoted text. **(v3)** A YAML file that holds no document reads as `null`. A merge key (`<<`) is a key that is not text and is refused. An alias that contains itself is refused; an alias used in two places is accepted.
 - **(v2)** `load_contract(path)` is `Contract.model_validate_json(read_document(path))`. A missing file raises the usual `OSError`, here and in every other function that reads a file.
 
 A contract is refused when:
@@ -266,7 +266,7 @@ Stamps, in this order:
 ## run.py (what was planned and what was run; rules R2, R3, R4, R9) **(v2)**
 
 ```python
-RUN_SCHEMA = "honua.fire.run.v1"
+RUN_SCHEMA = "honua.fire.run.v2"                    # (v3)
 
 class Area(BaseModel):      west: float; south: float; east: float; north: float    # degrees, longitude from -180 to 180
 class RunPlan(BaseModel):
@@ -277,11 +277,11 @@ class RunPlan(BaseModel):
     area: Area | None
     lead_hours: tuple[int, ...]         # forecast lead times asked of the model
     valid_from: datetime; valid_to: datetime    # first and last scored time
-class Fold(BaseModel):      scored: tuple[str, ...]; fitted_on: tuple[str, ...]     # cluster ids
+class Fold(BaseModel):      scored: tuple[str, ...]; fitted_on: tuple[str, ...]; labels_until: datetime | None     # cluster ids; (v3) labels_until
 class InputUse(BaseModel):  source: str; data_from: datetime; data_to: datetime; latest_offset_hours: float | None; digest: str
 class Cost(BaseModel):      estimate_usd: float; cap_usd: float
 class RunRecord(BaseModel):
-    schema_version: Literal["honua.fire.run.v1"]
+    schema_version: Literal["honua.fire.run.v2"]
     run_id: str; plan: RunPlan
     started_at: datetime; finished_at: datetime
     code_version: str; code_digest: str
@@ -308,13 +308,14 @@ Rules for every model of this module and of sources.py and modelcards.py:
 The data time is the cycle (initialisation) time for a source of kind `forecast` and the valid time for any other source.
 `latest_offset_hours` is the largest value of data time minus issue time over all predictions, in hours: -6 means the newest data used was six hours older than the forecast it went into.
 It is `null` when the producer does not state it. `digest` is the SHA-256 of the content read.
+**(v3)** `Fold.labels_until` is the valid time of the newest label the fold was fitted on. It is `null` when the fold was fitted on nothing, and when the producer does not state it.
 
 Refused:
 
 1. `Area`: `west` above `east`, `south` above `north`, a longitude outside -180 to 180, a latitude outside -90 to 90.
 2. `RunPlan`: `input_sources` is empty; `model_inputs` names a source that is not in `input_sources`; a lead hour is negative; `valid_to` is before `valid_from`.
-3. `RunPlan`: `model_card` is `None` and `model_inputs`, `variables` or `lead_hours` is not empty. Or `model_card` is given and `model_inputs` is empty, `variables` is empty or `area` is `None`.
-4. `Fold`: `scored` is empty. A cluster in both `scored` and `fitted_on` is not refused: reporting it is the job of the leak check of stage 3b.
+3. `RunPlan`: `model_card` is `None` and `model_inputs`, `variables` or `lead_hours` is not empty. Or `model_card` is given and `model_inputs` is empty, `variables` is empty or `area` is `None`. **(v3)** A plan that names no model card may still give an area.
+4. `Fold`: `scored` is empty. **(v3)** `labels_until` is given and `fitted_on` is empty. A cluster in both `scored` and `fitted_on` is not refused: reporting it is the job of `check_clusters_disjoint`.
 5. `InputUse`: `data_to` is before `data_from`; `latest_offset_hours` is not finite; `digest` is not 64 lower-case hex characters.
 6. `Cost`: a value is negative or not finite.
 7. `RunRecord`: `run_id`, `code_version`, `device` or a given `label_version` is empty or only spaces; `code_digest` or a given `weights_sha256` is not 64 lower-case hex characters; `finished_at` is before `started_at`; `seed` is negative.
@@ -346,12 +347,12 @@ Which licences are allowed is decided by the caller of `check_fit`.
 
 Refused:
 
-1. `Citation`: `url` does not start with `https://`; `field`, `read_by` or `says` is empty or only spaces.
+1. `Citation`: `url` does not start with `https://`; `field`, `read_by` or `says` is empty or only spaces. **(v3)** Nothing else about the address is checked.
 2. `SourceCard`: `name` or `publisher` is empty or only spaces; `delay_hours` is negative or not finite; a note is empty or only spaces.
-3. `SourceCard`: a citation names a field other than `licence` and `delay_hours`; no citation names `licence`; `delay_hours` is given and no citation names it.
+3. `SourceCard`: a citation names a field other than `licence` and `delay_hours`; no citation names `licence`; `delay_hours` is given and no citation names it. **(v3)** A citation for a field whose value is `None` is allowed, here and in a model card.
 
 `load_source_cards()` reads the cards shipped in `src/honua_fire/data/source_cards/`. With a folder it reads that folder.
-Every entry of the folder must be a file ending in `.yaml`; anything else is refused, and so is an empty folder.
+Every entry of the folder must be a file ending in `.yaml`; anything else is refused, and so is an empty folder. **(v3)** The ending is `.yaml` in lower case: `.YAML` and `.yml` are refused.
 Each file goes through `read_document` and `SourceCard.model_validate_json`. A file whose name before `.yaml` is not the card's id is refused.
 The result is a read-only mapping from id to card, in the order of the ids.
 
@@ -386,6 +387,7 @@ def load_model_cards(folder: Path | None = None) -> Mapping[str, ModelCard]
 `inputs[].source` is a source the model was trained to take. `outputs.area` is a box that contains the output grid: a place outside it is not covered, a place inside it may still lie outside the grid.
 `lead` is the range of lead times the publisher states, or `None` when it states none. `evaluated` is the period the publisher itself tested on.
 `weights.sha256` is the SHA-256 of the weights file, or `None` when the reader has not seen one.
+**(v3)** `inputs` keeps the order given.
 
 Refused:
 
@@ -423,7 +425,7 @@ The scored span is `plan.valid_from.date()` to `plan.valid_to.date()`. It overla
   4. the card states a lead range and a planned lead hour is below `min_hours`, above `max_hours` or not `min_hours` plus a multiple of `step_hours`;
   5. the scored span overlaps `training` and `contract.in_sample_ok` is false. The reason gives both days of that period in ISO form.
 - `NOT_RUN` when the plan has lead hours and the card states no lead range.
-- `PASS` otherwise. When the scored span overlaps `training` and `in_sample_ok` is true, the result carries the stamp `IN_SAMPLE` and the reason gives both days of that period. When the span overlaps `evaluated`, the reason says so and gives both days of that period. Days are in ISO form, and a period the span does not overlap is not named.
+- `PASS` otherwise. When the scored span overlaps `training` and `in_sample_ok` is true, the result carries the stamp `IN_SAMPLE` and the reason gives both days of that period. When the span overlaps `evaluated`, the reason says so and gives both days of that period. Days are in ISO form, and a period the span does not overlap is not named. **(v3)** The stamp and both notes appear on a `PASS` only.
 
 `check_fit`, the check `fit.licence`:
 
@@ -449,11 +451,79 @@ def check_asof(contract: Contract, predictions: PredictionSet, record: RunRecord
 - In `forecast` mode, `FAIL` when any of these holds:
   1. the predictions have no `issued_at` column;
   2. for an input, `latest_offset_hours` plus the `delay_hours` of its source card is above zero: the data was not yet out when the forecast was issued;
-  3. for an input, `data_to` is later than the latest `issued_at` plus `latest_offset_hours`: the record contradicts itself.
-- `NOT_RUN` when nothing fails and the record has no inputs, an input has no `latest_offset_hours`, an input's source has no card, or that card has no `delay_hours`.
+  3. for an input, `data_to` is later than the latest `issued_at` plus `latest_offset_hours`: the record contradicts itself;
+  4. **(v3)** the predictions have an `issued_at` column, and a fold's `labels_until` is later than the earliest `issued_at` among the rows of the fold's scored clusters: the fold was fitted on labels that did not exist when its first forecast was issued.
+- `NOT_RUN` when nothing fails and the record has no inputs, an input has no `latest_offset_hours`, an input's source has no card, or that card has no `delay_hours`. **(v3)** Also when a fold has `fitted_on` entries and no `labels_until`, and when a fold has a `labels_until` and the predictions hold no row of its scored clusters.
 - `PASS` otherwise.
 
-The reason lists every finding of the status reported and names each source concerned.
+The reason lists every finding of the status reported and names each source concerned. **(v3)** For a fold it names the fold's scored clusters.
+
+## leakage.py (the two split checks; rule R4) **(v3)**
+
+```python
+CANARY_KINDS = ("mirror", "draw")
+
+@dataclass(frozen=True)
+class CanaryTask:
+    fold: int                       # position of the fold in record.folds, counted from 0
+    kind: str                       # one of CANARY_KINDS
+    clusters: tuple[str, ...]       # the scored clusters of that fold
+    truth: TruthSet                 # the changed truth the producer has to run on
+
+def canary_tasks(record: RunRecord, truth: TruthSet) -> tuple[CanaryTask, ...]
+def check_clusters_disjoint(contract: Contract, record: RunRecord, predictions: PredictionSet) -> CheckResult
+def check_label_canary(record: RunRecord, predictions: PredictionSet, truth: TruthSet,
+                       reruns: Sequence[tuple[RunRecord, PredictionSet]]) -> CheckResult
+```
+
+`check_clusters_disjoint` gives the check `split.clusters_disjoint`:
+
+- `FAIL` when any of these holds:
+  1. a fold has a cluster in both `scored` and `fitted_on`;
+  2. the clusters scored by the folds of the record are not exactly the clusters of the predictions;
+  3. `cluster_digest` of the clusters of the predictions differs from `contract.split.scored_clusters_digest`;
+  4. the folds do not have the shape of `contract.split.kind`: `holdout` is exactly one fold, `cluster_folds` is two or more folds, and under `leave_one_cluster_out` every fold scores exactly one cluster.
+- `PASS` otherwise.
+
+The reason lists every finding, and under 1 and 2 it names each cluster concerned.
+
+The label test has two halves. `canary_tasks` makes copies of the truth with changed labels. The producer runs again on each copy and once more on the unchanged truth. `check_label_canary` then compares those reruns with the run under test, the baseline.
+
+`canary_tasks(record, truth)` returns the tasks fold by fold in the order of `record.folds`, and within a fold in the order of `CANARY_KINDS`.
+In the truth of a task only the labels of the units whose cluster the fold scores are changed. The rows of `truth.table` are sorted by `unit_id`; let `n` be their number and `base = truth.digest()`.
+
+- `mirror`: let `values` be the distinct labels of the whole truth in ascending order and `m` their number. A label equal to `values[i]` becomes `values[m - 1 - i]`. With two values this swaps them. A fold in which this changes no label has no `mirror` task.
+- `draw`: the label of unit `u` becomes the label that row number `int(sha256_hex(f"{base}:{attempt}:{u}")[:16], 16) % n` has in `truth`, rows counted from 0. `attempt` is the smallest of 0, 1, 2, ... for which at least one label of the fold changes, and it is the same for every unit of the fold.
+
+The changed truth is built with `make_truth`: the same units and clusters, the same `units` text, `synthetic=True`, and the label version `f"{truth.label_version}+canary.{kind}.{tag}"` with `tag = sha256_hex(f"{base}:{cluster_digest(fold.scored)}")[:16]`.
+
+`canary_tasks` refuses when `record.fitted` is false; when `record.label_version` differs from `truth.label_version`; when all labels of the truth are equal; and when a cluster scored by the record has no unit in the truth.
+
+A rerun is given as its RunRecord and its PredictionSet. It may score every fold or only some. A rerun scores a fold of `record` when one of its own folds has the same `scored` clusters.
+A rerun is usable when all of these hold. Otherwise it is left out of the comparison and reported:
+
+1. its predictions carry the `run_id` of its record;
+2. no other rerun has that `run_id`, and it is not the `run_id` of `record`;
+3. its record has `fitted` true;
+4. its `code_digest`, `seed`, `plan`, `weights_sha256` and `inputs` equal those of `record`;
+5. its `label_version` is that of the truth, which makes it a control, or that of a task, which makes it the answer to that task;
+6. a control scores at least one fold of `record`, and an answer scores the fold of its task.
+
+Nothing else of a rerun's record is compared: its times, `device`, `cost`, `synthetic` flag, `code_version` and `labels_until` may differ from the baseline's. Below, a control and an answer are usable reruns.
+
+A rerun repeats the baseline on a fold when its own fold with the same `scored` clusters has the same `fitted_on` clusters, and its rows for those clusters equal the rows of `predictions` for those clusters: the same units, arms, times and prediction values in every column, compared exactly. A rerun whose table has a column the baseline lacks, or lacks one it has, does not repeat it.
+
+`check_label_canary` gives the check `split.label_canary`:
+
+- `NOT_APPLICABLE` when `record.fitted` is false.
+- `NOT_RUN` when `canary_tasks` would refuse for another reason, or when a cluster scored by the record has no row in `predictions`. The reruns are then not looked at.
+- `FAIL` when, for some fold, at least one control scores the fold, every control that scores it repeats the baseline on it, and an answer to one of the fold's tasks does not.
+- `NOT_RUN` when nothing fails and any of these holds: a rerun is not usable; a fold has no control; a control does not repeat the baseline on a fold it scores; a task has no answer.
+- `PASS` otherwise.
+
+The reason lists every finding of the status reported. For an answer that fails it names the rerun's `run_id` and the kind of its task. For a rerun that is not usable it names the `run_id`.
+For a task without an answer it names the label version of the task's truth. For a fold without a control, or whose control differs, it names the fold's scored clusters.
+For a scored cluster without a label or without a prediction it names the cluster, and for label versions that differ it names both.
 
 ## Data files **(v2)**
 
@@ -477,6 +547,19 @@ Shapes: standard normal; Student t with 3 degrees of freedom; and −(X − e^0.
 `bootstrap_false_better` is the same as `false_better` for `percentile_bootstrap_interval` with 2,000 resamples. `sign_flip_false_better` is the share with a two-sided sign-flip p-value of at most alpha and a positive mean.
 **(v2)** Each trial calls `percentile_bootstrap_interval` with its default seed. Coverage uses the same draws with the planted effect added. The file is canonical JSON followed by one newline.
 
+## Generated file: docs/generated/leak_catalogue.json **(v3)**
+
+Written by the slow tier of `tests/standard/test_leak_catalogue.py` when `HONUA_FIRE_WRITE_GENERATED` is `1`. Without it the same test recomputes the table and fails if the committed file differs.
+
+```python
+{"schema": "honua.fire.leak_catalogue.v1", "clusters": 6, "trials": 40, "kinds": ["mirror", "draw"],
+ "entries": [{"name": "clean_linear", "expected": "clean", "labels": "binary", "pass": <share>, "fail": <share>, "not_run": <share>}, ...]}
+```
+
+One entry for each pipeline of `tests/standard/leak_catalogue.py` and each kind of label, with the share of trials in which `split.label_canary` ended `PASS`, `FAIL` and `NOT_RUN`.
+`expected` is `clean` (passes in every trial), `caught` (fails in every trial), `sometimes` (fails in some trials), `out_of_reach` (passes in every trial although it leaks: SPEC rule R4 lists why) or `untestable` (the producer does not repeat itself, so every trial ends `NOT_RUN`).
+The file is canonical JSON followed by one newline.
+
 ## Changes in version 2
 
 New modules: run.py, sources.py, modelcards.py, fit.py and asof.py, and the two card folders.
@@ -498,3 +581,25 @@ Stage 2 modules, behaviour the builder chose and version 2 now states. No change
 
 Standard tests: `test_api.py` also checks the values of the public constants; `test_ceilings.py` also checks that the ceilings add up to no more than the total; `test_data.py` and `test_no_fallback.py` are new.
 Line ceilings: run.py 350 and fit.py 240 are new; modelcards.py 300, sources.py 200, asof.py 120 and stats.py 500 are lower than before. No ceiling was raised and the total is unchanged.
+
+## Changes in version 3
+
+New module: leakage.py, with the checks `split.clusters_disjoint` and `split.label_canary`.
+New standard files: `tests/standard/leak_catalogue.py` and `tests/standard/test_leak_catalogue.py`. New generated file: `docs/generated/leak_catalogue.json`.
+
+Stage 3a modules, changes to the code:
+
+1. run.py: `Fold` gains `labels_until`, and the format is `honua.fire.run.v2`.
+2. asof.py: `check_asof` compares `labels_until` with the fold's first forecast.
+
+Stage 3a modules, behaviour the builder chose and version 3 now states. No change to the code is expected:
+
+3. `read_document`: a YAML file with no document reads as `null`; a merge key and an alias that contains itself are refused; an alias used in two places is accepted.
+4. A card folder takes files ending in `.yaml` in lower case only.
+5. `ModelCard.inputs` keeps the order given.
+6. The `IN_SAMPLE` stamp and the two notes of `fit.model` appear on a `PASS` only.
+7. A plan that names no model card may give an area.
+8. A citation for a field whose value is `None` is allowed.
+9. A citation's `url` is checked for its start only.
+
+Line ceilings: leakage.py 400, lower than before. No ceiling was raised and the total is unchanged.
