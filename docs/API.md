@@ -1,7 +1,7 @@
-# honua-fire interface, stages 2, 3a, 3b, 3c and 4a
+# honua-fire interface, stages 2, 3a, 3b, 3c, 4a and 4b
 
 Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build.
-Version 5. Text marked **(v5)** is new or changed since version 4; **(v4)**, **(v3)** and **(v2)** mark what those versions brought. The last four sections list every change.
+Version 6. Text marked **(v6)** is new or changed since version 5; **(v5)**, **(v4)**, **(v3)** and **(v2)** mark what those versions brought. The last five sections list every change.
 
 It lists every public name of the modules built so far. Each module sets `__all__` to exactly the names listed for it.
 `tests/standard/test_api.py` checks this, and the values of the public constants. Everything else starts with an underscore.
@@ -11,7 +11,7 @@ Common rules:
 - Every refusal raises `ValueError` or a subclass. Nothing returns a default in place of a refusal.
 - **(v2)** A value of the wrong kind is refused like any other bad value: text or a boolean where a number is expected, a number or text where a boolean is expected, one string where a sequence is expected.
 - Models are pydantic models that are frozen, reject unknown fields and use strict mode, so text is never read as a number or as true or false. Build one from text with `Model.model_validate_json(text)`.
-- No function reads the clock, the environment or the network. No function writes a file except the two `write_` functions and, **(v5)**, the four functions of ledger.py that add a line.
+- No function reads the clock, the environment or the network. No function writes a file except the two `write_` functions, **(v5)** the four functions of ledger.py that add a line and **(v6)** `write_bundle`.
 - `__init__.py` exports `__version__` and nothing else.
 
 ## contract.py (rule R1)
@@ -113,10 +113,10 @@ class Aligned:
 
 def make_predictions(columns: Mapping[str, Sequence[object]], *, units: str, synthetic: bool, run_id: str) -> PredictionSet
 def make_truth(columns: Mapping[str, Sequence[object]], *, units: str, synthetic: bool, label_version: str) -> TruthSet
-def write_predictions(predictions: PredictionSet, path: Path) -> None
-def read_predictions(path: Path) -> PredictionSet
-def write_truth(truth: TruthSet, path: Path) -> None
-def read_truth(path: Path) -> TruthSet
+def write_predictions(predictions: PredictionSet, path: Path | BinaryIO) -> None     # (v6) BinaryIO
+def read_predictions(path: Path | BinaryIO) -> PredictionSet
+def write_truth(truth: TruthSet, path: Path | BinaryIO) -> None
+def read_truth(path: Path | BinaryIO) -> TruthSet
 def align(predictions: PredictionSet, truth: TruthSet, arms: Sequence[str]) -> Aligned
 ```
 
@@ -138,6 +138,8 @@ Digest. `PredictionSet.digest()` is `sha256_hex(canonical_json(document))` where
 
 with times written as `YYYY-MM-DDTHH:MM:SS.ffffffZ`. `TruthSet.digest()` is the same with `TRUTH_SCHEMA`, `label_version` in place of `run_id`,
 columns `["unit_id", "cluster_id", "truth"]` and rows sorted by `unit_id`. The digest does not depend on row order, compression or row groups of the file.
+
+**(v6)** The two writers and the two readers take a `Path` or a binary file object such as `io.BytesIO`, so that a bundle can hold the same Parquet bytes without a file on disk. What is written and what is refused does not depend on which of the two is given.
 
 `FormatError` is raised when:
 
@@ -562,6 +564,7 @@ class Entry(BaseModel):
     payload: dict[str, Any]; prev: str; hash: str
     def line(self) -> str                   # the line as stored, without the newline
 
+def parse_ledger(data: bytes) -> tuple[Entry, ...]      # (v6)
 def read_ledger(path: Path) -> tuple[Entry, ...]
 def declare(workspace: Workspace, contract: Contract, *, at: datetime) -> Entry
 def record_look(workspace: Workspace, contract: Contract, predictions: PredictionSet, truth: TruthSet | None, *, at: datetime) -> Entry
@@ -593,6 +596,8 @@ The payload of each kind has exactly these keys:
 | `result` | `run_id`; `verdict`: the verdict's name; `claim_digest` | An earlier `look` line has the same `contract_digest` and `run_id` |
 | `prior` | `namespace`: matches `[a-z][a-z0-9_]*`; `clusters`: sorted, each once, not empty; `where`: text, not empty | |
 
+**(v6)** `parse_ledger` does the same for the bytes of a ledger; `read_ledger(path)` is `parse_ledger` of the bytes of the file, and `()` for a file that does not exist. No bytes give `()`.
+
 `read_ledger` returns the lines of a whole, valid file, in order. A file that does not exist reads as `()`: that is a ledger nobody has written to. It raises `LedgerError` for anything else that is not exactly as described above: a last line without its newline, an empty line, a line that is not in canonical form, a key given twice, a wrong `seq`, `prev` or `hash`, an unknown kind, a payload with a missing or an extra key, a value of the wrong kind, a broken rule of the table. One changed, removed, added or moved line therefore makes the whole file unreadable, with one exception: the newest lines can be cut off, or written again with fresh hashes, and the file still reads. `contains_head` is for that.
 
 **Adding a line.** The four writers add one line and return it. Each:
@@ -609,13 +614,100 @@ Writers in several processes at once lose no line and leave a valid file. A refu
 - `record_result` adds a `result` line for `claim.contract_digest` and `claim.run_id`. It refuses with `LedgerError` when no `look` line has that digest and run id.
 - `record_prior` enters clusters that were examined before this tool existed. `clusters` is a list or a tuple of non-empty texts, not empty; it is stored sorted with each id once.
 
-**Reading.** These three take the entries `read_ledger` returned and read no file.
+**(v6)** Stated after stage 4a, as built: a file of 0 bytes reads as `()`; a cluster id in a line is non-empty text and the ids ascend strictly, with no further pattern; the `contract` of a `declare` line equals the full dump of the contract, defaults included; `ts` is a real date and time; `verdict` is the name of a verdict; `read_ledger` follows a symbolic link and only the writers refuse one; a path that is a folder is refused by the reader and by the writers. Readers take no lock: a read that falls in the middle of another process's write may be refused once as an incomplete file, and never returns wrong lines.
+
+**Reading.** These three take the entries `read_ledger` returned and read no file. **(v6)** Each refuses `entries` that is not a sequence of `Entry`.
 
 - `contains_head(entries, head)` is true when `head` is `GENESIS` or the `hash` of one of the entries. A bundle carries the head of its ledger; a ledger that no longer contains that head has lost lines or is another ledger. A `head` that is not 64 lower-case hex characters is refused.
 - `check_recorded` returns the check `ledger.recorded`. A look *matches* when its `contract_digest`, `run_id`, `predictions_digest` and `truth_digest` equal those of the arguments. `PASS` when a look matches; otherwise `FAIL`, with a reason. It never returns another status and carries no stamp.
 - `exposure` describes the first matching look, and refuses with `LedgerError` when none matches. With `namespace` the cluster namespace of `contract`:
   - `clusters_seen_before` holds, sorted, each cluster of that look that an earlier line also holds under the same namespace, where an earlier line is a `prior` line with this namespace, or a `look` line that has a truth digest, whose contract has this cluster namespace, and which is not an equal look (same contract digest, predictions digest and truth digest). A look without truth has seen no outcome and counts for nothing. The run id plays no part beyond the digests.
   - `declared_before_look` is true unless the question was changed after a look. Follow `supersedes` from `contract` through the contracts the ledger declares. It is false when a contract on that path is not declared in the ledger, or has a `look` line with a truth digest that stands before the `declare` line of `contract`. A contract that supersedes nothing gives true.
+
+## bundle.py (evidence that can be recomputed; rule R8) **(v6)**
+
+```python
+BUNDLE_SCHEMA = "honua.fire.bundle.v1"
+MEMBERS = ("manifest.json", "contract.json", "predictions.parquet", "truth.parquet", "run_record.json",
+           "checks.json", "results.json", "claims.json", "ledger_excerpt.jsonl")
+MAX_MEMBER_BYTES = 268_435_456
+MAX_BUNDLE_BYTES = 1_073_741_824
+REPLAY_REL_TOL = 1e-9
+REPLAY_ABS_TOL = 1e-12
+NOT_SHOWN = (
+    "A bundle shows that its parts agree with each other. It does not show who made it.",
+    "The checks other than ledger.recorded are taken as stored. They are not run again.",
+    "The predictions were not produced again from the recorded inputs.",
+)
+
+class BundleError(ValueError)
+class Level(StrEnum):       L1_INTACT = "L1_INTACT"; L2_RECOMPUTED = "L2_RECOMPUTED"
+class Member(BaseModel):    sha256: str; size: int
+class Manifest(BaseModel):
+    schema_version: Literal["honua.fire.bundle.v1"]
+    package_version: str; ledger_head: str; contract_digest: str; run_id: str
+    truth_included: bool; truth_digest: str | None
+    members: dict[str, Member]
+class Receipt(BaseModel):
+    bundle_sha256: str
+    level: Level | None
+    problems: tuple[str, ...]; notes: tuple[str, ...]
+    contract_digest: str | None; run_id: str | None; ledger_head: str | None
+    verdict: Verdict | None
+    does_not_show: tuple[str, ...]
+
+def build_evidence(contract: Contract, predictions: PredictionSet, truth: TruthSet | None, checks: Sequence[CheckResult], entries: Sequence[Entry]) -> tuple[Comparison | None, Claim]
+def write_bundle(path: Path, *, contract: Contract, predictions: PredictionSet, truth: TruthSet | None, run_record: RunRecord, checks: Sequence[CheckResult], entries: Sequence[Entry], include_truth: bool = True) -> Manifest
+def verify_bundle(path: Path) -> Receipt
+def replay_bundle(path: Path) -> Receipt
+```
+
+**One way to a claim.** `build_evidence` is the only place where a comparison and a claim are made from data. The evaluation of a later stage, `write_bundle` and `replay_bundle` all call it, so a bundle cannot hold a result that its own data does not give.
+
+1. `checks` is a list or a tuple of `CheckResult`. It must not hold `ledger.recorded`: that check is worked out here.
+2. The comparison is `compare(contract, predictions, truth)`, and `None` when `truth` is `None`.
+3. The exposure is `exposure(entries, contract, predictions, truth)` of ledger.py. No matching look in `entries` is therefore refused with `LedgerError`: nothing is evaluated that the ledger has not recorded.
+4. The claim is `build_claim(contract, [*checks, recorded], comparison, exposure, run_id=predictions.run_id, truth_available=truth is not None)`, where `recorded` is `CheckResult(check="ledger.recorded", status=PASS)`.
+
+Every refusal of the functions it calls is passed on.
+
+**The file.** A zip with the members of `MEMBERS`, in that order, and nothing else; `truth.parquet` may be absent. Members are stored or deflated.
+
+| Member | Content |
+|---|---|
+| `manifest.json` | `canonical_json` of the `Manifest` |
+| `contract.json` | `contract.canonical_json()` |
+| `predictions.parquet`, `truth.parquet` | as `write_predictions` and `write_truth` write them |
+| `run_record.json` | `canonical_json(run_record.model_dump(mode="json"))` |
+| `checks.json` | `canonical_json` of the list of the claim's checks, each as `model_dump(mode="json")` |
+| `results.json` | `canonical_json(comparison.model_dump(mode="json"))`, or `null` when there is no comparison |
+| `claims.json` | `canonical_json(claim.model_dump(mode="json"))` |
+| `ledger_excerpt.jsonl` | every line of `entries`, each followed by a newline: the whole ledger as it stood |
+
+The manifest: `package_version` is `honua_fire.__version__`; `ledger_head` is the `hash` of the last entry; `contract_digest` and `run_id` are those of the contract and the predictions; `truth_digest` is `truth.digest()`, and `None` when there was no truth; `truth_included` says whether `truth.parquet` is there; `members` maps every other member that is present to the SHA-256 of its bytes and their number. A `Manifest` is refused when a digest or a hash is not 64 lower-case hex characters, a size is negative, a text is empty, or truth is included and `truth_digest` is `None`.
+
+**`write_bundle`** calls `build_evidence` and writes the file. It refuses, and creates nothing:
+
+1. a `path` that is not a `Path`, does not end in `.firebundle`, already exists (a link counts), or whose folder does not exist;
+2. an `include_truth` that is not a boolean, and a `run_record` that is not a `RunRecord` or whose `run_id` is not that of the predictions;
+3. with `BundleError`, entries that hold no `result` line with this contract digest, this run id and `claim_digest` of the claim just built. The result is recorded in the ledger first, then bundled.
+
+With `include_truth=False` the truth is used and left out of the file. The file is created with exclusive creation, never over another file. It returns the manifest.
+
+**`verify_bundle`** reads the file without unpacking it to disk and returns a receipt. It raises only for a `path` that is not a `Path`, a file that does not exist (`OSError`), and, with `BundleError`, a file larger than `MAX_BUNDLE_BYTES`, which is not read. Everything else that is wrong becomes a text in `problems`, and each text names the member it is about.
+
+1. Structure. The file is a zip. The member names are those of `MEMBERS`, each at most once, `truth.parquet` or not, and no other. No member is encrypted. No member states a size above `MAX_MEMBER_BYTES`, the stated sizes together do not pass `MAX_BUNDLE_BYTES`, and no member yields more or fewer bytes than it states. Reading stops at the stated size.
+2. Manifest. `manifest.json` is canonical JSON (its text equals `canonical_json` of its value, so a key given twice, spaces or a NaN make it unreadable) and validates as a `Manifest`. It lists exactly the other members present, each with the hash and size of its bytes, and `truth_included` is true exactly when `truth.parquet` is present.
+
+A problem at step 1 ends the check, and so does one at step 2. With no problem the level is `L1_INTACT`; otherwise it is `None`. `contract_digest`, `run_id` and `ledger_head` are those of the manifest once it validates, and `None` before. `verdict` is `None`. `bundle_sha256` is the SHA-256 of the file. `does_not_show` is `NOT_SHOWN`, always.
+
+**`replay_bundle`** does all of `verify_bundle`. With a problem there it returns that receipt. Otherwise it goes on, and the level stays `L1_INTACT` unless step 5 is reached without a problem:
+
+3. Members. The four JSON members are canonical JSON and validate as a `Contract`, a `RunRecord`, a list of `CheckResult`, a `Comparison` or `null`, and a `Claim`; the ledger member parses with `parse_ledger`; the Parquet members read with `read_predictions` and `read_truth`. The contract has the digest of the manifest. The predictions, the run record, the manifest and the claim name one run id. The ledger is not empty and ends at `ledger_head`. A truth that is present has the digest the manifest names. A problem here ends the replay. `verdict` is that of `claims.json` from here on.
+4. Truth left out. When `truth_digest` is given and `truth.parquet` is absent, nothing can be recomputed: the receipt has no problem, level `L1_INTACT`, and a note that says so.
+5. Recomputing. `build_evidence` is called with the contract, predictions and truth of the bundle, the stored checks without `ledger.recorded`, and the entries of the ledger member. A refusal there is a problem. Its comparison and claim are compared with `results.json` and `claims.json`, and the claim's checks with `checks.json`: as JSON values, where two numbers of which one is not whole agree when `math.isclose(a, b, rel_tol=REPLAY_REL_TOL, abs_tol=REPLAY_ABS_TOL)`, and everything else agrees when equal and of the same kind. Each difference is a problem that names the member and the field. The ledger member must also hold a `result` line with the contract digest, the run id, the verdict and `claim_digest` of the stored claim. With no problem the level is `L2_RECOMPUTED`.
+
+The two tolerances are constants of the package. Nothing in a bundle can change them: a manifest with a further key does not validate.
 
 ## physics/ (reference formulas; rule R10) **(v4)**
 
@@ -806,5 +898,15 @@ physics/humidity.py, two small changes:
 2. A `dewpoint_c` outside its range is refused with a message that names `dewpoint_c`, not `temp_c`.
 
 leakage.py: no change. For the record, version 4 meant what the builder did: each rerun is a 2-tuple, and the whole of `reruns` is checked before the other arguments.
+
+Line ceilings: unchanged.
+
+## Changes in version 6
+
+New module: bundle.py, stage 4b.
+
+predictions.py: the two writers and the two readers also take a binary file object.
+
+ledger.py: new public function `parse_ledger`; `read_ledger` is built on it. The three reading functions refuse `entries` that is not a sequence of `Entry`. The answers to the questions of stage 4a are now part of the text; no change to the code follows from them.
 
 Line ceilings: unchanged.

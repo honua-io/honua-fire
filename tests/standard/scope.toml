@@ -33,7 +33,7 @@ total_ceiling = 8000
 modules = [
   "__init__.py", "contract.py", "predictions.py", "stats.py", "claims.py",
   "run.py", "sources.py", "modelcards.py", "fit.py", "asof.py", "leakage.py", "physics/",
-  "workspace.py", "ledger.py",
+  "workspace.py", "ledger.py", "bundle.py",
 ]
 
 # The complete public interface of each module, described in docs/API.md.
@@ -78,8 +78,13 @@ modules = [
 "workspace.py" = ["LEDGER_NAME", "Workspace", "open_workspace"]
 "ledger.py" = [
   "GENESIS", "KINDS", "LedgerError", "Entry",
-  "read_ledger", "declare", "record_look", "record_result", "record_prior",
+  "parse_ledger", "read_ledger", "declare", "record_look", "record_result", "record_prior",
   "claim_digest", "contains_head", "check_recorded", "exposure",
+]
+"bundle.py" = [
+  "BUNDLE_SCHEMA", "MEMBERS", "MAX_MEMBER_BYTES", "MAX_BUNDLE_BYTES", "REPLAY_REL_TOL", "REPLAY_ABS_TOL",
+  "NOT_SHOWN", "BundleError", "Level", "Member", "Manifest", "Receipt",
+  "build_evidence", "write_bundle", "verify_bundle", "replay_bundle",
 ]
 "physics/__init__.py" = []
 "physics/_args.py" = []
@@ -131,6 +136,22 @@ LEDGER_NAME = "ledger.jsonl"
 [constants."ledger.py"]
 GENESIS = "0000000000000000000000000000000000000000000000000000000000000000"
 KINDS = ["declare", "look", "result", "prior"]
+
+[constants."bundle.py"]
+BUNDLE_SCHEMA = "honua.fire.bundle.v1"
+MEMBERS = [
+  "manifest.json", "contract.json", "predictions.parquet", "truth.parquet", "run_record.json",
+  "checks.json", "results.json", "claims.json", "ledger_excerpt.jsonl",
+]
+MAX_MEMBER_BYTES = 268435456
+MAX_BUNDLE_BYTES = 1073741824
+REPLAY_REL_TOL = 1e-9
+REPLAY_ABS_TOL = 1e-12
+NOT_SHOWN = [
+  "A bundle shows that its parts agree with each other. It does not show who made it.",
+  "The checks other than ledger.recorded are taken as stored. They are not run again.",
+  "The predictions were not produced again from the recorded inputs.",
+]
 
 [constants."physics/fwi.py"]
 DMC_DAY_LENGTH = [6.5, 7.5, 9.0, 12.8, 13.9, 13.9, 12.4, 10.9, 9.4, 8.0, 7.0, 6.0]
