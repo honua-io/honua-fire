@@ -1,0 +1,27 @@
+# Standard file, owned by the outside checker. Commit unchanged.
+# Each field repeats what the publisher states. Citations give the page, the day read and the words relied on.
+id: era5
+name: ERA5 reanalysis
+publisher: ECMWF for the Copernicus Climate Change Service
+kind: reanalysis
+licence: cc-by-4.0
+delay_hours: 120.0
+citations:
+  - field: licence
+    url: "https://cds.climate.copernicus.eu/datasets/reanalysis-era5-single-levels?tab=overview"
+    read_on: "2026-12-14"
+    read_by: outside checker
+    says: "Licence: CC-BY licence"
+  - field: licence
+    url: "https://cds.climate.copernicus.eu/api/catalogue/v1/collections/reanalysis-era5-single-levels"
+    read_on: "2026-12-14"
+    read_by: outside checker
+    says: '"license":"CC-BY-4.0"'
+  - field: delay_hours
+    url: "https://cds.climate.copernicus.eu/datasets/reanalysis-era5-single-levels?tab=overview"
+    read_on: "2026-12-14"
+    read_by: outside checker
+    says: "ERA5 is updated daily with a latency of about 5 days."
+notes:
+  - "delay_hours is the publisher's about 5 days written as 120 hours, counted from the valid time."
+  - "The publisher says the early release, ERA5T, could differ from the final release 2 to 3 months later."

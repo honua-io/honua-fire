@@ -1,19 +1,22 @@
 # Standard file, owned by the outside checker. Commit unchanged.
 # A new version arrives with each stage block.
-stage = 2
+stage = 3
 package_root = "src/honua_fire"
 total_ceiling = 8000
 
 # Line ceilings. A key ending in "/" is a folder and its ceiling is the folder total.
+# The ceilings together stay at or under total_ceiling.
 [ceilings]
 "__init__.py" = 100
 "contract.py" = 450
 "predictions.py" = 400
-"modelcards.py" = 350
-"sources.py" = 300
-"asof.py" = 350
+"run.py" = 350
+"modelcards.py" = 300
+"sources.py" = 200
+"fit.py" = 240
+"asof.py" = 120
 "leakage.py" = 600
-"stats.py" = 700
+"stats.py" = 500
 "claims.py" = 350
 "ledger.py" = 450
 "bundle.py" = 800
@@ -27,7 +30,10 @@ total_ceiling = 8000
 
 # Modules that may exist at this stage. A Python file under package_root outside these fails.
 [active]
-modules = ["__init__.py", "contract.py", "predictions.py", "stats.py", "claims.py"]
+modules = [
+  "__init__.py", "contract.py", "predictions.py", "stats.py", "claims.py",
+  "run.py", "sources.py", "modelcards.py", "fit.py", "asof.py",
+]
 
 # The complete public interface of each module, described in docs/API.md.
 [api]
@@ -37,7 +43,8 @@ modules = ["__init__.py", "contract.py", "predictions.py", "stats.py", "claims.p
   "Metric", "Rule", "TimingMode", "SplitKind", "Status",
   "Entity", "Arms", "MetricSpec", "Decision", "Inference", "Timing", "Split", "Exemption",
   "Contract",
-  "canonical_json", "sha256_hex", "min_clusters_floor", "cluster_digest", "load_contract",
+  "canonical_json", "sha256_hex", "min_clusters_floor", "cluster_digest", "read_document",
+  "load_contract",
 ]
 "predictions.py" = [
   "PREDICTIONS_SCHEMA", "TRUTH_SCHEMA", "FormatError", "PredictionSet", "TruthSet", "Aligned",
@@ -54,6 +61,53 @@ modules = ["__init__.py", "contract.py", "predictions.py", "stats.py", "claims.p
   "CLAIM_SCHEMA", "REQUIRED_CHECKS", "Verdict", "CheckStatus", "Stamp", "CheckResult",
   "Exposure", "Claim", "decide", "build_claim", "format_number",
 ]
+"run.py" = [
+  "RUN_SCHEMA", "Area", "RunPlan", "Fold", "InputUse", "Cost", "RunRecord",
+  "load_run_plan", "load_run_record",
+]
+"sources.py" = ["Citation", "SourceCard", "load_source_cards", "check_inputs_present"]
+"modelcards.py" = [
+  "CardInput", "CardOutput", "LeadRange", "Period", "Weights", "ModelCard", "load_model_cards",
+]
+"fit.py" = ["check_fit", "check_fit_record"]
+"asof.py" = ["check_asof"]
+
+# Public constants and the value each must have, written as a literal in its module.
+[constants."contract.py"]
+SCHEMA_VERSION = "honua.fire.contract.v2"
+DEFAULT_ALPHA = 0.05
+EXEMPTABLE_CHECKS = ["split.label_canary"]
+
+[constants."predictions.py"]
+PREDICTIONS_SCHEMA = "honua.fire.predictions.v1"
+TRUTH_SCHEMA = "honua.fire.truth.v1"
+
+[constants."stats.py"]
+SIGN_FLIP_EXACT_MAX = 20
+SIGN_FLIP_RESAMPLES = 100000
+SIGN_FLIP_SEED = 20261214
+BOOTSTRAP_RESAMPLES = 10000
+BOOTSTRAP_SEED = 20261214
+
+[constants."claims.py"]
+CLAIM_SCHEMA = "honua.fire.claim.v1"
+REQUIRED_CHECKS = [
+  "fit.model", "fit.licence", "time.asof", "split.clusters_disjoint", "split.label_canary",
+  "inputs.present", "ledger.recorded",
+]
+
+[constants."run.py"]
+RUN_SCHEMA = "honua.fire.run.v1"
+
+# Data files of the package, each with its SHA-256. They are standard files: commit unchanged.
+# Any other file under package_root that is not a Python file fails test_data.py.
+[data.files]
+"data/model_cards/corrdiff_us_gefs_hrrr.yaml" = "8c2fb54e58077f128eeb61adb596b33d3f952a6f3898769d0a5ca11383cc9a68"
+"data/model_cards/fourcastnet3.yaml" = "2a5a8cf6108b8eeb6ff9dcd74ed0240327afe15e861701386532cb9b9f36b116"
+"data/source_cards/era5.yaml" = "653e5dd3f487c769fda1bb34bdc81ca5c095f9230260b9e439796e8d65700efc"
+"data/source_cards/gefs.yaml" = "eb68874ac2e1e472a13e4eb3246f9564ab63f1fb467223729453288e9bf430ea"
+"data/source_cards/gfs.yaml" = "1b1f5743b11b2121eb8e63dc79a5f2648c650545d69f254698e623b453b54b87"
+"data/source_cards/hrrr.yaml" = "8b5f987c192074b69bd50f175beca45ebbcca81d2a304a15c266179347fd9425"
 
 [tooling]
 line_length = 100
@@ -115,3 +169,10 @@ value_roots = ["docs/generated/", "tests/standard/scope.toml", "pyproject.toml"]
 [rule_tags]
 rules = 13
 other = ["SEAM", "TOOL"]
+
+# Rule R9. Calls that fill or skip missing values. Findings are listed by test_no_fallback.py.
+[no_fallback]
+calls = [
+  "nan_to_num", "fillna", "ffill", "bfill", "interpolate", "nanmean", "nansum", "nanmedian",
+  "nanstd", "nanvar", "nanmin", "nanmax", "nanquantile", "nanpercentile", "dropna",
+]

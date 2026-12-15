@@ -1,0 +1,67 @@
+# Standard file, owned by the outside checker. Commit unchanged.
+# Each field repeats what the publisher states. Citations give the page, the day read and the words relied on.
+id: corrdiff_us_gefs_hrrr
+name: CorrDiff US GEFS-HRRR
+publisher: NVIDIA
+version: v1
+inputs:
+  - source: gefs
+    variables: [u10m, v10m, t2m, r2m, sp, msl, tcwv,
+                u1000, u925, u850, u700, u500, u250,
+                v1000, v925, v850, v700, v500, v250,
+                z1000, z925, z850, z700, z500, z200,
+                t1000, t925, t850, t700, t500, t100,
+                r1000, r925, r850, r700, r500, r100]
+outputs:
+  variables: [u10m, v10m, t2m, tp, csnow, cicep, cfrzr, crain]
+  grid: "3-km Lambert conformal grid over the contiguous United States, 1056 by 1792 points, a cropped window of the HRRR grid"
+  area: {west: -135.0, south: 21.0, east: -60.0, north: 53.0}
+lead: null
+training: {start: "2020-12-02", end: "2023-12-31"}
+evaluated: {start: "2024-01-01", end: "2024-07-31"}
+licence: nvidia-ai-foundation-models-community
+weights:
+  location: "https://catalog.ngc.nvidia.com/orgs/nim/teams/nvidia/models/earth2-corrdiff-us-gefs-hrrr"
+  sha256: null
+citations:
+  - field: inputs
+    url: "https://docs.api.nvidia.com/nim/reference/nvidia-corrdiff"
+    read_on: "2026-12-14"
+    read_by: outside checker
+    says: 'Input weather variables: "u10m", "v10m", "t2m", "r2m", "sp", "msl","tcwv", "u1000", "u925", "u850", "u700", "u500", "u250", "v1000", "v925", "v850", "v700", "v500", "v250", "z1000", "z925", "z850", "z700", "z500", "z200", "t1000", "t925", "t850", "t700", "t500", "t100", "r1000", "r925", "r850", "r700", "r500", "r100"'
+  - field: inputs
+    url: "https://docs.api.nvidia.com/nim/reference/nvidia-corrdiff"
+    read_on: "2026-12-14"
+    read_by: outside checker
+    says: "Training Dataset: GEFS data for the date range of 2020/12/02 to 2023/12/31."
+  - field: outputs
+    url: "https://docs.api.nvidia.com/nim/reference/nvidia-corrdiff"
+    read_on: "2026-12-14"
+    read_by: outside checker
+    says: 'Output weather variables: "u10m", "v10m", "t2m", "tp", "csnow", "cicep", "cfrzr", "crain". 3-km lambert-conformal projection over CONUS. Output resolution: [1056, 1792]. The output is on a cropped window of the grid used by HRRR.'
+  - field: outputs
+    url: "https://docs.nvidia.com/nim/earth-2/corrdiff/latest/quickstart-guide.html"
+    read_on: "2026-12-14"
+    read_by: outside checker
+    says: "# Crop to bounding box [225, 21, 300, 53]"
+  - field: training
+    url: "https://docs.api.nvidia.com/nim/reference/nvidia-corrdiff"
+    read_on: "2026-12-14"
+    read_by: outside checker
+    says: "GEFS data for the date range of 2020/12/02 to 2023/12/31. HRRR data for the date range of 2020/12/02 to 2023/12/31."
+  - field: evaluated
+    url: "https://docs.api.nvidia.com/nim/reference/nvidia-corrdiff"
+    read_on: "2026-12-14"
+    read_by: outside checker
+    says: "Evaluation Dataset: GEFS data for the date range of 2024/01/01 to 2024/07/31. HRRR data for the date range of 2024/01/01 to 2024/07/31."
+  - field: licence
+    url: "https://catalog.ngc.nvidia.com/orgs/nim/teams/nvidia/models/earth2-corrdiff-us-gefs-hrrr"
+    read_on: "2026-12-14"
+    read_by: outside checker
+    says: "The NIM container is governed by the NVIDIA AI Product Agreement; and the use of this model is governed by the NVIDIA AI Foundation Models Community License."
+notes:
+  - "The outputs hold no humidity and no radiation variable. r2m is an input only."
+  - "The page heads the input as 38 variables plus lead time and names 37. Its quickstart joins the 37 fields with one lead-time field counted in steps of 3 hours, while the reference page says lead time in hours."
+  - "No range of lead times is stated on the pages read, so lead is empty."
+  - "The publisher gives the output grid as coordinate files, not as bounds. The area here is the input box of the quickstart, 225 to 300 degrees east and 21 to 53 north. That the output grid lies inside this box is assumed, not stated by the publisher. A place inside the box can still lie outside the output grid."
+  - "No weights hash was read."

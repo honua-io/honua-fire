@@ -1,6 +1,6 @@
 # honua-fire specification: what counts as a fair test
 
-Version 1, draft for approval. Written by the outside checker. Changes need the owner's approval (section 12).
+Version 2, draft. Written by the outside checker. The owner accepted version 1 as a draft that may change; section 12 lists what changed.
 
 MUST and MUST NOT mark requirements that a test enforces. Every rule names what it cannot catch.
 
@@ -171,7 +171,7 @@ The digest is taken over rows sorted by arm and unit, each written as a canonica
 
 ### 6.3 RunPlan and RunRecord (`honua.fire.run.v1`)
 
-RunPlan, the input of `check-fit`: model card id or null, input source ids, requested variables, area, lead hours.
+RunPlan, the input of `check-fit`: model card id or null, the sources fed to the model, every source the run reads, requested variables, area, lead hours, and the first and last scored time.
 RunRecord: the plan that was run, `run_id`, times, code version and digest, weights hash and licence, `fitted` (did this run fit anything on study labels), `folds` (for each fold the clusters scored and the clusters fitted on), `inputs` (source id, data time range, latest data time relative to issue, content digest), `seed`, `device`, `synthetic`, `cost` (estimate and cap).
 
 ### 6.4 Checks
@@ -192,9 +192,11 @@ When truth may not be redistributed it is left out, and the bundle can reach lev
 
 ### 6.7 Model card and source card (YAML)
 
-Model card: `id`, `inputs` (source, variables, lead hours), `outputs` (variables, grid, area), `training` (start, end, sources),
-`licence`, `weights` (location, hash), and `citations`: one per field, with the address read, the date and who read it.
-Source card: `id`, `licence`, `delay_hours`, coverage, citation, and the namespace of its identifiers.
+Model card: `id`, `name`, `publisher`, `version`, `inputs` (each source the model was trained to take, with its variables), `outputs` (variables, grid, a box that contains the grid),
+`lead` (the range of lead hours, when the publisher states one), `training` (first and last day), `evaluated` (the period the publisher itself tested on),
+`licence`, `weights` (location, hash), `notes`, and `citations`: for each field the address read, the day, who read it and the words relied on.
+Source card: `id`, `name`, `publisher`, `kind`, `licence`, `delay_hours`, `notes` and `citations`.
+The cards are standard files. The outside checker reads them from the publishers' pages; the builder commits them unchanged.
 
 ## 7. Statistics
 
@@ -244,4 +246,6 @@ A claim whose verdict comes from rows 1 to 3 of section 5 carries no effect, no 
 ## 12. Change control
 
 This file and the tests under `tests/standard/` are the standard. The builder commits them unchanged. Their hashes are checked at every gate.
-A change is a new version of this file approved by the owner.
+A change is a new version, and the outside checker records the hashes of every version.
+
+Version 2, 2026-12-14. Sections 6.3 and 6.7 follow the interface of stage 3a: a plan names the sources fed to the model and the scored span; a card has a name, a publisher, notes and, for a model, the publisher's own test period; a model card no longer lists training sources apart from its inputs; a source card has no coverage and no namespace until a check uses them. The cards became standard files. `docs/API.md` lists the changes to the interface.

@@ -1,0 +1,22 @@
+# Standard file, owned by the outside checker. Commit unchanged.
+# Each field repeats what the publisher states. Citations give the page, the day read and the words relied on.
+id: hrrr
+name: High-Resolution Rapid Refresh (HRRR)
+publisher: NOAA National Centers for Environmental Prediction
+kind: forecast
+licence: noaa-nodd
+delay_hours: 1.75
+citations:
+  - field: licence
+    url: "https://registry.opendata.aws/noaa-hrrr-pds/"
+    read_on: "2026-12-14"
+    read_by: outside checker
+    says: "NOAA data disseminated through NODD are open to the public and can be used as desired."
+  - field: delay_hours
+    url: "https://www.nco.ncep.noaa.gov/pmb/nwprod/prodstat/"
+    read_on: "2026-12-14"
+    read_by: outside checker
+    says: "Page of 15 Dec 2026 01:42 GMT. 12 UTC HRRR: 12:23:09 to 13:37:26. The average start and stop times are based upon a 30-day running average."
+notes:
+  - "delay_hours counts from the cycle time to the average end of the whole run, for the latest of the 24 daily cycles, rounded up to a quarter hour. Early forecast hours are out sooner. A late run is not covered."
+  - "NOAA requests attribution and does not permit stating or implying its endorsement."

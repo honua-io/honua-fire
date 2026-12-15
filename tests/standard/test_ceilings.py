@@ -61,3 +61,9 @@ def test_total_ceiling() -> None:
     total = sum(_lines(ROOT / rel) for rel in _source_files())
     ceiling = SCOPE["total_ceiling"]
     assert total <= ceiling, f"package is {total} lines, ceiling {ceiling}"
+
+
+def test_ceilings_fit_in_the_total() -> None:
+    budget = sum(CEILINGS.values())
+    ceiling = SCOPE["total_ceiling"]
+    assert budget <= ceiling, f"the module ceilings add up to {budget}, total ceiling {ceiling}"

@@ -1,7 +1,8 @@
 """Standard test, owned by the outside checker. Commit unchanged.
 
 Each module exposes exactly the public names listed for it in scope.toml (described in
-docs/API.md): no more, no fewer, and everything else starts with an underscore.
+docs/API.md): no more, no fewer, and everything else starts with an underscore. Each public
+constant is written as a literal and has the value scope.toml gives.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ REPO = Path(__file__).resolve().parents[2]
 SCOPE = tomllib.loads((Path(__file__).parent / "scope.toml").read_text(encoding="utf-8"))
 ROOT = REPO / SCOPE["package_root"]
 API: dict[str, list[str]] = SCOPE["api"]
+CONSTANTS: dict[str, dict[str, object]] = SCOPE["constants"]
 
 
 def _tree(module: str) -> ast.Module:
@@ -83,3 +85,45 @@ def test_interface_names_are_defined_and_nothing_else_is_public() -> None:
         if unlisted:
             problems.append(f"{module}: public names outside the interface: {unlisted}")
     assert not problems, "\n".join(problems)
+
+
+def _literals(tree: ast.Module) -> dict[str, object]:
+    """Module-level names assigned a literal, with the value. A tuple is given as a list."""
+    found: dict[str, object] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            value = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value:
+            names, value = [node.target.id], node.value
+        else:
+            continue
+        try:
+            literal = ast.literal_eval(value)
+        except ValueError:
+            continue
+        for name in names:
+            found[name] = list(literal) if isinstance(literal, tuple) else literal
+    return found
+
+
+def test_constants_have_the_values_of_the_standard() -> None:
+    problems = []
+    for module, expected in CONSTANTS.items():
+        literals = _literals(_tree(module))
+        for name, value in expected.items():
+            if name not in literals:
+                problems.append(f"{module}: {name} is not assigned a literal value")
+            elif type(literals[name]) is not type(value) or literals[name] != value:
+                problems.append(f"{module}: {name} is {literals[name]!r}, not {value!r}")
+    assert not problems, "\n".join(problems)
+
+
+def test_every_constant_checked_is_public() -> None:
+    stray = [
+        f"{module}: {name}"
+        for module, names in CONSTANTS.items()
+        for name in names
+        if name not in API.get(module, [])
+    ]
+    assert not stray, f"constants under [constants] that are not in the interface: {stray}"

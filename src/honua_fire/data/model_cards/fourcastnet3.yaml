@@ -1,0 +1,66 @@
+# Standard file, owned by the outside checker. Commit unchanged.
+# Each field repeats what the publisher states. Citations give the page, the day read and the words relied on.
+id: fourcastnet3
+name: FourCastNet 3
+publisher: NVIDIA
+version: v1
+inputs:
+  - source: era5
+    variables: [u10m, v10m, u100m, v100m, t2m, msl, tcwv,
+                u50, u100, u150, u200, u250, u300, u400, u500, u600, u700, u850, u925, u1000,
+                v50, v100, v150, v200, v250, v300, v400, v500, v600, v700, v850, v925, v1000,
+                z50, z100, z150, z200, z250, z300, z400, z500, z600, z700, z850, z925, z1000,
+                t50, t100, t150, t200, t250, t300, t400, t500, t600, t700, t850, t925, t1000,
+                q50, q100, q150, q200, q250, q300, q400, q500, q600, q700, q850, q925, q1000]
+outputs:
+  variables: [u10m, v10m, u100m, v100m, t2m, msl, tcwv,
+                u50, u100, u150, u200, u250, u300, u400, u500, u600, u700, u850, u925, u1000,
+                v50, v100, v150, v200, v250, v300, v400, v500, v600, v700, v850, v925, v1000,
+                z50, z100, z150, z200, z250, z300, z400, z500, z600, z700, z850, z925, z1000,
+                t50, t100, t150, t200, t250, t300, t400, t500, t600, t700, t850, t925, t1000,
+                q50, q100, q150, q200, q250, q300, q400, q500, q600, q700, q850, q925, q1000]
+  grid: "0.25 degree latitude-longitude grid, 721 by 1440 points"
+  area: {west: -180.0, south: -90.0, east: 180.0, north: 90.0}
+lead: {min_hours: 6, max_hours: 1440, step_hours: 6}
+training: {start: "1980-01-01", end: "2015-12-31"}
+evaluated: {start: "2016-01-01", end: "2019-12-31"}
+licence: apache-2.0
+weights:
+  location: "https://huggingface.co/nvidia/fourcastnet3"
+  sha256: null
+citations:
+  - field: inputs
+    url: "https://huggingface.co/nvidia/fourcastnet3"
+    read_on: "2026-12-14"
+    read_by: outside checker
+    says: "Input Type: Tensor (72 surface and pressure-level variables). Input state weather variables: u10m, v10m, u100m, v100m, t2m, msl, tcwv, u50, u100, u150, u200, u250, u300, u400, u500, u600, u700, u850, u925, u1000, v50, v100, v150, v200, v250, v300, v400, v500, v600, v700, v850, v925, v1000, z50, z100, z150, z200, z250, z300, z400, z500, z600, z700, z850, z925, z1000, t50, t100, t150, t200, t250, t300, t400, t500, t600, t700, t850, t925, t1000, q50, q100, q150, q200, q250, q300, q400, q500, q600, q700, q850, q925, q1000"
+  - field: outputs
+    url: "https://huggingface.co/nvidia/fourcastnet3"
+    read_on: "2026-12-14"
+    read_by: outside checker
+    says: "Output Type: Tensor (72 surface and pressure-level variables). Output latitude/longitude grid: 0.25 degree 721 x 1440, same as input."
+  - field: lead
+    url: "https://arxiv.org/abs/2507.12144"
+    read_on: "2026-12-14"
+    read_by: outside checker
+    says: "FourCastNet 3 enables rapid inference on a single GPU, producing a 60-day global forecast at 0.25°, 6-hourly resolution in under 4 minutes."
+  - field: training
+    url: "https://huggingface.co/nvidia/fourcastnet3"
+    read_on: "2026-12-14"
+    read_by: outside checker
+    says: "Training Dataset: ERA5 data for the period 1980-2015."
+  - field: evaluated
+    url: "https://huggingface.co/nvidia/fourcastnet3"
+    read_on: "2026-12-14"
+    read_by: outside checker
+    says: "Testing Dataset: ERA5 data for the period 2016-2017. Evaluation Dataset: ERA5 data for the period 2018-2019."
+  - field: licence
+    url: "https://huggingface.co/nvidia/fourcastnet3"
+    read_on: "2026-12-14"
+    read_by: outside checker
+    says: "License/Terms of Use: Apache 2.0 license"
+notes:
+  - "The publisher gives years. The card takes whole calendar years, and gives its testing and evaluation years as one period."
+  - "The lead range is read from the abstract of the paper, version 2 of 18 Jul 2025: 60 days in steps of 6 hours."
+  - "The state holds specific humidity on pressure levels and no humidity at 2 metres."
+  - "No weights hash was read."
