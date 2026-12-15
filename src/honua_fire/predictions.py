@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import math
 import re
 from collections.abc import Mapping, Sequence
@@ -9,6 +10,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
+from typing import BinaryIO
 
 import numpy as np
 import pyarrow as pa
@@ -178,12 +180,27 @@ def _check_arrow_schema(table: pa.Table, expected: Mapping[str, str]) -> None:
                 raise FormatError(f"column {name!r} must be timestamp[us, UTC]")
 
 
+def _io_target(path: Path | BinaryIO, mode: str) -> Path | BinaryIO:
+    if isinstance(path, Path):
+        return path
+    check = "readable" if mode == "read" else "writable"
+    if isinstance(path, io.TextIOBase) or not callable(getattr(path, mode, None)):
+        raise FormatError(f"expected a Path or binary file object, got {type(path).__name__}")
+    if callable(getattr(path, check, None)) and not getattr(path, check)():
+        raise FormatError(f"binary file object is not {check}")
+    return path
+
+
 def _read_parquet(
-    path: Path, schema: str, extra_key: str, expected: Mapping[str, str]
+    path: Path | BinaryIO, schema: str, extra_key: str, expected: Mapping[str, str]
 ) -> tuple[dict[str, list[object]], str, bool, str]:
+    target = _io_target(path, "read")
     try:
-        table = pq.read_table(Path(path))
-    except pa.ArrowInvalid as exc:
+        table = pq.read_table(target)
+    except (pa.ArrowInvalid, OSError) as exc:
+        if isinstance(exc, OSError) and isinstance(target, Path):
+            if not target.exists() or target.is_dir():
+                raise
         raise FormatError(f"invalid Parquet file: {exc}") from exc
     units, synth, extra = _decode_meta(table.schema.metadata, schema, extra_key)
     types = dict(expected)
@@ -325,36 +342,26 @@ def make_truth(
     return TruthSet(_build_table(_TRUTH_COLS, arrays, meta), units_ok, synth_ok, ver_ok)
 
 
-def write_predictions(predictions: PredictionSet, path: Path) -> None:
-    meta = _encode_meta(
-        PREDICTIONS_SCHEMA,
-        predictions.units,
-        predictions.synthetic,
-        "honua.fire.run_id",
-        predictions.run_id,
-    )
-    pq.write_table(predictions.table.replace_schema_metadata(meta), Path(path))
+def write_predictions(predictions: PredictionSet, path: Path | BinaryIO) -> None:
+    p = predictions
+    meta = _encode_meta(PREDICTIONS_SCHEMA, p.units, p.synthetic, "honua.fire.run_id", p.run_id)
+    pq.write_table(p.table.replace_schema_metadata(meta), _io_target(path, "write"))
 
 
-def read_predictions(path: Path) -> PredictionSet:
-    cols, units, synth, run_id = _read_parquet(
-        path, PREDICTIONS_SCHEMA, "honua.fire.run_id", _PRED_TYPES
-    )
-    return make_predictions(cols, units=units, synthetic=synth, run_id=run_id)
+def read_predictions(path: Path | BinaryIO) -> PredictionSet:
+    cols, u, s, r = _read_parquet(path, PREDICTIONS_SCHEMA, "honua.fire.run_id", _PRED_TYPES)
+    return make_predictions(cols, units=u, synthetic=s, run_id=r)
 
 
-def write_truth(truth: TruthSet, path: Path) -> None:
-    meta = _encode_meta(
-        TRUTH_SCHEMA, truth.units, truth.synthetic, "honua.fire.label_version", truth.label_version
-    )
-    pq.write_table(truth.table.replace_schema_metadata(meta), Path(path))
+def write_truth(truth: TruthSet, path: Path | BinaryIO) -> None:
+    k = "honua.fire.label_version"
+    meta = _encode_meta(TRUTH_SCHEMA, truth.units, truth.synthetic, k, truth.label_version)
+    pq.write_table(truth.table.replace_schema_metadata(meta), _io_target(path, "write"))
 
 
-def read_truth(path: Path) -> TruthSet:
-    cols, units, synth, ver = _read_parquet(
-        path, TRUTH_SCHEMA, "honua.fire.label_version", _TRUTH_TYPES
-    )
-    return make_truth(cols, units=units, synthetic=synth, label_version=ver)
+def read_truth(path: Path | BinaryIO) -> TruthSet:
+    cols, u, s, v = _read_parquet(path, TRUTH_SCHEMA, "honua.fire.label_version", _TRUTH_TYPES)
+    return make_truth(cols, units=u, synthetic=s, label_version=v)
 
 
 def align(predictions: PredictionSet, truth: TruthSet, arms: Sequence[str]) -> Aligned:
@@ -389,11 +396,5 @@ def align(predictions: PredictionSet, truth: TruthSet, arms: Sequence[str]) -> A
         pred_arrays[arm] = arr
     truth_arr = np.array(t_data["truth"], dtype=np.float64)
     truth_arr.flags.writeable = False
-    return Aligned(
-        t_uids,
-        t_cids,
-        truth_arr,
-        MappingProxyType(pred_arrays),
-        truth.units,
-        predictions.synthetic or truth.synthetic,
-    )
+    synth = predictions.synthetic or truth.synthetic
+    return Aligned(t_uids, t_cids, truth_arr, MappingProxyType(pred_arrays), truth.units, synth)

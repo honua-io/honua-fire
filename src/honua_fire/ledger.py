@@ -24,6 +24,7 @@ __all__ = [
     "KINDS",
     "LedgerError",
     "Entry",
+    "parse_ledger",
     "read_ledger",
     "declare",
     "record_look",
@@ -227,13 +228,18 @@ def _parse_bytes(raw: bytes) -> tuple[tuple[Entry, ...], dict[str, Entry], set[t
     return tuple(entries), declared, looked
 
 
+def parse_ledger(data: bytes) -> tuple[Entry, ...]:
+    _req(data, bytes, "data")
+    return _parse_bytes(data)[0]
+
+
 def read_ledger(path: Path) -> tuple[Entry, ...]:
     _req(path, Path, "path")
     if not path.exists() and not path.is_symlink():
         return ()
     if path.is_dir():
         raise LedgerError(f"ledger path is a directory: {path}")
-    return _parse_bytes(path.read_bytes())[0]
+    return parse_ledger(path.read_bytes())
 
 
 def _open_fd(path: Path, *, create: bool) -> int:
