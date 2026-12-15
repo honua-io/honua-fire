@@ -1,0 +1,5 @@
+[[number]]
+file = "src/honua_fire/policy.py"
+text = "1.0"
+cited = "CC0 1.0 Universal licence identifier in DEFAULT_LICENCES standard constant"
+where = "https://creativecommons.org/publicdomain/zero/1.0/"
