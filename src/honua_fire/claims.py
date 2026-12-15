@@ -9,7 +9,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
-from honua_fire.contract import Contract, Metric, Rule, Status, TimingMode
+from honua_fire.contract import Contract, Metric, Rule, Shape, Status, TimingMode
 from honua_fire.stats import Comparison
 
 __all__ = [
@@ -26,7 +26,7 @@ __all__ = [
     "format_number",
 ]
 
-CLAIM_SCHEMA: Literal["honua.fire.claim.v1"] = "honua.fire.claim.v1"
+CLAIM_SCHEMA: Literal["honua.fire.claim.v2"] = "honua.fire.claim.v2"
 REQUIRED_CHECKS = (
     "fit.model",
     "fit.licence",
@@ -36,6 +36,7 @@ REQUIRED_CHECKS = (
     "split.label_canary",
     "inputs.present",
     "population.complete",
+    "design.error_rate",
     "ledger.recorded",
 )
 _REFUSED = frozenset({"INVALID_EVALUATION", "FORECAST_NO_TRUTH", "INSUFFICIENT_EVIDENCE"})
@@ -99,7 +100,7 @@ class Exposure(_StrictModel):
 
 
 class Claim(_StrictModel):
-    schema_version: Literal["honua.fire.claim.v1"]
+    schema_version: Literal["honua.fire.claim.v2"]
     contract_digest: str
     contract_id: str
     study_id: str
@@ -115,6 +116,7 @@ class Claim(_StrictModel):
     rule: Rule
     bar: float
     level: float
+    null_shape: Shape
     effect: float | None
     interval_low: float | None
     interval_high: float | None
@@ -186,6 +188,11 @@ def _gaps(contract: Contract, by_name: dict[str, CheckResult], comp: Comparison)
         gaps.append(f"{n_undef} undefined clusters exceed allowed {allowed}.")
     if comp.interval is None:
         gaps.append("No deciding interval is available.")
+    elif comp.interval.low == comp.interval.high:
+        gaps.append(
+            "Deciding interval has zero width; every cluster gave the same difference, "
+            "so the spread the interval rests on was not observed."
+        )
     return gaps
 
 
@@ -254,8 +261,12 @@ def _stamps_and_reasons(
     return tuple(stamps), tuple(exp)
 
 
-def _does_not_show(stamps: tuple[Stamp, ...]) -> tuple[str, ...]:
-    base = ("Does not cover untested cluster types or detect looks taken outside the ledger.",)
+def _does_not_show(stamps: tuple[Stamp, ...], null_shape: Shape) -> tuple[str, ...]:
+    base = (
+        "Does not cover untested cluster types or detect looks taken outside the ledger.",
+        f"The assumed shape of cluster differences: {null_shape.value} "
+        "is the owner's assumption and was not tested.",
+    )
     return base + tuple(_STAMP_LIMITS[s.value] for s in stamps if s.value in _STAMP_LIMITS)
 
 
@@ -275,10 +286,12 @@ def _render_wording(
     if quoted is not None:
         effect, low, high, n_clusters = quoted
         pct = f"{100.0 * contract.level:.4g}%"
+        shape = contract.inference.null_shape.value
         parts = [
             f"{head}: effect {format_number(effect)}, "
             f"{pct} interval [{format_number(low)}, {format_number(high)}] "
-            f"across {n_clusters} clusters."
+            f"across {n_clusters} clusters "
+            f"(assumed shape of cluster differences: {shape})."
         ]
         if verdict == Verdict.INCONCLUSIVE:
             parts.append("This does not show that the two are equivalent.")
@@ -343,6 +356,7 @@ def build_claim(
         rule=contract.decision.rule,
         bar=contract.bar,
         level=contract.level,
+        null_shape=contract.inference.null_shape,
         effect=effect,
         interval_low=low,
         interval_high=high,
@@ -356,5 +370,5 @@ def build_claim(
         undefined_clusters=undefined,
         checks=tuple(checks),
         wording=wording,
-        does_not_show=_does_not_show(stamps),
+        does_not_show=_does_not_show(stamps, contract.inference.null_shape),
     )

@@ -23,6 +23,7 @@ __all__ = [
     "TimingMode",
     "SplitKind",
     "Status",
+    "Shape",
     "Entity",
     "Arms",
     "MetricSpec",
@@ -40,7 +41,7 @@ __all__ = [
     "load_contract",
 ]
 
-SCHEMA_VERSION: Literal["honua.fire.contract.v3"] = "honua.fire.contract.v3"
+SCHEMA_VERSION: Literal["honua.fire.contract.v4"] = "honua.fire.contract.v4"
 DEFAULT_ALPHA = 0.05
 EXEMPTABLE_CHECKS = ("split.label_canary",)
 
@@ -107,6 +108,14 @@ class Status(StrEnum):
 
     EXPLORATORY = "exploratory"
     CONFIRMATORY = "confirmatory"
+
+
+class Shape(StrEnum):
+    """Assumed null shape of cluster differences."""
+
+    NORMAL = "normal"
+    HEAVY_TAILED = "heavy_tailed"
+    LEFT_SKEWED = "left_skewed"
 
 
 class Entity(_StrictModel):
@@ -195,6 +204,7 @@ class Inference(_StrictModel):
     family_size: int = 1
     min_clusters: int
     undefined_clusters_allowed: int = 0
+    null_shape: Shape
 
     @model_validator(mode="after")
     def _check_inference(self) -> Inference:
@@ -267,9 +277,9 @@ def _diff_mappings(
 
 
 class Contract(_StrictModel):
-    """Immutable evaluation contract (honua.fire.contract.v3)."""
+    """Immutable evaluation contract (honua.fire.contract.v4)."""
 
-    schema_version: Literal["honua.fire.contract.v3"]
+    schema_version: Literal["honua.fire.contract.v4"]
     contract_id: str
     study_id: str
     question: str

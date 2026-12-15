@@ -20,6 +20,7 @@ from honua_fire.bundle import (
 )
 from honua_fire.claims import CheckResult, CheckStatus, Claim
 from honua_fire.contract import Contract, load_contract
+from honua_fire.design import check_design
 from honua_fire.enrolment import Enrolment, check_population, check_unit_times, read_enrolment
 from honua_fire.fit import check_fit as fit_check_fit
 from honua_fire.fit import check_fit_record
@@ -185,6 +186,7 @@ def _run_checks_without_canary(
         check_clusters_disjoint(contract_obj, record_obj, preds_obj),
         check_inputs_present(record_obj, preds_obj),
         check_population(contract_obj, enrolment_obj, preds_obj, truth_obj),
+        check_design(contract_obj),
     )
 
 
@@ -259,7 +261,7 @@ def check_fit(session: Session, contract: str, plan: str) -> Outcome:
 def check_run(
     session: Session, contract: str, record: str, predictions: str, *, enrolment: str
 ) -> Outcome:
-    """Step 3: run the seven checks that require no truth."""
+    """Step 3: run the eight checks that require no truth."""
     sess = _req_session(session)
     contract_path = _resolve_place(sess, contract, "contract")
     record_path = _resolve_place(sess, record, "record")
