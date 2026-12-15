@@ -173,14 +173,8 @@ def _validate_canary_args(
     truth: TruthSet,
     reruns: Sequence[tuple[RunRecord, PredictionSet]],
 ) -> None:
-    if not (
-        isinstance(record, RunRecord)
-        and isinstance(predictions, PredictionSet)
-        and isinstance(truth, TruthSet)
-    ):
-        raise ValueError("invalid argument type for check_label_canary")
-    if not isinstance(reruns, Sequence) or isinstance(reruns, str | bytes):
-        raise ValueError("reruns must be a sequence of (RunRecord, PredictionSet) pairs")
+    if not isinstance(reruns, list | tuple):
+        raise ValueError("reruns must be a list or tuple of (RunRecord, PredictionSet) pairs")
     for item in reruns:
         if (
             not isinstance(item, tuple)
@@ -188,7 +182,13 @@ def _validate_canary_args(
             or not isinstance(item[0], RunRecord)
             or not isinstance(item[1], PredictionSet)
         ):
-            raise ValueError("each rerun must be a (RunRecord, PredictionSet) tuple")
+            raise ValueError("each rerun must be a (RunRecord, PredictionSet) pair")
+    if not (
+        isinstance(record, RunRecord)
+        and isinstance(predictions, PredictionSet)
+        and isinstance(truth, TruthSet)
+    ):
+        raise ValueError("invalid argument type for check_label_canary")
 
 
 def _precheck_baseline(record: RunRecord, predictions: PredictionSet, truth: TruthSet) -> list[str]:
@@ -214,6 +214,7 @@ def _rerun_unusable_reason(
     r_rec: RunRecord,
     r_preds: PredictionSet,
     record: RunRecord,
+    baseline_units: str,
     truth: TruthSet,
     run_id_counts: Mapping[str, int],
     baseline_folds: Mapping[tuple[str, ...], int],
@@ -236,6 +237,10 @@ def _rerun_unusable_reason(
         or r_rec.inputs != record.inputs
     ):
         problems.append("code_digest, seed, plan, weights_sha256, or inputs differs from baseline")
+    if r_preds.units != baseline_units:
+        problems.append(
+            f"predictions units ({r_preds.units}) differs from baseline ({baseline_units})"
+        )
     rerun_scored = {f.scored for f in r_rec.folds}
     lv = r_rec.label_version
     if lv == truth.label_version:
@@ -279,6 +284,7 @@ class _FoldMatcher:
 
 def _classify_reruns(
     record: RunRecord,
+    baseline_units: str,
     truth: TruthSet,
     tasks: tuple[CanaryTask, ...],
     reruns: Sequence[tuple[RunRecord, PredictionSet]],
@@ -291,7 +297,7 @@ def _classify_reruns(
     not_runs: list[str] = []
     for r_rec, r_preds in reruns:
         reason = _rerun_unusable_reason(
-            r_rec, r_preds, record, truth, run_id_counts, baseline_folds, task_by_lv
+            r_rec, r_preds, record, baseline_units, truth, run_id_counts, baseline_folds, task_by_lv
         )
         if reason is not None:
             not_runs.append(reason)
@@ -367,7 +373,7 @@ def check_label_canary(
     if pre_reasons:
         return _canary_result(CheckStatus.NOT_RUN, " ".join(pre_reasons))
     tasks = canary_tasks(record, truth)
-    controls, answers, not_runs = _classify_reruns(record, truth, tasks, reruns)
+    controls, answers, not_runs = _classify_reruns(record, predictions.units, truth, tasks, reruns)
     matcher = _FoldMatcher(predictions)
     tasks_by_fold: dict[int, list[CanaryTask]] = {i: [] for i in range(len(record.folds))}
     for task in tasks:
