@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from enum import StrEnum
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 from honua_fire.contract import Contract, Metric, Rule, Status, TimingMode
 from honua_fire.stats import Comparison
@@ -127,6 +127,11 @@ class Claim(_StrictModel):
     checks: tuple[CheckResult, ...]
     wording: str
     does_not_show: tuple[str, ...]
+
+    @field_validator("checks")
+    @classmethod
+    def _order_checks(cls, value: tuple[CheckResult, ...]) -> tuple[CheckResult, ...]:
+        return tuple(sorted(value, key=lambda item: REQUIRED_CHECKS.index(item.check)))
 
 
 def format_number(value: float) -> str:

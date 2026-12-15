@@ -36,6 +36,7 @@ __all__ = [
     "sha256_hex",
     "min_clusters_floor",
     "cluster_digest",
+    "read_document",
     "load_contract",
 ]
 
@@ -46,6 +47,7 @@ EXEMPTABLE_CHECKS = ("split.label_canary",)
 _NAMESPACE_RE = re.compile(r"[a-z][a-z0-9_]*")
 _HEX64_RE = re.compile(r"[0-9a-f]{64}")
 _ALLOWED_SUFFIXES = frozenset({".json", ".yaml", ".yml"})
+_YAML_STR_TAG = "tag:yaml.org,2002:str"
 
 
 def _require_non_blank(value: str, field_name: str) -> str:
@@ -382,21 +384,64 @@ def cluster_digest(cluster_ids: Iterable[str]) -> str:
     return sha256_hex(canonical_json(sorted(set(cluster_ids))))
 
 
-def load_contract(path: Path) -> Contract:
-    """Load a contract from a JSON or YAML file."""
+def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, val in pairs:
+        if key in out:
+            raise ValueError(f"duplicate key: {key!r}")
+        out[key] = val
+    return out
+
+
+def _check_yaml_node(node: object, active: set[int]) -> None:
+    nid = id(node)
+    if nid in active:
+        raise ValueError("cyclic YAML alias is not allowed")
+    active.add(nid)
+    try:
+        if isinstance(node, yaml.MappingNode):
+            seen: set[str] = set()
+            for key_node, val_node in node.value:
+                if not isinstance(key_node, yaml.ScalarNode) or key_node.tag != _YAML_STR_TAG:
+                    raise ValueError(f"YAML mapping key must be text: {key_node!r}")
+                if key_node.value in seen:
+                    raise ValueError(f"duplicate key in YAML mapping: {key_node.value!r}")
+                seen.add(key_node.value)
+                _check_yaml_node(val_node, active)
+        elif isinstance(node, yaml.SequenceNode):
+            for item in node.value:
+                _check_yaml_node(item, active)
+    finally:
+        active.remove(nid)
+
+
+def read_document(path: Path) -> str:
+    """Read a JSON or YAML file strictly and return canonical JSON text."""
+    if not isinstance(path, Path | str):
+        raise ValueError("path must be a Path or str")
     file_path = Path(path)
     suffix = file_path.suffix.lower()
     if suffix not in _ALLOWED_SUFFIXES:
-        raise ValueError(f"unsupported contract file suffix: {file_path.suffix!r}")
+        raise ValueError(f"unsupported document file suffix: {file_path.suffix!r}")
     text = file_path.read_text(encoding="utf-8")
     if suffix == ".json":
-        return Contract.model_validate_json(text)
+        loaded: object = json.loads(text, object_pairs_hook=_unique_pairs)
+    else:
+        try:
+            docs = list(yaml.compose_all(text, Loader=yaml.SafeLoader))
+            if len(docs) > 1:
+                raise ValueError("YAML file must hold at most one document")
+            if docs:
+                _check_yaml_node(docs[0], set())
+            loaded = yaml.safe_load(text)
+        except yaml.YAMLError as exc:
+            raise ValueError(f"invalid YAML document: {exc}") from exc
     try:
-        loaded: object = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
-        raise ValueError(f"invalid YAML contract: {exc}") from exc
-    try:
-        as_json = json.dumps(loaded, allow_nan=False)
+        return canonical_json(loaded)
     except TypeError as exc:
-        raise ValueError(f"contract YAML is not JSON-serializable: {exc}") from exc
-    return Contract.model_validate_json(as_json)
+        raise ValueError(f"document contains a value JSON cannot express: {exc}") from exc
+
+
+def load_contract(path: Path) -> Contract:
+    """Load a contract from a JSON or YAML file."""
+    return Contract.model_validate_json(read_document(path))
