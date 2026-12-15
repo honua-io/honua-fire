@@ -14,7 +14,15 @@ import pytest
 from pydantic import ValidationError
 
 from honua_fire.bundle import Level, Receipt, replay_bundle, verify_bundle
-from honua_fire.claims import CheckResult, CheckStatus, Claim, Exposure, Verdict, build_claim
+from honua_fire.claims import (
+    CheckResult,
+    CheckStatus,
+    Claim,
+    Exposure,
+    Verdict,
+    build_claim,
+    format_number,
+)
 from honua_fire.contract import (
     Arms,
     Contract,
@@ -837,3 +845,68 @@ def test_check_numbers_crlf_and_hash_sha256_independence() -> None:
     # Verify JSON round-trip of Finding
     f = Finding(line=3, text="77")
     assert Finding.model_validate_json(json.dumps(f.model_dump(mode="json"))) == f
+
+
+def test_render_report_shows_wins_losses_ties_and_worst_cluster_when_present(
+    tmp_path: Path,
+) -> None:
+    """R13: render_report prints wins, losses, ties, and worst cluster when the claim has them."""
+    _, claim_sup, receipt_sup = _build_study_bundle(tmp_path / "ws_sup", verdict_kind="superior")
+    text_sup = render_report(claim_sup, receipt_sup)
+    assert claim_sup.wins is not None
+    assert claim_sup.losses is not None
+    assert claim_sup.ties is not None
+    assert claim_sup.worst_cluster is not None
+    assert claim_sup.worst_difference is not None
+    expected_wlt = f"{claim_sup.wins} wins, {claim_sup.losses} losses, {claim_sup.ties} ties"
+    assert expected_wlt in text_sup
+    assert claim_sup.worst_cluster in text_sup
+    assert format_number(claim_sup.worst_difference) in text_sup
+    assert check_numbers(text_sup, [claim_sup]) == ()
+
+    # Refused / no-truth verdict has None for wins/losses/ties/worst_cluster and omits them
+    _, claim_nt, receipt_nt = _build_study_bundle(tmp_path / "ws_nt", verdict_kind="no_truth")
+    assert claim_nt.wins is None and claim_nt.worst_cluster is None
+    text_nt = render_report(claim_nt, receipt_nt)
+    assert "wins," not in text_nt
+    assert "Worst cluster:" not in text_nt
+    assert check_numbers(text_nt, [claim_nt]) == ()
+
+
+def test_check_numbers_huge_negative_exponent_and_exact_half_unit_boundary() -> None:
+    """R13: check_numbers backs huge negative exponents only at 0 and enforces half-unit edge."""
+    # Extreme negative exponent (>10 digits below zero): backed iff claim has exact 0.0
+    claim_nonzero = _make_sample_claim(
+        effect=1e-300, low=1e-300, high=0.5, worst=1e-300, bar=0.1, ties=1, losses=1, wins=4
+    ).model_copy(
+        update={"wording": "SUPERIOR: plain", "reasons": ("plain",), "does_not_show": ("plain",)}
+    )
+    assert check_numbers("Tiny 1e-99999999999 here.", [claim_nonzero]) == (
+        Finding(line=1, text="1e-99999999999"),
+    )
+
+    claim_with_zero = _make_sample_claim(
+        effect=0.4, low=0.2, high=0.6, worst=0.1, bar=0.0, ties=0, losses=0, wins=6
+    ).model_copy(
+        update={"wording": "SUPERIOR: plain", "reasons": ("plain",), "does_not_show": ("plain",)}
+    )
+    assert check_numbers("Tiny 1e-99999999999 here.", [claim_with_zero]) == ()
+
+    # Exact half-unit of last digit: value=0.505 -> 0.50 is exactly 0.005 away (backed),
+    # while value=0.5050001 -> 0.50 is just beyond half * (1 + 1e-9) (finding).
+    claim_exact = _make_sample_claim(
+        effect=0.505, low=0.2, high=0.8, worst=0.1, bar=0.1, ties=0, losses=0, wins=6
+    ).model_copy(
+        update={"wording": "SUPERIOR: plain", "reasons": ("plain",), "does_not_show": ("plain",)}
+    )
+    assert check_numbers("Exact half 0.50 and +0.50.", [claim_exact]) == ()
+
+    claim_beyond = _make_sample_claim(
+        effect=0.5050001, low=0.2, high=0.8, worst=0.1, bar=0.1, ties=0, losses=0, wins=6
+    ).model_copy(
+        update={"wording": "SUPERIOR: plain", "reasons": ("plain",), "does_not_show": ("plain",)}
+    )
+    assert check_numbers("Just beyond 0.50 and +0.50.", [claim_beyond]) == (
+        Finding(line=1, text="0.50"),
+        Finding(line=1, text="+0.50"),
+    )

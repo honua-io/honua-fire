@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import shutil
 import zipfile
 from collections.abc import Callable
@@ -12,8 +14,8 @@ from typing import Any
 import pytest
 
 from honua_fire.asof import check_asof
-from honua_fire.bundle import BundleError, Level, build_evidence, replay_bundle
-from honua_fire.claims import REQUIRED_CHECKS, CheckStatus, Verdict
+from honua_fire.bundle import MEMBERS, BundleError, Level, build_evidence, replay_bundle
+from honua_fire.claims import REQUIRED_CHECKS, CheckStatus, Stamp, Verdict
 from honua_fire.contract import (
     Arms,
     Contract,
@@ -35,6 +37,7 @@ from honua_fire.fit import check_fit_record
 from honua_fire.leakage import canary_tasks, check_clusters_disjoint, check_label_canary
 from honua_fire.ledger import (
     LedgerError,
+    evidence_of,
     read_ledger,
     record_look,
     record_result,
@@ -297,15 +300,23 @@ def _direct_compose_study(
         check_inputs_present(study["record"], study["preds"]),
     )
     ledger_declare(ref_ws, study["contract"], at=_AT_DECLARE)
-    record_look(ref_ws, study["contract"], study["preds"], study["truth"], at=_AT_EVAL)
+    ev = evidence_of(
+        study["preds"],
+        study["truth"],
+        study["record"],
+        reruns_obj,
+        default_policy().licences_allowed,
+    )
+    look = record_look(ref_ws, study["contract"], ev, at=_AT_EVAL)
     _, direct_claim = build_evidence(
         study["contract"],
         study["preds"],
         study["truth"],
         direct_checks,
         read_ledger(ref_ws.ledger_path),
+        look,
     )
-    record_result(ref_ws, direct_claim, at=_AT_EVAL)
+    record_result(ref_ws, direct_claim, look, at=_AT_EVAL)
     return direct_claim, ref_ws.ledger_path.read_bytes()
 
 
@@ -457,10 +468,10 @@ def test_step_order_and_double_evaluate(tmp_path: Path) -> None:
         )
     assert not ws.ledger_path.exists()
 
-    # declare, then bundle before evaluate -> LedgerError, no bundle written
+    # declare, then bundle before evaluate -> StepError, no bundle written
     declare(session, "contract.json", at=_AT_DECLARE)
     ledger_decl = ws.ledger_path.read_bytes()
-    with pytest.raises(LedgerError):
+    with pytest.raises(StepError):
         bundle(
             session,
             "contract.json",
@@ -473,7 +484,7 @@ def test_step_order_and_double_evaluate(tmp_path: Path) -> None:
     assert not (ws_dir / "early.firebundle").exists()
     assert ws.ledger_path.read_bytes() == ledger_decl
 
-    # evaluate once, then bundle with different reruns (label_canary changes -> different claim)
+    # evaluate once, then bundle with different reruns -> StepError (evidence mismatch)
     out_1 = evaluate(
         session,
         "contract.json",
@@ -484,7 +495,7 @@ def test_step_order_and_double_evaluate(tmp_path: Path) -> None:
         at=_AT_EVAL,
     )
     ledger_after_1 = ws.ledger_path.read_bytes()
-    with pytest.raises(BundleError):
+    with pytest.raises(StepError):
         bundle(
             session,
             "contract.json",
@@ -1232,3 +1243,296 @@ def test_shipped_model_card_and_pre_creation_refusals(tmp_path: Path) -> None:
             include_truth="yes",  # type: ignore[arg-type]
         )
     assert not (ws_dir / "bad_flag.firebundle").exists()
+
+
+def test_stage5c_why_1_and_2_record_changed_after_scoring_and_hand_crafted_bundle(
+    tmp_path: Path,
+) -> None:
+    """R8: Changing run_record after scoring blocks bundle and hand-built bundle stays L1_INTACT."""
+    ws_dir = tmp_path / "ws"
+    study = _build_study_files(ws_dir, fitted=False)
+    session = Session(workspace=open_workspace(ws_dir), policy=default_policy())
+    declare(session, "contract.json", at=_AT_DECLARE)
+    evaluate(
+        session,
+        "contract.json",
+        "record.json",
+        "preds.parquet",
+        truth="truth.parquet",
+        at=_AT_EVAL,
+    )
+    bundle(
+        session,
+        "contract.json",
+        "record.json",
+        "preds.parquet",
+        truth="truth.parquet",
+        out="clean.firebundle",
+    )
+
+    # 1. Change seed, code_digest, or input digest after scoring -> bundle refuses with StepError
+    mutations = (
+        ("seed", {"seed": 9999}),
+        ("code_digest", {"code_digest": "f" * 64}),
+        (
+            "input_digest",
+            {"inputs": (study["record"].inputs[0].model_copy(update={"digest": "e" * 64}),)},
+        ),
+    )
+    for label, update in mutations:
+        altered = study["record"].model_copy(update=update)
+        rec_name = f"record_{label}.json"
+        _write_json(ws_dir / rec_name, altered.model_dump(mode="json"))
+        with pytest.raises(StepError):
+            bundle(
+                session,
+                "contract.json",
+                rec_name,
+                "preds.parquet",
+                truth="truth.parquet",
+                out=f"refused_{label}.firebundle",
+            )
+        assert not (ws_dir / f"refused_{label}.firebundle").exists()
+
+    # 2. Put together a bundle by hand with the altered record and recomputed manifest hashes ->
+    #    steps.replay keeps it at L1_INTACT with a problem naming run_record.json
+    with zipfile.ZipFile(ws_dir / "clean.firebundle", "r") as zin:
+        members = {name: zin.read(name) for name in zin.namelist()}
+    altered_rec = study["record"].model_copy(update={"seed": 9999})
+    members["run_record.json"] = canonical_json(altered_rec.model_dump(mode="json")).encode("utf-8")
+    m_doc = json.loads(members["manifest.json"].decode("utf-8"))
+    m_doc["members"] = {
+        name: {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+        for name, data in members.items()
+        if name != "manifest.json"
+    }
+    members["manifest.json"] = canonical_json(m_doc).encode("utf-8")
+    forged_path = ws_dir / "forged.firebundle"
+    with zipfile.ZipFile(forged_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for name in MEMBERS:
+            if name in members:
+                zout.writestr(name, members[name])
+
+    out_replay = replay(session, "forged.firebundle")
+    assert out_replay.receipt is not None
+    assert out_replay.receipt.level == Level.L1_INTACT
+    assert any("run_record.json" in msg for msg in out_replay.receipt.problems)
+
+
+def test_stage5c_why_3_failed_evaluation_put_right_is_exploratory(tmp_path: Path) -> None:
+    """R8: A failed evaluation repeated after fixing a file is EXPLORATORY with both looks kept."""
+    ws_dir = tmp_path / "ws"
+    study = _build_study_files(ws_dir, fitted=False)
+    ws = open_workspace(ws_dir)
+    session = Session(workspace=ws, policy=default_policy())
+    declare(session, "contract.json", at=_AT_DECLARE)
+
+    # First try: broken record missing its declared input source -> INVALID_EVALUATION
+    bad_rec = study["record"].model_copy(update={"inputs": ()})
+    _write_json(ws_dir / "bad_record.json", bad_rec.model_dump(mode="json"))
+    out_fail = evaluate(
+        session,
+        "contract.json",
+        "bad_record.json",
+        "preds.parquet",
+        truth="truth.parquet",
+        at=_AT_EVAL,
+    )
+    assert out_fail.claim is not None
+    assert out_fail.claim.verdict == Verdict.INVALID_EVALUATION
+
+    # Second try: record put right -> valid verdict, but EXPLORATORY with both looks in ledger
+    out_fixed = evaluate(
+        session,
+        "contract.json",
+        "record.json",
+        "preds.parquet",
+        truth="truth.parquet",
+        at=_AT_EVAL_2,
+    )
+    assert out_fixed.claim is not None
+    assert out_fixed.claim.verdict == Verdict.SUPERIOR
+    assert Stamp.EXPLORATORY in out_fixed.claim.stamps
+    assert Stamp.CONFIRMATORY not in out_fixed.claim.stamps
+    looks = [e for e in read_ledger(ws.ledger_path) if e.kind == "look"]
+    assert len(looks) == 2
+
+
+def test_stage5c_why_4_replaced_forecast_is_exploratory_and_unchanged_is_confirmatory(
+    tmp_path: Path,
+) -> None:
+    """R8: A forecast replaced before scoring is EXPLORATORY; scored unchanged is CONFIRMATORY."""
+    # Case A: replaced forecast -> EXPLORATORY
+    ws_rep_dir = tmp_path / "ws_rep"
+    study_rep = _build_study_files(ws_rep_dir, fitted=False)
+    sess_rep = Session(workspace=open_workspace(ws_rep_dir), policy=default_policy())
+    declare(sess_rep, "contract.json", at=_AT_DECLARE)
+    out_nt = evaluate(
+        sess_rep,
+        "contract.json",
+        "record.json",
+        "preds.parquet",
+        truth=None,
+        at=_AT_EVAL,
+    )
+    assert out_nt.claim is not None and out_nt.claim.verdict == Verdict.FORECAST_NO_TRUTH
+
+    # Replace predictions with different numbers under the same run_id before truth arrives
+    alt_preds = make_predictions(
+        {
+            "unit_id": study_rep["preds"].table.column("unit_id").to_pylist(),
+            "cluster_id": study_rep["preds"].table.column("cluster_id").to_pylist(),
+            "arm": study_rep["preds"].table.column("arm").to_pylist(),
+            "valid_at": study_rep["preds"].table.column("valid_at").to_pylist(),
+            "issued_at": study_rep["preds"].table.column("issued_at").to_pylist(),
+            "prediction": [
+                v + 0.05 for v in study_rep["preds"].table.column("prediction").to_pylist()
+            ],
+        },
+        units=study_rep["preds"].units,
+        synthetic=False,
+        run_id=study_rep["preds"].run_id,
+    )
+    write_predictions(alt_preds, ws_rep_dir / "preds.parquet")
+    out_scored_rep = evaluate(
+        sess_rep,
+        "contract.json",
+        "record.json",
+        "preds.parquet",
+        truth="truth.parquet",
+        at=_AT_EVAL_2,
+    )
+    assert out_scored_rep.claim is not None
+    assert Stamp.EXPLORATORY in out_scored_rep.claim.stamps
+    assert Stamp.CONFIRMATORY not in out_scored_rep.claim.stamps
+
+    # Case B: unchanged forecast scored when truth arrives -> CONFIRMATORY
+    ws_ok_dir = tmp_path / "ws_ok"
+    _build_study_files(ws_ok_dir, fitted=False)
+    sess_ok = Session(workspace=open_workspace(ws_ok_dir), policy=default_policy())
+    declare(sess_ok, "contract.json", at=_AT_DECLARE)
+    evaluate(
+        sess_ok,
+        "contract.json",
+        "record.json",
+        "preds.parquet",
+        truth=None,
+        at=_AT_EVAL,
+    )
+    out_scored_ok = evaluate(
+        sess_ok,
+        "contract.json",
+        "record.json",
+        "preds.parquet",
+        truth="truth.parquet",
+        at=_AT_EVAL_2,
+    )
+    assert out_scored_ok.claim is not None
+    assert out_scored_ok.claim.verdict == Verdict.SUPERIOR
+    assert Stamp.CONFIRMATORY in out_scored_ok.claim.stamps
+
+
+def test_stage5c_why_5_synthetic_forecast_without_truth_carries_synthetic_stamp(
+    tmp_path: Path,
+) -> None:
+    """R8: A synthetic forecast without truth carries SYNTHETIC through evaluate and bundle."""
+    ws_dir = tmp_path / "ws_syn"
+    study = _build_study_files(ws_dir, fitted=False)
+    # Keep contract.synthetic=False while marking predictions and run_record synthetic=True
+    assert study["contract"].synthetic is False
+    syn_preds = make_predictions(
+        {
+            "unit_id": study["preds"].table.column("unit_id").to_pylist(),
+            "cluster_id": study["preds"].table.column("cluster_id").to_pylist(),
+            "arm": study["preds"].table.column("arm").to_pylist(),
+            "valid_at": study["preds"].table.column("valid_at").to_pylist(),
+            "issued_at": study["preds"].table.column("issued_at").to_pylist(),
+            "prediction": study["preds"].table.column("prediction").to_pylist(),
+        },
+        units=study["preds"].units,
+        synthetic=True,
+        run_id=study["preds"].run_id,
+    )
+    syn_rec = study["record"].model_copy(update={"synthetic": True})
+    write_predictions(syn_preds, ws_dir / "preds.parquet")
+    _write_json(ws_dir / "record.json", syn_rec.model_dump(mode="json"))
+
+    session = Session(workspace=open_workspace(ws_dir), policy=default_policy())
+    declare(session, "contract.json", at=_AT_DECLARE)
+    out_eval = evaluate(
+        session,
+        "contract.json",
+        "record.json",
+        "preds.parquet",
+        truth=None,
+        at=_AT_EVAL,
+    )
+    assert out_eval.claim is not None
+    assert out_eval.claim.verdict == Verdict.FORECAST_NO_TRUTH
+    assert Stamp.SYNTHETIC in out_eval.claim.stamps
+    assert "demonstration on synthetic data" in out_eval.claim.wording
+
+    bundle(
+        session,
+        "contract.json",
+        "record.json",
+        "preds.parquet",
+        truth=None,
+        out="syn_forecast.firebundle",
+    )
+    out_rep = replay(session, "syn_forecast.firebundle")
+    assert out_rep.receipt is not None
+    assert out_rep.receipt.level == Level.L2_RECOMPUTED
+    assert out_rep.receipt.problems == ()
+
+
+def test_owed_stage5a_reruns_and_bundles_refuse_single_text_or_mapping(tmp_path: Path) -> None:
+    """R12: evaluate and bundle refuse text or mapping reruns; check_report refuses text bundles."""
+    ws_dir = tmp_path / "ws"
+    _build_study_files(ws_dir, fitted=False)
+    session = Session(workspace=open_workspace(ws_dir), policy=default_policy())
+    declare(session, "contract.json", at=_AT_DECLARE)
+    evaluate(
+        session,
+        "contract.json",
+        "record.json",
+        "preds.parquet",
+        truth="truth.parquet",
+        at=_AT_EVAL,
+    )
+    bundle(
+        session,
+        "contract.json",
+        "record.json",
+        "preds.parquet",
+        truth="truth.parquet",
+        out="ok.firebundle",
+    )
+    (ws_dir / "note.md").write_text("No numbers.\n", encoding="utf-8")
+    snap = _snapshot_tree(ws_dir)
+
+    for bad_reruns in ("record.json", {"record.json": "preds.parquet"}):
+        with pytest.raises(StepError):
+            evaluate(
+                session,
+                "contract.json",
+                "record.json",
+                "preds.parquet",
+                truth="truth.parquet",
+                reruns=bad_reruns,  # type: ignore[arg-type]
+                at=_AT_EVAL_2,
+            )
+        with pytest.raises(StepError):
+            bundle(
+                session,
+                "contract.json",
+                "record.json",
+                "preds.parquet",
+                truth="truth.parquet",
+                reruns=bad_reruns,  # type: ignore[arg-type]
+                out="should_not_exist.firebundle",
+            )
+
+    with pytest.raises(StepError):
+        check_report(session, "note.md", "ok.firebundle")  # type: ignore[arg-type]
+    assert _snapshot_tree(ws_dir) == snap

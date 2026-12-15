@@ -33,7 +33,7 @@ from honua_fire.bundle import (
     verify_bundle,
     write_bundle,
 )
-from honua_fire.claims import CheckResult, CheckStatus, Claim, Verdict, build_claim
+from honua_fire.claims import CheckResult, CheckStatus, Claim, Stamp, Verdict, build_claim
 from honua_fire.contract import (
     Arms,
     Contract,
@@ -53,6 +53,7 @@ from honua_fire.ledger import (
     Entry,
     LedgerError,
     declare,
+    evidence_of,
     exposure,
     read_ledger,
     record_look,
@@ -238,6 +239,7 @@ class _BundleFixture:
     run_record: RunRecord
     checks: tuple[CheckResult, ...]
     entries: tuple[Entry, ...]
+    look: Entry
     comparison: Comparison | None
     claim: Claim
     bundle_path: Path
@@ -263,10 +265,11 @@ def _build_fixture(
     checks = _pass_checks()
 
     declare(ws, contract, at=_T0)
-    record_look(ws, contract, preds, truth, at=_T0 + timedelta(minutes=1))
+    ev = evidence_of(preds, truth, run_record, (), ("apache-2.0", "mit"))
+    look = record_look(ws, contract, ev, at=_T0 + timedelta(minutes=1))
     entries_pre = read_ledger(ws.ledger_path)
-    comparison, claim = build_evidence(contract, preds, truth, checks, entries_pre)
-    record_result(ws, claim, at=_T0 + timedelta(minutes=2))
+    comparison, claim = build_evidence(contract, preds, truth, checks, entries_pre, look)
+    record_result(ws, claim, look, at=_T0 + timedelta(minutes=2))
     entries = read_ledger(ws.ledger_path)
 
     b_dir = tmp_path / f"out_{subdir}"
@@ -280,6 +283,7 @@ def _build_fixture(
         run_record=run_record,
         checks=checks,
         entries=entries,
+        look=look,
         include_truth=include_truth,
     )
     return _BundleFixture(
@@ -289,6 +293,7 @@ def _build_fixture(
         run_record=run_record,
         checks=checks,
         entries=entries,
+        look=look,
         comparison=comparison,
         claim=claim,
         bundle_path=b_path,
@@ -342,23 +347,32 @@ def _write_rehashed_bundle(
 
 def test_build_evidence_matches_hand_built_claim_and_refuses_bad_inputs(tmp_path: Path) -> None:
     """R8: build_evidence equals manual compare and build_claim and refuses invalid inputs."""
-    ws = open_workspace(tmp_path)
+    ws = open_workspace(tmp_path / "main") if (tmp_path / "main").mkdir() is None else None
+    assert ws is not None
     contract = _make_contract()
     preds = _make_preds()
     truth = _make_truth()
+    rec = _make_run_record(run_id=preds.run_id)
     checks = _pass_checks()
+    ev = evidence_of(preds, truth, rec, (), ("mit",))
+    ev_nt = evidence_of(preds, None, rec, (), ("mit",))
+
+    # Look from another workspace not in ws's ledger -> LedgerError
+    (tmp_path / "foreign").mkdir()
+    ws_f = open_workspace(tmp_path / "foreign")
+    declare(ws_f, contract, at=_T0)
+    foreign_look = record_look(ws_f, contract, ev, at=_T0 + timedelta(seconds=5))
 
     declare(ws, contract, at=_T0)
-    # No matching look yet -> LedgerError
     with pytest.raises(LedgerError):
-        build_evidence(contract, preds, truth, checks, read_ledger(ws.ledger_path))
+        build_evidence(contract, preds, truth, checks, read_ledger(ws.ledger_path), foreign_look)
 
-    record_look(ws, contract, preds, truth, at=_T0 + timedelta(minutes=1))
+    look = record_look(ws, contract, ev, at=_T0 + timedelta(minutes=1))
     entries = read_ledger(ws.ledger_path)
 
-    comp, claim = build_evidence(contract, preds, truth, checks, entries)
+    comp, claim = build_evidence(contract, preds, truth, checks, entries, look)
     hand_comp = compare(contract, preds, truth)
-    hand_exp = exposure(entries, contract, preds, truth)
+    hand_exp = exposure(entries, contract, look)
     recorded = CheckResult(check="ledger.recorded", status=CheckStatus.PASS)
     hand_claim = build_claim(
         contract,
@@ -372,10 +386,10 @@ def test_build_evidence_matches_hand_built_claim_and_refuses_bad_inputs(tmp_path
     assert claim == hand_claim
 
     # Run with no truth (forecast)
-    record_look(ws, contract, preds, None, at=_T0 + timedelta(minutes=2))
+    look_nt = record_look(ws, contract, ev_nt, at=_T0 + timedelta(minutes=2))
     entries_nt = read_ledger(ws.ledger_path)
-    comp_nt, claim_nt = build_evidence(contract, preds, None, checks, entries_nt)
-    hand_exp_nt = exposure(entries_nt, contract, preds, None)
+    comp_nt, claim_nt = build_evidence(contract, preds, None, checks, entries_nt, look_nt)
+    hand_exp_nt = exposure(entries_nt, contract, look_nt)
     hand_claim_nt = build_claim(
         contract, [*checks, recorded], None, hand_exp_nt, run_id=preds.run_id, truth_available=False
     )
@@ -385,16 +399,72 @@ def test_build_evidence_matches_hand_built_claim_and_refuses_bad_inputs(tmp_path
 
     # Refusals: ledger.recorded passed in checks, bad checks container, bad argument types
     with pytest.raises(ValueError):
-        build_evidence(contract, preds, truth, [*checks, recorded], entries)
+        build_evidence(contract, preds, truth, [*checks, recorded], entries, look)
     for bad_checks in (set(checks), iter(checks), "fit.model", [*checks, "not-a-check"]):
         with pytest.raises(ValueError):
-            build_evidence(contract, preds, truth, bad_checks, entries)  # type: ignore[arg-type]
+            build_evidence(contract, preds, truth, bad_checks, entries, look)  # type: ignore[arg-type]
     with pytest.raises(ValueError):
-        build_evidence("not-contract", preds, truth, checks, entries)  # type: ignore[arg-type]
+        build_evidence("not-contract", preds, truth, checks, entries, look)  # type: ignore[arg-type]
     with pytest.raises(ValueError):
-        build_evidence(contract, "not-preds", truth, checks, entries)  # type: ignore[arg-type]
+        build_evidence(contract, "not-preds", truth, checks, entries, look)  # type: ignore[arg-type]
     with pytest.raises(ValueError):
-        build_evidence(contract, preds, "not-truth", checks, entries)  # type: ignore[arg-type]
+        build_evidence(contract, preds, "not-truth", checks, entries, look)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        build_evidence(contract, preds, truth, checks, entries, "not-look")  # type: ignore[arg-type]
+
+
+def test_build_evidence_look_mismatch_and_synthetic_no_truth(tmp_path: Path) -> None:
+    """R8: build_evidence refuses mismatched look digests and stamps synthetic forecasts."""
+    ws = open_workspace(tmp_path)
+    contract = _make_contract()
+    preds = _make_preds()
+    truth = _make_truth()
+    rec = _make_run_record(run_id=preds.run_id)
+    checks = _pass_checks()
+    declare(ws, contract, at=_T0)
+    look = record_look(ws, contract, evidence_of(preds, truth, rec, (), ("mit",)), at=_T0)
+    entries = read_ledger(ws.ledger_path)
+
+    other_truth = make_truth(
+        {
+            "unit_id": [f"station:u{i}" for i in range(len(_CLUSTERS))],
+            "cluster_id": list(_CLUSTERS),
+            "truth": [5.0 + i for i in range(len(_CLUSTERS))],
+        },
+        units="degC",
+        synthetic=False,
+        label_version="v2",
+    )
+    with pytest.raises(BundleError):
+        build_evidence(contract, _make_preds(run_id="run-other"), truth, checks, entries, look)
+    with pytest.raises(BundleError):
+        build_evidence(contract, _make_preds(cand_bias=0.5), truth, checks, entries, look)
+    with pytest.raises(BundleError):
+        build_evidence(contract, preds, other_truth, checks, entries, look)
+    with pytest.raises(BundleError):
+        build_evidence(contract, preds, None, checks, entries, look)
+
+    syn_preds = make_predictions(
+        {
+            "unit_id": preds.table.column("unit_id").to_pylist(),
+            "cluster_id": preds.table.column("cluster_id").to_pylist(),
+            "arm": preds.table.column("arm").to_pylist(),
+            "valid_at": preds.table.column("valid_at").to_pylist(),
+            "prediction": preds.table.column("prediction").to_pylist(),
+        },
+        units="degC",
+        synthetic=True,
+        run_id="run-syn",
+    )
+    syn_rec = _make_run_record(run_id="run-syn")
+    syn_look = record_look(
+        ws, contract, evidence_of(syn_preds, None, syn_rec, (), ("mit",)), at=_T0
+    )
+    _, syn_claim = build_evidence(
+        contract, syn_preds, None, checks, read_ledger(ws.ledger_path), syn_look
+    )
+    assert Stamp.SYNTHETIC in syn_claim.stamps
+    assert "demonstration on synthetic data" in syn_claim.wording
 
 
 def test_write_bundle_members_order_json_hashes_and_determinism(tmp_path: Path) -> None:
@@ -447,6 +517,7 @@ def test_write_bundle_members_order_json_hashes_and_determinism(tmp_path: Path) 
         run_record=fix.run_record,
         checks=fix.checks,
         entries=fix.entries,
+        look=fix.look,
     )
     assert manifest2 == Manifest.model_validate_json(raw_map["manifest.json"].decode("utf-8"))
     assert second.read_bytes() == fix.bundle_path.read_bytes()
@@ -531,6 +602,7 @@ def test_write_bundle_refusals_leave_folder_unchanged_and_never_overwrite(tmp_pa
                 run_record=fix.run_record,
                 checks=fix.checks,
                 entries=fix.entries,
+                look=fix.look,
             ),
         ),
         (
@@ -543,6 +615,7 @@ def test_write_bundle_refusals_leave_folder_unchanged_and_never_overwrite(tmp_pa
                 run_record=fix.run_record,
                 checks=fix.checks,
                 entries=fix.entries,
+                look=fix.look,
             ),
         ),
         (
@@ -555,6 +628,7 @@ def test_write_bundle_refusals_leave_folder_unchanged_and_never_overwrite(tmp_pa
                 run_record=fix.run_record,
                 checks=fix.checks,
                 entries=fix.entries,
+                look=fix.look,
             ),
         ),
         (
@@ -567,6 +641,7 @@ def test_write_bundle_refusals_leave_folder_unchanged_and_never_overwrite(tmp_pa
                 run_record=fix.run_record,
                 checks=fix.checks,
                 entries=fix.entries,
+                look=fix.look,
             ),
         ),
         (
@@ -579,6 +654,7 @@ def test_write_bundle_refusals_leave_folder_unchanged_and_never_overwrite(tmp_pa
                 run_record=fix.run_record,
                 checks=fix.checks,
                 entries=fix.entries,
+                look=fix.look,
             ),
         ),
         (
@@ -591,6 +667,7 @@ def test_write_bundle_refusals_leave_folder_unchanged_and_never_overwrite(tmp_pa
                 run_record=fix.run_record,
                 checks=fix.checks,
                 entries=fix.entries,
+                look=fix.look,
             ),
         ),
         (
@@ -603,6 +680,7 @@ def test_write_bundle_refusals_leave_folder_unchanged_and_never_overwrite(tmp_pa
                 run_record=fix.run_record,
                 checks=fix.checks,
                 entries=fix.entries,
+                look=fix.look,
             ),
         ),
         (
@@ -615,6 +693,7 @@ def test_write_bundle_refusals_leave_folder_unchanged_and_never_overwrite(tmp_pa
                 run_record=fix.run_record,
                 checks=fix.checks,
                 entries=fix.entries,
+                look=fix.look,
             ),
         ),
         (
@@ -627,6 +706,7 @@ def test_write_bundle_refusals_leave_folder_unchanged_and_never_overwrite(tmp_pa
                 run_record=fix.run_record,
                 checks=fix.checks,
                 entries=fix.entries,
+                look=fix.look,
                 include_truth="true",  # type: ignore[arg-type]
             ),
         ),
@@ -640,6 +720,7 @@ def test_write_bundle_refusals_leave_folder_unchanged_and_never_overwrite(tmp_pa
                 run_record="not-a-record",  # type: ignore[arg-type]
                 checks=fix.checks,
                 entries=fix.entries,
+                look=fix.look,
             ),
         ),
         (
@@ -652,6 +733,7 @@ def test_write_bundle_refusals_leave_folder_unchanged_and_never_overwrite(tmp_pa
                 run_record=other_run_rec,
                 checks=fix.checks,
                 entries=fix.entries,
+                look=fix.look,
             ),
         ),
         (
@@ -664,6 +746,7 @@ def test_write_bundle_refusals_leave_folder_unchanged_and_never_overwrite(tmp_pa
                 run_record=fix.run_record,
                 checks=fix.checks,
                 entries=no_result_entries,
+                look=fix.look,
             ),
         ),
         (
@@ -676,6 +759,7 @@ def test_write_bundle_refusals_leave_folder_unchanged_and_never_overwrite(tmp_pa
                 run_record=fix.run_record,
                 checks=checks_with_recorded,
                 entries=fix.entries,
+                look=fix.look,
             ),
         ),
     )
@@ -718,6 +802,7 @@ def test_write_bundle_removes_partial_file_on_mid_write_failure(
             run_record=fix.run_record,
             checks=fix.checks,
             entries=fix.entries,
+            look=fix.look,
         )
     assert not dest.exists()
 
@@ -1183,14 +1268,13 @@ def _tamper_parquet(
         write_predictions(_make_preds(run_id=run_id, perturb_first=0.5), buf)
         return _write_rehashed_bundle(
             base, dest, replacements={"predictions.parquet": buf.getvalue()}
-        ), "recomputation"
+        ), "predictions.parquet"
     t_mod = _make_truth(perturb_first=0.5)
     write_truth(t_mod, buf)
     updates = {"truth_digest": t_mod.digest()} if update_manifest else None
-    label = "recomputation" if update_manifest else "truth.parquet"
     return _write_rehashed_bundle(
         base, dest, replacements={"truth.parquet": buf.getvalue()}, manifest_updates=updates
-    ), label
+    ), "truth.parquet"
 
 
 def _build_rehashed_tamper(
@@ -1236,7 +1320,7 @@ def _build_rehashed_tamper(
                     ).encode()
                 },
             ),
-            "claims.json",
+            "ledger_excerpt.jsonl",
         ),
         "results_and_claim_raised_together": lambda: _tamper_results_and_claim(base, dest),
         "one_prediction_changed": lambda: _tamper_parquet(
@@ -1361,7 +1445,7 @@ def _build_rehashed_tamper(
                     ).digest()
                 },
             ),
-            "recomputation",
+            "ledger_excerpt.jsonl",
         ),
         "result_line_cut_head_moved_back": lambda: _tamper_cut_result_line(base, dest),
         "edited_ledger_line": lambda: _tamper_edited_ledger(base, dest),
@@ -1620,10 +1704,11 @@ def _build_fixture_with_exact_effect(
     run_record = _make_run_record(run_id=preds.run_id)
     checks = _pass_checks()
     declare(ws, contract, at=_T0)
-    record_look(ws, contract, preds, truth, at=_T0 + timedelta(minutes=1))
+    ev = evidence_of(preds, truth, run_record, (), ("apache-2.0", "mit"))
+    look = record_look(ws, contract, ev, at=_T0 + timedelta(minutes=1))
     entries_pre = read_ledger(ws.ledger_path)
-    comparison, claim = build_evidence(contract, preds, truth, checks, entries_pre)
-    record_result(ws, claim, at=_T0 + timedelta(minutes=2))
+    comparison, claim = build_evidence(contract, preds, truth, checks, entries_pre, look)
+    record_result(ws, claim, look, at=_T0 + timedelta(minutes=2))
     entries = read_ledger(ws.ledger_path)
     b_dir = tmp_path / f"out_{subdir}"
     b_dir.mkdir(parents=True, exist_ok=True)
@@ -1636,6 +1721,7 @@ def _build_fixture_with_exact_effect(
         run_record=run_record,
         checks=checks,
         entries=entries,
+        look=look,
     )
     return _BundleFixture(
         contract=contract,
@@ -1644,6 +1730,7 @@ def _build_fixture_with_exact_effect(
         run_record=run_record,
         checks=checks,
         entries=entries,
+        look=look,
         comparison=comparison,
         claim=claim,
         bundle_path=b_path,
@@ -1693,3 +1780,121 @@ def test_replay_bundle_compares_stored_whole_number_against_recomputed_float(
     rcpt_far = replay_bundle(p_far)
     assert rcpt_far.level == Level.L1_INTACT
     assert any("results.json" in msg and "effect" in msg for msg in rcpt_far.problems)
+
+
+def test_write_bundle_v9_refusals_record_digest_and_result_look_hash(tmp_path: Path) -> None:
+    """R8: write_bundle refuses a changed run_record digest or result naming another look."""
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    ws = open_workspace(ws_dir)
+    contract = _make_contract()
+    preds = _make_preds()
+    truth = _make_truth()
+    rec = _make_run_record(run_id=preds.run_id)
+    checks = _pass_checks()
+    ev = evidence_of(preds, truth, rec, (), ("mit",))
+
+    declare(ws, contract, at=_T0)
+    look1 = record_look(ws, contract, ev, at=_T0 + timedelta(minutes=1))
+    _, claim1 = build_evidence(contract, preds, truth, checks, read_ledger(ws.ledger_path), look1)
+    record_result(ws, claim1, look1, at=_T0 + timedelta(minutes=2))
+    # A second equal look with no result line pointing to look2.hash
+    look2 = record_look(ws, contract, ev, at=_T0 + timedelta(minutes=3))
+    entries = read_ledger(ws.ledger_path)
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    dest = out_dir / "refused.firebundle"
+
+    # 1. Refusal: run_record digest differs from look record_digest (changed seed)
+    altered_rec = rec.model_copy(update={"seed": 999})
+    assert altered_rec.digest() != rec.digest()
+    with pytest.raises(BundleError):
+        write_bundle(
+            dest,
+            contract=contract,
+            predictions=preds,
+            truth=truth,
+            run_record=altered_rec,
+            checks=checks,
+            entries=entries,
+            look=look1,
+        )
+    assert not dest.exists()
+
+    # 2. Refusal: result line in ledger names look1.hash, not look2.hash
+    with pytest.raises(BundleError):
+        write_bundle(
+            dest,
+            contract=contract,
+            predictions=preds,
+            truth=truth,
+            run_record=rec,
+            checks=checks,
+            entries=entries,
+            look=look2,
+        )
+    assert not dest.exists()
+
+
+def test_replay_bundle_refuses_look_digest_mismatches_in_record_predictions_and_truth(
+    tmp_path: Path,
+) -> None:
+    """R8: replay_bundle stays at L1_INTACT when look digests disagree with bundle members."""
+    fix = _build_fixture(tmp_path, subdir="mismatch_ws")
+    base_members = _read_zip_members(fix.bundle_path)
+
+    # 1. Changed run_record.json (seed, code_digest, input digest) -> problem names run_record.json
+    for label, rec_update in (
+        ("seed", {"seed": 777}),
+        ("code_digest", {"code_digest": "f" * 64}),
+        (
+            "input_digest",
+            {"inputs": (fix.run_record.inputs[0].model_copy(update={"digest": "e" * 64}),)},
+        ),
+    ):
+        altered = fix.run_record.model_copy(update=rec_update)
+        p_rec = _write_rehashed_bundle(
+            base_members,
+            tmp_path / f"bad_rec_{label}.firebundle",
+            replacements={"run_record.json": _indep_json(altered.model_dump(mode="json")).encode()},
+        )
+        rcpt = replay_bundle(p_rec)
+        assert rcpt.level == Level.L1_INTACT
+        assert any("run_record.json" in msg for msg in rcpt.problems)
+
+    # 2. Different predictions.parquet -> problem names predictions.parquet
+    other_preds = _make_preds(cand_bias=0.25, base_bias=1.0)
+    buf_p = io.BytesIO()
+    write_predictions(other_preds, buf_p)
+    p_preds = _write_rehashed_bundle(
+        base_members,
+        tmp_path / "bad_preds.firebundle",
+        replacements={"predictions.parquet": buf_p.getvalue()},
+    )
+    rcpt_p = replay_bundle(p_preds)
+    assert rcpt_p.level == Level.L1_INTACT
+    assert any("predictions.parquet" in msg for msg in rcpt_p.problems)
+
+    # 3. Different truth.parquet (manifest truth_digest updated) -> names truth.parquet
+    other_truth = make_truth(
+        {
+            "unit_id": [f"station:u{i}" for i in range(len(_CLUSTERS))],
+            "cluster_id": list(_CLUSTERS),
+            "truth": [20.0 + i for i in range(len(_CLUSTERS))],
+        },
+        units="degC",
+        synthetic=False,
+        label_version="v1",
+    )
+    buf_t = io.BytesIO()
+    write_truth(other_truth, buf_t)
+    p_truth = _write_rehashed_bundle(
+        base_members,
+        tmp_path / "bad_truth.firebundle",
+        replacements={"truth.parquet": buf_t.getvalue()},
+        manifest_updates={"truth_digest": other_truth.digest()},
+    )
+    rcpt_t = replay_bundle(p_truth)
+    assert rcpt_t.level == Level.L1_INTACT
+    assert any("truth.parquet" in msg for msg in rcpt_t.problems)

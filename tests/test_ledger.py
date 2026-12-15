@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from honua_fire.claims import CheckResult, CheckStatus, Claim, Exposure, build_claim
+from honua_fire.claims import CheckResult, CheckStatus, Claim, Exposure, Stamp, build_claim
 from honua_fire.contract import (
     Arms,
     Contract,
@@ -32,11 +32,13 @@ from honua_fire.ledger import (
     GENESIS,
     KINDS,
     Entry,
+    Evidence,
     LedgerError,
     check_recorded,
     claim_digest,
     contains_head,
     declare,
+    evidence_of,
     exposure,
     parse_ledger,
     read_ledger,
@@ -45,11 +47,13 @@ from honua_fire.ledger import (
     record_result,
 )
 from honua_fire.predictions import PredictionSet, TruthSet, make_predictions, make_truth
+from honua_fire.run import Fold, InputUse, RunPlan, RunRecord
 from honua_fire.stats import compare
 from honua_fire.workspace import open_workspace
 
 _T0 = datetime(2026, 7, 1, 12, 0, 0, 123456, tzinfo=UTC)
 _CLUSTERS = ("fire:c1", "fire:c2", "fire:c3", "fire:c4", "fire:c5", "fire:c6")
+_DEFAULT_LICENCES = ("apache-2.0", "mit")
 
 
 def _indep_json(value: object) -> str:
@@ -154,6 +158,66 @@ def _make_truth(
     )
 
 
+def _make_record(
+    *,
+    run_id: str = "run-1",
+    clusters: tuple[str, ...] = _CLUSTERS,
+    seed: int | None = 42,
+    code_digest: str = "a" * 64,
+    input_digest: str = "b" * 64,
+) -> RunRecord:
+    plan = RunPlan(
+        model_card=None,
+        model_inputs=(),
+        input_sources=("era5",),
+        variables=(),
+        area=None,
+        lead_hours=(),
+        valid_from=_T0,
+        valid_to=_T0,
+    )
+    return RunRecord(
+        schema_version="honua.fire.run.v2",
+        run_id=run_id,
+        plan=plan,
+        started_at=_T0,
+        finished_at=_T0 + timedelta(minutes=1),
+        code_version="0.1.0",
+        code_digest=code_digest,
+        weights_sha256=None,
+        weights_licence=None,
+        fitted=False,
+        label_version=None,
+        folds=(Fold(scored=clusters, fitted_on=(), labels_until=None),),
+        inputs=(
+            InputUse(
+                source="era5",
+                data_from=_T0 - timedelta(hours=12),
+                data_to=_T0 - timedelta(hours=6),
+                latest_offset_hours=-6.0,
+                digest=input_digest,
+            ),
+        ),
+        seed=seed,
+        device="cpu",
+        synthetic=False,
+        cost=None,
+    )
+
+
+def _make_evidence(
+    preds: PredictionSet,
+    truth: TruthSet | None,
+    *,
+    record: RunRecord | None = None,
+    reruns: tuple[tuple[RunRecord, PredictionSet], ...] = (),
+    licences: tuple[str, ...] = _DEFAULT_LICENCES,
+) -> Evidence:
+    clusters = tuple(sorted(set(preds.table.column("cluster_id").to_pylist())))
+    rec = record if record is not None else _make_record(run_id=preds.run_id, clusters=clusters)
+    return evidence_of(preds, truth, rec, reruns, licences)
+
+
 def _make_claim(contract: Contract, preds: PredictionSet, truth: TruthSet) -> Claim:
     comp = compare(contract, preds, truth)
     checks = tuple(
@@ -178,7 +242,10 @@ def _write_indep_chain(
     preds: PredictionSet,
     truth: TruthSet,
     claim: Claim,
+    *,
+    evidence: Evidence | None = None,
 ) -> tuple[list[str], list[dict[str, Any]]]:
+    ev = evidence if evidence is not None else _make_evidence(preds, truth)
     c_dump = contract.model_dump(mode="json")
     c_digest = _indep_sha256(_indep_json(c_dump))
     l0, h0, d0 = _indep_line(
@@ -197,12 +264,7 @@ def _write_indep_chain(
         "2026-07-01T12:02:00.000000Z",
         "look",
         c_digest,
-        {
-            "run_id": preds.run_id,
-            "clusters": sorted(set(_CLUSTERS)),
-            "predictions_digest": preds.digest(),
-            "truth_digest": truth.digest(),
-        },
+        ev.model_dump(mode="json"),
         h1,
     )
     l3, _, d3 = _indep_line(
@@ -214,6 +276,7 @@ def _write_indep_chain(
             "run_id": claim.run_id,
             "verdict": claim.verdict.value,
             "claim_digest": _indep_sha256(_indep_json(claim.model_dump(mode="json"))),
+            "look": h2,
         },
         h2,
     )
@@ -233,6 +296,8 @@ def test_first_and_later_lines_match_independent_json_and_hash(tmp_path: Path) -
     contract = _make_contract()
     preds = _make_preds()
     truth = _make_truth()
+    rec = _make_record(run_id=preds.run_id)
+    ev = evidence_of(preds, truth, rec, (), _DEFAULT_LICENCES)
     claim = _make_claim(contract, preds, truth)
 
     t0 = datetime(2026, 7, 1, 12, 0, 0, 123456, tzinfo=UTC)
@@ -241,8 +306,8 @@ def test_first_and_later_lines_match_independent_json_and_hash(tmp_path: Path) -
     t3 = datetime(2026, 7, 1, 11, 59, 0, 0, tzinfo=UTC)  # non-monotonic clock is allowed
 
     e0 = declare(ws, contract, at=t0)
-    e1 = record_look(ws, contract, preds, truth, at=t1)
-    e2 = record_result(ws, claim, at=t2)
+    e1 = record_look(ws, contract, ev, at=t1)
+    e2 = record_result(ws, claim, e1, at=t2)
     e3 = record_prior(ws, "fire", ["fire:z", "fire:a", "fire:z"], "notebook-1", at=t3)
 
     c_dump = contract.model_dump(mode="json")
@@ -256,10 +321,13 @@ def test_first_and_later_lines_match_independent_json_and_hash(tmp_path: Path) -
         "look",
         c_digest,
         {
-            "run_id": preds.run_id,
+            "run_id": rec.run_id,
             "clusters": sorted(set(_CLUSTERS)),
             "predictions_digest": preds.digest(),
             "truth_digest": truth.digest(),
+            "record_digest": rec.digest(),
+            "reruns_digest": _indep_sha256(_indep_json([])),
+            "policy_digest": _indep_sha256(_indep_json(sorted(_DEFAULT_LICENCES))),
         },
         want_h0,
     )
@@ -270,7 +338,12 @@ def test_first_and_later_lines_match_independent_json_and_hash(tmp_path: Path) -
         "2026-07-01T12:06:00.654321Z",
         "result",
         c_digest,
-        {"run_id": claim.run_id, "verdict": claim.verdict.value, "claim_digest": want_claim_digest},
+        {
+            "run_id": claim.run_id,
+            "verdict": claim.verdict.value,
+            "claim_digest": want_claim_digest,
+            "look": want_h1,
+        },
         want_h1,
     )
     want_l3, want_h3, _ = _indep_line(
@@ -368,8 +441,10 @@ def test_structural_corruptions_refused_by_reader_and_writers(
     contract = _make_contract()
     preds = _make_preds()
     truth = _make_truth()
+    ev = _make_evidence(preds, truth)
     claim = _make_claim(contract, preds, truth)
-    lines, _ = _write_indep_chain(ws.ledger_path, contract, preds, truth, claim)
+    lines, docs = _write_indep_chain(ws.ledger_path, contract, preds, truth, claim, evidence=ev)
+    look_entry = Entry.model_validate(docs[2])
 
     corrupt_bytes = _make_structural_corruptions(lines)[case_name]
     ws.ledger_path.write_bytes(corrupt_bytes)
@@ -379,8 +454,8 @@ def test_structural_corruptions_refused_by_reader_and_writers(
 
     for writer_call in (
         lambda: declare(ws, _make_contract(contract_id="c-new"), at=_T0),
-        lambda: record_look(ws, contract, preds, truth, at=_T0),
-        lambda: record_result(ws, claim, at=_T0),
+        lambda: record_look(ws, contract, ev, at=_T0),
+        lambda: record_result(ws, claim, look_entry, at=_T0),
         lambda: record_prior(ws, "fire", ["fire:x"], "src", at=_T0),
     ):
         with pytest.raises(LedgerError):
@@ -544,8 +619,10 @@ def test_field_and_rule_corruptions_refused_by_reader_and_writers(
     contract = _make_contract()
     preds = _make_preds()
     truth = _make_truth()
+    ev = _make_evidence(preds, truth)
     claim = _make_claim(contract, preds, truth)
-    lines, docs = _write_indep_chain(ws.ledger_path, contract, preds, truth, claim)
+    lines, docs = _write_indep_chain(ws.ledger_path, contract, preds, truth, claim, evidence=ev)
+    look_entry = Entry.model_validate(docs[2])
 
     corrupt_bytes = _make_field_corruptions(lines, docs, contract)[case_name]
     ws.ledger_path.write_bytes(corrupt_bytes)
@@ -555,8 +632,8 @@ def test_field_and_rule_corruptions_refused_by_reader_and_writers(
 
     for writer_call in (
         lambda: declare(ws, _make_contract(contract_id="c-new"), at=_T0),
-        lambda: record_look(ws, contract, preds, truth, at=_T0),
-        lambda: record_result(ws, claim, at=_T0),
+        lambda: record_look(ws, contract, ev, at=_T0),
+        lambda: record_result(ws, claim, look_entry, at=_T0),
         lambda: record_prior(ws, "fire", ["fire:x"], "src", at=_T0),
     ):
         with pytest.raises(LedgerError):
@@ -570,15 +647,17 @@ def test_declare_idempotent_record_look_twice_and_truthless_look(tmp_path: Path)
     contract = _make_contract()
     preds = _make_preds()
     truth = _make_truth()
+    ev = _make_evidence(preds, truth)
+    ev_nt = _make_evidence(preds, None)
 
     first = declare(ws, contract, at=_T0)
     second = declare(ws, contract, at=_T0 + timedelta(minutes=5))
     assert second == first
     assert len(read_ledger(ws.ledger_path)) == 1
 
-    look1 = record_look(ws, contract, preds, truth, at=_T0 + timedelta(minutes=1))
-    look2 = record_look(ws, contract, preds, truth, at=_T0 + timedelta(minutes=2))
-    look3 = record_look(ws, contract, preds, None, at=_T0 + timedelta(minutes=3))
+    look1 = record_look(ws, contract, ev, at=_T0 + timedelta(minutes=1))
+    look2 = record_look(ws, contract, ev, at=_T0 + timedelta(minutes=2))
+    look3 = record_look(ws, contract, ev_nt, at=_T0 + timedelta(minutes=3))
     assert look1.seq == 1 and look2.seq == 2 and look3.seq == 3
     assert look2.prev == look1.hash
     assert look3.payload["truth_digest"] is None
@@ -591,27 +670,39 @@ def test_missing_prerequisites_refused_without_creating_or_altering_ledger(tmp_p
     contract = _make_contract()
     preds = _make_preds()
     truth = _make_truth()
+    ev = _make_evidence(preds, truth)
     claim = _make_claim(contract, preds, truth)
+
+    # Build a valid look entry from a separate workspace that is absent from ws
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    other_ws = open_workspace(other_dir)
+    declare(other_ws, contract, at=_T0)
+    foreign_look = record_look(other_ws, contract, ev, at=_T0 + timedelta(seconds=1))
 
     # Fresh workspace: neither call creates ledger.jsonl
     with pytest.raises(LedgerError):
-        record_look(ws, contract, preds, truth, at=_T0)
+        record_look(ws, contract, ev, at=_T0)
     assert not ws.ledger_path.exists()
 
     with pytest.raises(LedgerError):
-        record_result(ws, claim, at=_T0)
+        record_result(ws, claim, foreign_look, at=_T0)
     assert not ws.ledger_path.exists()
 
     # Existing ledger with only a declare: refused calls leave bytes intact
-    declare(ws, contract, at=_T0)
+    decl_entry = declare(ws, contract, at=_T0)
     before = ws.ledger_path.read_bytes()
 
     with pytest.raises(LedgerError):
-        record_look(ws, _make_contract(contract_id="other"), preds, truth, at=_T0)
+        record_look(ws, _make_contract(contract_id="other"), ev, at=_T0)
     assert ws.ledger_path.read_bytes() == before
 
     with pytest.raises(LedgerError):
-        record_result(ws, claim, at=_T0)
+        record_result(ws, claim, foreign_look, at=_T0)
+    assert ws.ledger_path.read_bytes() == before
+
+    with pytest.raises(LedgerError):
+        record_result(ws, claim, decl_entry, at=_T0)
     assert ws.ledger_path.read_bytes() == before
 
 
@@ -621,14 +712,21 @@ def test_timezones_and_wrong_argument_types_in_writers_and_readers(tmp_path: Pat
     contract = _make_contract()
     preds = _make_preds()
     truth = _make_truth()
+    ev = _make_evidence(preds, truth)
     claim = _make_claim(contract, preds, truth)
+
+    other_dir = tmp_path / "other_tz"
+    other_dir.mkdir()
+    other_ws = open_workspace(other_dir)
+    declare(other_ws, contract, at=_T0)
+    sample_look = record_look(other_ws, contract, ev, at=_T0)
 
     # Naive datetime refused before creating file
     naive = datetime(2026, 7, 1, 12, 0, 0)
     for call in (
         lambda: declare(ws, contract, at=naive),
-        lambda: record_look(ws, contract, preds, truth, at=naive),
-        lambda: record_result(ws, claim, at=naive),
+        lambda: record_look(ws, contract, ev, at=naive),
+        lambda: record_result(ws, claim, sample_look, at=naive),
         lambda: record_prior(ws, "fire", ["fire:c1"], "src", at=naive),
     ):
         with pytest.raises(ValueError):
@@ -655,12 +753,12 @@ def test_timezones_and_wrong_argument_types_in_writers_and_readers(tmp_path: Pat
         lambda: declare("ws", contract, at=_T0),  # type: ignore[arg-type]
         lambda: declare(ws, "contract", at=_T0),  # type: ignore[arg-type]
         lambda: declare(ws, contract, at="2026-07-01T12:00:00Z"),  # type: ignore[arg-type]
-        lambda: record_look("ws", contract, preds, truth, at=_T0),  # type: ignore[arg-type]
-        lambda: record_look(ws, "c", preds, truth, at=_T0),  # type: ignore[arg-type]
-        lambda: record_look(ws, contract, "p", truth, at=_T0),  # type: ignore[arg-type]
-        lambda: record_look(ws, contract, preds, "t", at=_T0),  # type: ignore[arg-type]
-        lambda: record_result("ws", claim, at=_T0),  # type: ignore[arg-type]
-        lambda: record_result(ws, "claim", at=_T0),  # type: ignore[arg-type]
+        lambda: record_look("ws", contract, ev, at=_T0),  # type: ignore[arg-type]
+        lambda: record_look(ws, "c", ev, at=_T0),  # type: ignore[arg-type]
+        lambda: record_look(ws, contract, "ev", at=_T0),  # type: ignore[arg-type]
+        lambda: record_result("ws", claim, sample_look, at=_T0),  # type: ignore[arg-type]
+        lambda: record_result(ws, "claim", sample_look, at=_T0),  # type: ignore[arg-type]
+        lambda: record_result(ws, claim, "look", at=_T0),  # type: ignore[arg-type]
         lambda: record_prior("ws", "fire", ["a"], "w", at=_T0),  # type: ignore[arg-type]
         lambda: record_prior(ws, "BAD-NS", ["a"], "w", at=_T0),
         lambda: record_prior(ws, 123, ["a"], "w", at=_T0),  # type: ignore[arg-type]
@@ -686,7 +784,14 @@ def test_symlink_ledger_is_refused_and_target_untouched(tmp_path: Path) -> None:
     contract = _make_contract()
     preds = _make_preds()
     truth = _make_truth()
+    ev = _make_evidence(preds, truth)
     claim = _make_claim(contract, preds, truth)
+
+    other_dir = tmp_path / "other_sym"
+    other_dir.mkdir()
+    other_ws = open_workspace(other_dir)
+    declare(other_ws, contract, at=_T0)
+    sample_look = record_look(other_ws, contract, ev, at=_T0)
 
     # Case 1: symlink pointing to an existing file
     target = tmp_path / "real_ledger.jsonl"
@@ -695,8 +800,8 @@ def test_symlink_ledger_is_refused_and_target_untouched(tmp_path: Path) -> None:
 
     for writer_call in (
         lambda: declare(ws, contract, at=_T0),
-        lambda: record_look(ws, contract, preds, truth, at=_T0),
-        lambda: record_result(ws, claim, at=_T0),
+        lambda: record_look(ws, contract, ev, at=_T0),
+        lambda: record_result(ws, claim, sample_look, at=_T0),
         lambda: record_prior(ws, "fire", ["fire:c1"], "paper", at=_T0),
     ):
         with pytest.raises(LedgerError):
@@ -781,37 +886,46 @@ def test_contains_head_covers_genesis_entries_truncation_and_bad_heads(tmp_path:
 
 
 def test_check_recorded_passes_on_match_and_fails_on_any_difference(tmp_path: Path) -> None:
-    """R7: check_recorded returns PASS only when contract, run_id, predictions, and truth match."""
+    """R7: check_recorded returns PASS only when look is in entries as a look of contract."""
     ws = open_workspace(tmp_path)
     c1 = _make_contract(contract_id="c-1")
     c2 = _make_contract(contract_id="c-2")
     p1 = _make_preds(run_id="run-1", offset=0.0)
-    p_other_run = _make_preds(run_id="run-2", offset=0.0)
-    p_other_vals = _make_preds(run_id="run-1", offset=0.5)
+    p2 = _make_preds(run_id="run-2", offset=0.0)
     t1 = _make_truth(shift=0.0)
-    t2 = _make_truth(shift=0.5)
+    ev1 = _make_evidence(p1, t1)
+    ev2 = _make_evidence(p2, None)
 
-    declare(ws, c1, at=_T0)
+    decl1 = declare(ws, c1, at=_T0)
     declare(ws, c2, at=_T0)
-    record_look(ws, c1, p1, t1, at=_T0)
-    record_look(ws, c1, p_other_run, None, at=_T0)
+    look1 = record_look(ws, c1, ev1, at=_T0)
+    look2 = record_look(ws, c1, ev2, at=_T0)
+    prior_e = record_prior(ws, "fire", ["fire:old"], "archive", at=_T0)
+    res_e = record_result(ws, _make_claim(c1, p1, t1), look1, at=_T0)
     entries = read_ledger(ws.ledger_path)
 
-    res_ok = check_recorded(entries, c1, p1, t1)
+    # A look recorded in another workspace is absent from entries
+    other_dir = tmp_path / "other_rec"
+    other_dir.mkdir()
+    other_ws = open_workspace(other_dir)
+    declare(other_ws, c1, at=_T0)
+    foreign_look = record_look(other_ws, c1, ev1, at=_T0 + timedelta(seconds=5))
+
+    res_ok = check_recorded(entries, c1, look1)
     assert res_ok.check == "ledger.recorded"
     assert res_ok.status == CheckStatus.PASS
     assert res_ok.stamp is None
 
-    res_no_truth_ok = check_recorded(entries, c1, p_other_run, None)
+    res_no_truth_ok = check_recorded(entries, c1, look2)
     assert res_no_truth_ok.status == CheckStatus.PASS and res_no_truth_ok.stamp is None
 
     for args in (
-        (entries, c2, p1, t1),  # contract differs
-        (entries, c1, p_other_run, t1),  # run_id / truth differs
-        (entries, c1, p_other_vals, t1),  # predictions differ
-        (entries, c1, p1, t2),  # truth differs
-        (entries, c1, p1, None),  # truth None vs recorded digest
-        ((), c1, p1, t1),  # empty ledger
+        (entries, c2, look1),  # contract differs
+        (entries, c1, decl1),  # declare entry, not look
+        (entries, c1, res_e),  # result entry, not look
+        (entries, c1, prior_e),  # prior entry, not look
+        (entries, c1, foreign_look),  # look entry not in entries
+        ((), c1, look1),  # empty ledger
     ):
         res = check_recorded(*args)
         assert res.check == "ledger.recorded"
@@ -832,18 +946,19 @@ def test_exposure_prior_namespace_other_contract_truthless_equal_and_second_try(
     )
 
     p_main = _make_preds(run_id="run-main", offset=0.0)
-    p_try2 = _make_preds(run_id="run-try2", offset=0.25)
     p_other_ns = _make_preds(run_id="run-wx", clusters=other_ns_clusters)
     t_main = _make_truth()
     t_other_ns = _make_truth(clusters=other_ns_clusters)
+    ev_main = _make_evidence(p_main, t_main)
+    ev_other_ns = _make_evidence(p_other_ns, t_other_ns)
 
     # 1. Prior line (same namespace)
     ws1 = open_workspace(tmp_path / "case1") if (tmp_path / "case1").mkdir() is None else None
     assert ws1 is not None
     record_prior(ws1, "fire", ["fire:c4", "fire:c2", "fire:unrelated"], "old-study", at=_T0)
     declare(ws1, c_main, at=_T0)
-    record_look(ws1, c_main, p_main, t_main, at=_T0)
-    exp1 = exposure(read_ledger(ws1.ledger_path), c_main, p_main, t_main)
+    look1 = record_look(ws1, c_main, ev_main, at=_T0)
+    exp1 = exposure(read_ledger(ws1.ledger_path), c_main, look1)
     assert exp1 == Exposure(declared_before_look=True, clusters_seen_before=("fire:c2", "fire:c4"))
 
     # 2. Prior line of another namespace (even with matching cluster text)
@@ -851,24 +966,20 @@ def test_exposure_prior_namespace_other_contract_truthless_equal_and_second_try(
     ws2 = open_workspace(tmp_path / "case2")
     record_prior(ws2, "other_ns", ["fire:c1", "fire:c2"], "other-ns-study", at=_T0)
     declare(ws2, c_main, at=_T0)
-    record_look(ws2, c_main, p_main, t_main, at=_T0)
-    exp2 = exposure(read_ledger(ws2.ledger_path), c_main, p_main, t_main)
+    look2 = record_look(ws2, c_main, ev_main, at=_T0)
+    exp2 = exposure(read_ledger(ws2.ledger_path), c_main, look2)
     assert exp2 == Exposure(declared_before_look=True, clusters_seen_before=())
 
     # 3. Look under another contract with same cluster namespace
     (tmp_path / "case3").mkdir()
     ws3 = open_workspace(tmp_path / "case3")
     declare(ws3, c_same_ns, at=_T0)
-    record_look(
-        ws3,
-        c_same_ns,
-        _make_preds(run_id="r-other", clusters=("fire:c1", "fire:c5")),
-        _make_truth(clusters=("fire:c1", "fire:c5")),
-        at=_T0,
-    )
+    p_sub = _make_preds(run_id="r-other", clusters=("fire:c1", "fire:c5"))
+    t_sub = _make_truth(clusters=("fire:c1", "fire:c5"))
+    record_look(ws3, c_same_ns, _make_evidence(p_sub, t_sub), at=_T0)
     declare(ws3, c_main, at=_T0)
-    record_look(ws3, c_main, p_main, t_main, at=_T0)
-    exp3 = exposure(read_ledger(ws3.ledger_path), c_main, p_main, t_main)
+    look3 = record_look(ws3, c_main, ev_main, at=_T0)
+    exp3 = exposure(read_ledger(ws3.ledger_path), c_main, look3)
     assert exp3 == Exposure(declared_before_look=True, clusters_seen_before=("fire:c1", "fire:c5"))
 
     # 4. Look under a contract with another cluster namespace (overlapping cluster text)
@@ -887,12 +998,7 @@ def test_exposure_prior_namespace_other_contract_truthless_equal_and_second_try(
         "2026-07-01T12:01:00.000000Z",
         "look",
         c_other_d,
-        {
-            "run_id": p_other_ns.run_id,
-            "clusters": ["fire:c1", "fire:c2"],
-            "predictions_digest": p_other_ns.digest(),
-            "truth_digest": t_other_ns.digest(),
-        },
+        {**ev_other_ns.model_dump(mode="json"), "clusters": ["fire:c1", "fire:c2"]},
         h0,
     )
     l2, h2, _ = _indep_line(
@@ -908,71 +1014,46 @@ def test_exposure_prior_namespace_other_contract_truthless_equal_and_second_try(
         "2026-07-01T12:03:00.000000Z",
         "look",
         c_main_d,
-        {
-            "run_id": p_main.run_id,
-            "clusters": sorted(set(_CLUSTERS)),
-            "predictions_digest": p_main.digest(),
-            "truth_digest": t_main.digest(),
-        },
+        ev_main.model_dump(mode="json"),
         h2,
     )
     p4.write_text("\n".join([l0, l1, l2, l3]) + "\n", encoding="utf-8")
-    assert exposure(read_ledger(p4), c_main, p_main, t_main).clusters_seen_before == ()
+    e4 = read_ledger(p4)
+    assert exposure(e4, c_main, e4[3]).clusters_seen_before == ()
 
-    # 5. Look without truth counts for nothing
+
+def test_exposure_truthless_equal_and_second_try_looks(tmp_path: Path) -> None:
+    """R7: exposure ignores other-run truthless and equal looks, and counts second tries."""
+    c_main = _make_contract(contract_id="c-main", cluster_ns="fire")
+    p_main = _make_preds(run_id="run-main", offset=0.0)
+    p_try2 = _make_preds(run_id="run-try2", offset=0.25)
+    t_main = _make_truth()
+    ev_main = _make_evidence(p_main, t_main)
+    ev_try2 = _make_evidence(p_try2, t_main)
+
+    # 5. Look without truth of another run_id counts for nothing
     (tmp_path / "case5").mkdir()
     ws5 = open_workspace(tmp_path / "case5")
     declare(ws5, c_main, at=_T0)
-    record_look(ws5, c_main, p_try2, None, at=_T0)
-    record_look(ws5, c_main, p_main, t_main, at=_T0)
-    assert exposure(read_ledger(ws5.ledger_path), c_main, p_main, t_main).clusters_seen_before == ()
+    record_look(ws5, c_main, _make_evidence(p_try2, None), at=_T0)
+    look5 = record_look(ws5, c_main, ev_main, at=_T0)
+    assert exposure(read_ledger(ws5.ledger_path), c_main, look5).clusters_seen_before == ()
 
-    # 6. Equal look (same contract, predictions, truth digests even with different run_id)
-    p6 = tmp_path / "case6_ledger.jsonl"
-    l0, h0, _ = _indep_line(
-        0,
-        "2026-07-01T12:00:00.000000Z",
-        "declare",
-        c_main_d,
-        {"contract": c_main.model_dump(mode="json")},
-        GENESIS,
-    )
-    l1, h1, _ = _indep_line(
-        1,
-        "2026-07-01T12:01:00.000000Z",
-        "look",
-        c_main_d,
-        {
-            "run_id": "different-run-id",
-            "clusters": sorted(set(_CLUSTERS)),
-            "predictions_digest": p_main.digest(),
-            "truth_digest": t_main.digest(),
-        },
-        h0,
-    )
-    l2, _, _ = _indep_line(
-        2,
-        "2026-07-01T12:02:00.000000Z",
-        "look",
-        c_main_d,
-        {
-            "run_id": p_main.run_id,
-            "clusters": sorted(set(_CLUSTERS)),
-            "predictions_digest": p_main.digest(),
-            "truth_digest": t_main.digest(),
-        },
-        h1,
-    )
-    p6.write_text("\n".join([l0, l1, l2]) + "\n", encoding="utf-8")
-    assert exposure(read_ledger(p6), c_main, p_main, t_main).clusters_seen_before == ()
+    # 6. Same evidence read twice -> nothing seen
+    (tmp_path / "case6").mkdir()
+    ws6 = open_workspace(tmp_path / "case6")
+    declare(ws6, c_main, at=_T0)
+    record_look(ws6, c_main, ev_main, at=_T0)
+    look6_same = record_look(ws6, c_main, ev_main, at=_T0 + timedelta(minutes=1))
+    assert exposure(read_ledger(ws6.ledger_path), c_main, look6_same).clusters_seen_before == ()
 
     # 7. Second try with other predictions under same contract
     (tmp_path / "case7").mkdir()
     ws7 = open_workspace(tmp_path / "case7")
     declare(ws7, c_main, at=_T0)
-    record_look(ws7, c_main, p_main, t_main, at=_T0)
-    record_look(ws7, c_main, p_try2, t_main, at=_T0)
-    exp7 = exposure(read_ledger(ws7.ledger_path), c_main, p_try2, t_main)
+    record_look(ws7, c_main, ev_main, at=_T0)
+    look7 = record_look(ws7, c_main, ev_try2, at=_T0)
+    exp7 = exposure(read_ledger(ws7.ledger_path), c_main, look7)
     assert exp7 == Exposure(
         declared_before_look=True, clusters_seen_before=tuple(sorted(_CLUSTERS))
     )
@@ -987,69 +1068,77 @@ def test_exposure_supersedes_paths_and_no_matching_look(tmp_path: Path) -> None:
     p1 = _make_preds(run_id="run-1", offset=0.1)
     p2 = _make_preds(run_id="run-2", offset=0.2)
     t = _make_truth()
+    ev0, ev1, ev2 = _make_evidence(p0, t), _make_evidence(p1, t), _make_evidence(p2, t)
 
     # Supersedes contract with a look (with truth) before new declare -> False (1-hop and 2-hop)
     (tmp_path / "s1").mkdir()
     ws1 = open_workspace(tmp_path / "s1")
     declare(ws1, c0, at=_T0)
-    record_look(ws1, c0, p0, t, at=_T0)
+    l0 = record_look(ws1, c0, ev0, at=_T0)
     declare(ws1, c1, at=_T0)
     declare(ws1, c2, at=_T0)
-    record_look(ws1, c1, p1, t, at=_T0)
-    record_look(ws1, c2, p2, t, at=_T0)
+    l1 = record_look(ws1, c1, ev1, at=_T0)
+    l2 = record_look(ws1, c2, ev2, at=_T0)
     e1 = read_ledger(ws1.ledger_path)
-    assert exposure(e1, c0, p0, t).declared_before_look is True
-    assert exposure(e1, c1, p1, t).declared_before_look is False
-    assert exposure(e1, c2, p2, t).declared_before_look is False
+    assert exposure(e1, c0, l0).declared_before_look is True
+    assert exposure(e1, c1, l1).declared_before_look is False
+    assert exposure(e1, c2, l2).declared_before_look is False
 
     # Supersedes contract with a look only AFTER new declare -> True
     (tmp_path / "s2").mkdir()
     ws2 = open_workspace(tmp_path / "s2")
     declare(ws2, c0, at=_T0)
-    record_look(ws2, c0, p0, None, at=_T0)  # truthless look before declare does not taint
+    record_look(ws2, c0, _make_evidence(p0, None), at=_T0)  # truthless look before declare
     declare(ws2, c1, at=_T0)
-    record_look(ws2, c0, p0, t, at=_T0)  # look with truth only after c1 was declared
-    record_look(ws2, c1, p1, t, at=_T0)
-    assert exposure(read_ledger(ws2.ledger_path), c1, p1, t).declared_before_look is True
+    record_look(ws2, c0, ev0, at=_T0)  # look with truth only after c1 was declared
+    l1_s2 = record_look(ws2, c1, ev1, at=_T0)
+    assert exposure(read_ledger(ws2.ledger_path), c1, l1_s2).declared_before_look is True
 
     # Supersedes contract not declared in ledger -> False
     (tmp_path / "s3").mkdir()
     ws3 = open_workspace(tmp_path / "s3")
-    declare(ws3, c1, at=_T0)
-    record_look(ws3, c1, p1, t, at=_T0)
-    assert exposure(read_ledger(ws3.ledger_path), c1, p1, t).declared_before_look is False
+    decl_s3 = declare(ws3, c1, at=_T0)
+    l1_s3 = record_look(ws3, c1, ev1, at=_T0)
+    e3 = read_ledger(ws3.ledger_path)
+    assert exposure(e3, c1, l1_s3).declared_before_look is False
 
-    # No matching look -> LedgerError
+    # Missing look, wrong contract, or non-look entry -> LedgerError
     with pytest.raises(LedgerError):
-        exposure(read_ledger(ws3.ledger_path), c1, p2, t)
+        exposure(e3, c1, l2)
     with pytest.raises(LedgerError):
-        exposure((), c0, p0, t)
+        exposure(e3, c0, l1_s3)
+    with pytest.raises(LedgerError):
+        exposure(e3, c1, decl_s3)
+    with pytest.raises(LedgerError):
+        exposure((), c0, l0)
 
 
-def test_exposure_uses_first_matching_look_and_readers_refuse_bad_types(tmp_path: Path) -> None:
-    """R7: exposure ignores entries after the first matching look and readers refuse wrong types."""
+def test_exposure_uses_specified_look_position_and_readers_refuse_bad_types(tmp_path: Path) -> None:
+    """R7: exposure inspects only entries before the given look and readers refuse wrong types."""
     ws = open_workspace(tmp_path)
     c = _make_contract()
     p = _make_preds()
     t = _make_truth()
+    ev = _make_evidence(p, t)
     declare(ws, c, at=_T0)
-    record_look(ws, c, p, t, at=_T0)
+    first_look = record_look(ws, c, ev, at=_T0)
     record_prior(ws, "fire", ["fire:c1", "fire:c2"], "later-note", at=_T0)
-    record_look(ws, c, p, t, at=_T0)
+    second_look = record_look(ws, c, ev, at=_T0)
     entries = read_ledger(ws.ledger_path)
-    assert exposure(entries, c, p, t) == Exposure(
+    assert exposure(entries, c, first_look) == Exposure(
         declared_before_look=True, clusters_seen_before=()
+    )
+    assert exposure(entries, c, second_look) == Exposure(
+        declared_before_look=True, clusters_seen_before=("fire:c1", "fire:c2")
     )
 
     for bad_call in (
-        lambda: check_recorded("bad", c, p, t),  # type: ignore[arg-type]
-        lambda: check_recorded(entries, "bad", p, t),  # type: ignore[arg-type]
-        lambda: check_recorded(entries, c, "bad", t),  # type: ignore[arg-type]
-        lambda: check_recorded(entries, c, p, "bad"),  # type: ignore[arg-type]
-        lambda: exposure("bad", c, p, t),  # type: ignore[arg-type]
-        lambda: exposure(entries, "bad", p, t),  # type: ignore[arg-type]
-        lambda: exposure(entries, c, "bad", t),  # type: ignore[arg-type]
-        lambda: exposure(entries, c, p, "bad"),  # type: ignore[arg-type]
+        lambda: check_recorded("bad", c, first_look),  # type: ignore[arg-type]
+        lambda: check_recorded(entries, "bad", first_look),  # type: ignore[arg-type]
+        lambda: check_recorded(entries, c, "bad"),  # type: ignore[arg-type]
+        lambda: exposure("bad", c, first_look),  # type: ignore[arg-type]
+        lambda: exposure(entries, "bad", first_look),  # type: ignore[arg-type]
+        lambda: exposure(entries, c, "bad"),  # type: ignore[arg-type]
     ):
         with pytest.raises(ValueError):
             bad_call()
@@ -1165,6 +1254,9 @@ def test_read_ledger_refuses_blank_or_non_text_clusters_in_prior_and_look(
             "clusters": bad_clusters,
             "predictions_digest": "b" * 64,
             "truth_digest": None,
+            "record_digest": "c" * 64,
+            "reruns_digest": "d" * 64,
+            "policy_digest": "e" * 64,
         },
         h0,
     )
@@ -1198,14 +1290,21 @@ def test_ledger_path_that_is_a_folder_is_refused_by_reader_and_writers(tmp_path:
     c = _make_contract()
     p = _make_preds()
     t = _make_truth()
+    ev = _make_evidence(p, t)
     claim = _make_claim(c, p, t)
+
+    other_dir = tmp_path / "other_folder"
+    other_dir.mkdir()
+    other_ws = open_workspace(other_dir)
+    declare(other_ws, c, at=_T0)
+    sample_look = record_look(other_ws, c, ev, at=_T0)
 
     with pytest.raises(LedgerError):
         read_ledger(ws.ledger_path)
     for writer_call in (
         lambda: declare(ws, c, at=_T0),
-        lambda: record_look(ws, c, p, t, at=_T0),
-        lambda: record_result(ws, claim, at=_T0),
+        lambda: record_look(ws, c, ev, at=_T0),
+        lambda: record_result(ws, claim, sample_look, at=_T0),
         lambda: record_prior(ws, "fire", ["fire:c1"], "paper", at=_T0),
     ):
         with pytest.raises(LedgerError):
@@ -1219,8 +1318,9 @@ def test_readers_refuse_entries_that_are_not_a_sequence_of_entry(tmp_path: Path)
     c = _make_contract()
     p = _make_preds()
     t = _make_truth()
+    ev = _make_evidence(p, t)
     e0 = declare(ws, c, at=_T0)
-    record_look(ws, c, p, t, at=_T0)
+    look = record_look(ws, c, ev, at=_T0)
     valid_entries = read_ledger(ws.ledger_path)
 
     bad_entries_cases: tuple[Any, ...] = (
@@ -1239,6 +1339,312 @@ def test_readers_refuse_entries_that_are_not_a_sequence_of_entry(tmp_path: Path)
         with pytest.raises(ValueError):
             contains_head(bad, GENESIS)
         with pytest.raises(ValueError):
-            check_recorded(bad, c, p, t)
+            check_recorded(bad, c, look)
         with pytest.raises(ValueError):
-            exposure(bad, c, p, t)
+            exposure(bad, c, look)
+
+
+def test_evidence_of_seven_fields_targeted_digest_changes_and_refusals() -> None:
+    """R7: evidence_of computes all seven fields, isolates digest changes, refuses bad inputs."""
+    p = _make_preds(run_id="run-1")
+    t = _make_truth()
+    rec = _make_record(run_id="run-1", seed=42, code_digest="a" * 64, input_digest="b" * 64)
+    rr1_rec = _make_record(run_id="rr-1", seed=1)
+    rr1_pred = _make_preds(run_id="rr-1", offset=0.1)
+    rr2_rec = _make_record(run_id="rr-2", seed=2)
+    rr2_pred = _make_preds(run_id="rr-2", offset=0.2)
+    lics = ("mit", "apache-2.0")
+
+    ev = evidence_of(p, t, rec, [(rr1_rec, rr1_pred), (rr2_rec, rr2_pred)], lics)
+    expected_pairs = sorted(
+        [[rr1_rec.digest(), rr1_pred.digest()], [rr2_rec.digest(), rr2_pred.digest()]]
+    )
+    assert ev.run_id == "run-1"
+    assert ev.clusters == tuple(sorted(_CLUSTERS))
+    assert ev.predictions_digest == p.digest()
+    assert ev.truth_digest == t.digest()
+    assert ev.record_digest == rec.digest()
+    assert ev.reruns_digest == _indep_sha256(_indep_json(expected_pairs))
+    assert ev.policy_digest == _indep_sha256(_indep_json(sorted(lics)))
+
+    # Truth=None sets truth_digest=None and keeps other fields equal
+    ev_nt = evidence_of(p, None, rec, [(rr1_rec, rr1_pred), (rr2_rec, rr2_pred)], lics)
+    assert ev_nt.truth_digest is None
+    assert ev_nt.model_dump(exclude={"truth_digest"}) == ev.model_dump(exclude={"truth_digest"})
+
+    # Rerun order and licence order do not change any digest
+    ev_reordered = evidence_of(
+        p, t, rec, [(rr2_rec, rr2_pred), (rr1_rec, rr1_pred)], ("apache-2.0", "mit")
+    )
+    assert ev_reordered == ev
+
+    # Changed seed, code_digest, input_digest each change ONLY record_digest
+    for mutated_rec in (
+        _make_record(run_id="run-1", seed=99, code_digest="a" * 64, input_digest="b" * 64),
+        _make_record(run_id="run-1", seed=42, code_digest="f" * 64, input_digest="b" * 64),
+        _make_record(run_id="run-1", seed=42, code_digest="a" * 64, input_digest="e" * 64),
+    ):
+        ev_r = evidence_of(p, t, mutated_rec, [(rr1_rec, rr1_pred), (rr2_rec, rr2_pred)], lics)
+        assert ev_r.record_digest != ev.record_digest
+        assert ev_r.model_dump(exclude={"record_digest"}) == ev.model_dump(
+            exclude={"record_digest"}
+        )
+
+    # Rerun added, removed, or changed each change ONLY reruns_digest
+    rr3_rec = _make_record(run_id="rr-3", seed=3)
+    rr3_pred = _make_preds(run_id="rr-3", offset=0.3)
+    rr2_pred_changed = _make_preds(run_id="rr-2", offset=0.9)
+    for mutated_reruns in (
+        [(rr1_rec, rr1_pred), (rr2_rec, rr2_pred), (rr3_rec, rr3_pred)],  # added
+        [(rr1_rec, rr1_pred)],  # removed
+        [(rr1_rec, rr1_pred), (rr2_rec, rr2_pred_changed)],  # changed
+    ):
+        ev_rr = evidence_of(p, t, rec, mutated_reruns, lics)
+        assert ev_rr.reruns_digest != ev.reruns_digest
+        assert ev_rr.model_dump(exclude={"reruns_digest"}) == ev.model_dump(
+            exclude={"reruns_digest"}
+        )
+
+    # Changed licence list changes ONLY policy_digest
+    ev_pol = evidence_of(p, t, rec, [(rr1_rec, rr1_pred), (rr2_rec, rr2_pred)], ("mit",))
+    assert ev_pol.policy_digest != ev.policy_digest
+    assert ev_pol.model_dump(exclude={"policy_digest"}) == ev.model_dump(exclude={"policy_digest"})
+
+    # Predictions with another run_id refused
+    with pytest.raises(ValueError):
+        evidence_of(_make_preds(run_id="other-run"), t, rec, (), lics)
+
+    # Bad argument kinds refused
+    for bad_call in (
+        lambda: evidence_of("p", t, rec, (), lics),  # type: ignore[arg-type]
+        lambda: evidence_of(p, "t", rec, (), lics),  # type: ignore[arg-type]
+        lambda: evidence_of(p, t, "rec", (), lics),  # type: ignore[arg-type]
+        lambda: evidence_of(p, t, rec, "not-seq", lics),  # type: ignore[arg-type]
+        lambda: evidence_of(p, t, rec, [(rr1_rec,)], lics),  # type: ignore[list-item]
+        lambda: evidence_of(p, t, rec, [(rr1_pred, rr1_rec)], lics),  # type: ignore[list-item]
+        lambda: evidence_of(p, t, rec, (), "mit"),
+        lambda: evidence_of(p, t, rec, (), {"mit": True}),  # type: ignore[arg-type]
+        lambda: evidence_of(p, t, rec, (), [123]),  # type: ignore[list-item]
+    ):
+        with pytest.raises(ValueError):
+            bad_call()
+
+
+def test_evidence_model_refusals_and_json_round_trip() -> None:
+    """R7: Evidence refuses bad digests, empty run_id, bad clusters, and unknown fields."""
+    valid_kwargs: dict[str, Any] = {
+        "run_id": "run-1",
+        "clusters": ("fire:c1", "fire:c2"),
+        "predictions_digest": "a" * 64,
+        "truth_digest": "b" * 64,
+        "record_digest": "c" * 64,
+        "reruns_digest": "d" * 64,
+        "policy_digest": "e" * 64,
+    }
+    ev = Evidence(**valid_kwargs)
+    assert Evidence.model_validate_json(_indep_json(ev.model_dump(mode="json"))) == ev
+
+    bad_overrides: list[dict[str, Any]] = [
+        {"run_id": ""},
+        {"run_id": "   "},
+        {"clusters": ()},
+        {"clusters": ("fire:c2", "fire:c1")},
+        {"clusters": ("fire:c1", "fire:c1")},
+        {"clusters": ("",)},
+        {"clusters": ("   ",)},
+        {"clusters": ["fire:c1"]},
+        {"predictions_digest": "a" * 63},
+        {"predictions_digest": "A" * 64},
+        {"truth_digest": "not-hex"},
+        {"record_digest": "g" * 64},
+        {"reruns_digest": "1" * 65},
+        {"policy_digest": ""},
+        {"extra_field": "nope"},
+    ]
+    for override in bad_overrides:
+        with pytest.raises(ValueError):
+            Evidence(**{**valid_kwargs, **override})
+
+
+def test_old_form_ledger_lines_and_mismatched_result_look_are_refused(tmp_path: Path) -> None:
+    """R7: old 4-field look and 3-field result lines and mismatched result look refs are refused."""
+    c1 = _make_contract(contract_id="c-1")
+    c2 = _make_contract(contract_id="c-2")
+    p1 = _make_preds(run_id="run-1")
+    p2 = _make_preds(run_id="run-2")
+    t1 = _make_truth()
+    ev1 = _make_evidence(p1, t1)
+    ev2 = _make_evidence(p2, t1)
+    claim1 = _make_claim(c1, p1, t1)
+    cd1 = claim_digest(claim1)
+
+    c1_d, c2_d = c1.digest(), c2.digest()
+    l_decl1, h_decl1, _ = _indep_line(
+        0,
+        "2026-07-01T12:00:00.000000Z",
+        "declare",
+        c1_d,
+        {"contract": c1.model_dump(mode="json")},
+        GENESIS,
+    )
+    # 1. Old-form look line (4 fields) refused
+    old_look, _, _ = _indep_line(
+        1,
+        "2026-07-01T12:01:00.000000Z",
+        "look",
+        c1_d,
+        {
+            "run_id": p1.run_id,
+            "clusters": sorted(_CLUSTERS),
+            "predictions_digest": p1.digest(),
+            "truth_digest": t1.digest(),
+        },
+        h_decl1,
+    )
+    with pytest.raises(LedgerError):
+        parse_ledger(("\n".join([l_decl1, old_look]) + "\n").encode("utf-8"))
+
+    # 2. Old-form result line (3 fields, no 'look') refused
+    l_look1, h_look1, _ = _indep_line(
+        1, "2026-07-01T12:01:00.000000Z", "look", c1_d, ev1.model_dump(mode="json"), h_decl1
+    )
+    old_result, _, _ = _indep_line(
+        2,
+        "2026-07-01T12:02:00.000000Z",
+        "result",
+        c1_d,
+        {"run_id": claim1.run_id, "verdict": claim1.verdict.value, "claim_digest": cd1},
+        h_look1,
+    )
+    with pytest.raises(LedgerError):
+        parse_ledger(("\n".join([l_decl1, l_look1, old_result]) + "\n").encode("utf-8"))
+
+    # 3. Result naming missing look, declare line, or another contract/run is refused
+    l_decl2, h_decl2, _ = _indep_line(
+        2,
+        "2026-07-01T12:02:00.000000Z",
+        "declare",
+        c2_d,
+        {"contract": c2.model_dump(mode="json")},
+        h_look1,
+    )
+    l_look_c2, h_look_c2, _ = _indep_line(
+        3, "2026-07-01T12:03:00.000000Z", "look", c2_d, ev1.model_dump(mode="json"), h_decl2
+    )
+    l_look_r2, h_look_r2, _ = _indep_line(
+        4, "2026-07-01T12:04:00.000000Z", "look", c1_d, ev2.model_dump(mode="json"), h_look_c2
+    )
+    prefix = [l_decl1, l_look1, l_decl2, l_look_c2, l_look_r2]
+    for bad_look_ref in ("0" * 64, h_decl1, h_look_c2, h_look_r2):
+        bad_res, _, _ = _indep_line(
+            5,
+            "2026-07-01T12:05:00.000000Z",
+            "result",
+            c1_d,
+            {
+                "run_id": claim1.run_id,
+                "verdict": claim1.verdict.value,
+                "claim_digest": cd1,
+                "look": bad_look_ref,
+            },
+            h_look_r2,
+        )
+        with pytest.raises(LedgerError):
+            parse_ledger(("\n".join([*prefix, bad_res]) + "\n").encode("utf-8"))
+
+    # Also via record_result directly
+    ws = open_workspace(tmp_path)
+    decl1_e = declare(ws, c1, at=_T0)
+    declare(ws, c2, at=_T0)
+    look_c2_e = record_look(ws, c2, ev1, at=_T0)
+    look_r2_e = record_look(ws, c1, ev2, at=_T0)
+    before = ws.ledger_path.read_bytes()
+    for bad_entry in (decl1_e, look_c2_e, look_r2_e):
+        with pytest.raises(LedgerError):
+            record_result(ws, claim1, bad_entry, at=_T0)
+        assert ws.ledger_path.read_bytes() == before
+
+
+def test_exposure_three_rules_second_try_and_replaced_forecast(tmp_path: Path) -> None:
+    """R7: exposure counts second tries on other record/reruns/policy and replaced forecasts."""
+    c = _make_contract()
+    p1 = _make_preds(run_id="run-1", offset=0.0)
+    p1_replaced = _make_preds(run_id="run-1", offset=0.4)
+    t = _make_truth()
+    rec1 = _make_record(run_id="run-1", seed=1)
+    rec2 = _make_record(run_id="run-1", seed=2)
+    rr1 = (_make_record(run_id="rr-1", seed=10), _make_preds(run_id="rr-1"))
+    checks = tuple(
+        CheckResult(check=name, status=CheckStatus.PASS)
+        for name in (
+            "fit.model",
+            "fit.licence",
+            "time.asof",
+            "split.clusters_disjoint",
+            "split.label_canary",
+            "inputs.present",
+            "ledger.recorded",
+        )
+    )
+
+    # A. Second try with another record, other reruns, and another licence list -> EXPLORATORY
+    for label, ev_a, ev_b in (
+        (
+            "other_record",
+            evidence_of(p1, t, rec1, (), _DEFAULT_LICENCES),
+            evidence_of(p1, t, rec2, (), _DEFAULT_LICENCES),
+        ),
+        (
+            "other_reruns",
+            evidence_of(p1, t, rec1, (), _DEFAULT_LICENCES),
+            evidence_of(p1, t, rec1, (rr1,), _DEFAULT_LICENCES),
+        ),
+        (
+            "other_policy",
+            evidence_of(p1, t, rec1, (), ("mit",)),
+            evidence_of(p1, t, rec1, (), ("mit", "apache-2.0")),
+        ),
+    ):
+        d = tmp_path / label
+        d.mkdir()
+        ws = open_workspace(d)
+        declare(ws, c, at=_T0)
+        look_a = record_look(ws, c, ev_a, at=_T0)
+        look_b = record_look(ws, c, ev_b, at=_T0 + timedelta(minutes=1))
+        entries = read_ledger(ws.ledger_path)
+        assert [e.kind for e in entries] == ["declare", "look", "look"]
+        assert look_a in entries and look_b in entries
+        exp_b = exposure(entries, c, look_b)
+        assert exp_b.clusters_seen_before == tuple(sorted(_CLUSTERS))
+        claim_b = build_claim(c, checks, compare(c, p1, t), exp_b, run_id="run-1")
+        assert Stamp.EXPLORATORY in claim_b.stamps
+
+    # B. Forecast without truth replaced by other predictions before scoring -> clusters seen
+    d_rep = tmp_path / "replaced_forecast"
+    d_rep.mkdir()
+    ws_rep = open_workspace(d_rep)
+    declare(ws_rep, c, at=_T0)
+    record_look(ws_rep, c, evidence_of(p1, None, rec1, (), _DEFAULT_LICENCES), at=_T0)
+    # Second look without truth with other predictions -> replaced-forecast rule NOT applied
+    look_nt2 = record_look(
+        ws_rep, c, evidence_of(p1_replaced, None, rec1, (), _DEFAULT_LICENCES), at=_T0
+    )
+    entries_nt = read_ledger(ws_rep.ledger_path)
+    assert exposure(entries_nt, c, look_nt2).clusters_seen_before == ()
+    # Now scored with truth using replaced predictions -> rule 3 triggers
+    look_scored_rep = record_look(
+        ws_rep, c, evidence_of(p1_replaced, t, rec1, (), _DEFAULT_LICENCES), at=_T0
+    )
+    exp_rep = exposure(read_ledger(ws_rep.ledger_path), c, look_scored_rep)
+    assert exp_rep.clusters_seen_before == tuple(sorted(_CLUSTERS))
+
+    # C. Same forecast scored unchanged -> nothing seen
+    d_unch = tmp_path / "unchanged_forecast"
+    d_unch.mkdir()
+    ws_unch = open_workspace(d_unch)
+    declare(ws_unch, c, at=_T0)
+    record_look(ws_unch, c, evidence_of(p1, None, rec1, (), _DEFAULT_LICENCES), at=_T0)
+    look_scored_ok = record_look(
+        ws_unch, c, evidence_of(p1, t, rec1, (), _DEFAULT_LICENCES), at=_T0
+    )
+    assert exposure(read_ledger(ws_unch.ledger_path), c, look_scored_ok).clusters_seen_before == ()

@@ -481,3 +481,37 @@ def test_claim_checks_ordered_by_required_checks() -> None:
         "time.asof",
         "ledger.recorded",
     )
+
+
+def test_build_claim_synthetic_parameter_stamps_without_truth_and_preserves_default() -> None:
+    """R6: build_claim stamps SYNTHETIC when synthetic=True without truth and refuses non-bool."""
+    contract = _make_contract(timing=TimingMode.FORECAST, status=Status.CONFIRMATORY)
+    exp = Exposure(declared_before_look=True)
+    checks = _all_pass()
+
+    claim_default = build_claim(contract, checks, None, exp, run_id="run-s1", truth_available=False)
+    claim_false = build_claim(
+        contract, checks, None, exp, run_id="run-s1", truth_available=False, synthetic=False
+    )
+    assert claim_default.model_dump(mode="json") == claim_false.model_dump(mode="json")
+    assert Stamp.SYNTHETIC not in claim_default.stamps
+
+    claim_syn = build_claim(
+        contract, checks, None, exp, run_id="run-s1", truth_available=False, synthetic=True
+    )
+    assert claim_syn.verdict == Verdict.FORECAST_NO_TRUTH
+    assert claim_syn.stamps == (Stamp.CONFIRMATORY, Stamp.SYNTHETIC)
+    assert "demonstration on synthetic data" in claim_syn.wording
+    assert any("SYNTHETIC" in entry for entry in claim_syn.does_not_show)
+
+    for bad in (1, 0, "true", "false", None):
+        with pytest.raises(ValueError):
+            build_claim(
+                contract,
+                checks,
+                None,
+                exp,
+                run_id="run-s1",
+                truth_available=False,
+                synthetic=bad,  # type: ignore[arg-type]
+            )

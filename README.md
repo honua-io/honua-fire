@@ -3,7 +3,7 @@
 `honua-fire` decides what claims an AI agent doing fire-science research may make about a model.
 It does not improve models; it makes a claim trustworthy, or refuses to make one.
 
-This repository is being rebuilt stage by stage; stages 2, 3a, 3b, 3c, 4a, 4b, 4c and 5a exist so far.
+This repository is being rebuilt stage by stage; stages 2, 3a, 3b, 3c, 4a, 4b, 4c, 5a and 5c exist so far.
 
 Checks (offline, from the repo root, with `UV_OFFLINE=1`):
 

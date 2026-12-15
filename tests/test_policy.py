@@ -478,3 +478,10 @@ def test_check_weights_no_hash_matching_mismatch_and_missing_file(tmp_path: Path
         check_weights(str(weights_path), card_match)  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         check_weights(weights_path, "not-a-card")  # type: ignore[arg-type]
+
+
+def test_parse_spend_cap_refuses_huge_integer_with_policy_error() -> None:
+    """R11: parse_spend_cap refuses whole numbers too large for float with PolicyError."""
+    for huge in (10**309, 10**400, 1 << 2048):
+        with pytest.raises(PolicyError):
+            parse_spend_cap(huge)

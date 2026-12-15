@@ -545,3 +545,69 @@ def test_fetch_step_7_expected_sha256_match_and_mismatch() -> None:
         )
     assert good_hash in str(exc_info.value)
     assert wrong_hash in str(exc_info.value)
+
+
+def test_fetch_fractional_timeout_exact_content_length_and_malformed_transport() -> None:
+    """R11: fetch checks fractional timeout, exact Content-Length boundary, and bad transports."""
+    policy = _allowed_policy("allowed.example")
+
+    # 1. timeout_s between 0 and 1 (e.g. 0.5) is accepted and forwarded
+    t_frac = _FakeTransport(body=_CountingChunks((b"ok",)))
+    assert (
+        fetch("https://allowed.example/t", policy, max_bytes=10, timeout_s=0.5, transport=t_frac)
+        == b"ok"
+    )
+    assert t_frac.get_calls[0][3] == 0.5
+
+    # 2. Content-Length equal to max_bytes succeeds; one above max_bytes is refused before reading
+    t_eq = _FakeTransport(headers={"Content-Length": "10"}, body=_CountingChunks((b"0123456789",)))
+    assert (
+        fetch("https://allowed.example/eq", policy, max_bytes=10, transport=t_eq) == b"0123456789"
+    )
+    chunks_over = _CountingChunks((b"0123456789a",))
+    t_over = _FakeTransport(headers={"Content-Length": "11"}, body=chunks_over)
+    with pytest.raises(NetworkRefused):
+        fetch("https://allowed.example/over", policy, max_bytes=10, transport=t_over)
+    assert not chunks_over.iterated
+
+    # 3. Transport missing either resolve or get is refused with ValueError
+    class _OnlyResolve:
+        def resolve(self, host: str) -> tuple[str, ...]:
+            return ("93.184.216.34",)
+
+    class _OnlyGet:
+        def get(
+            self, host: str, address: str, target: str, timeout_s: float
+        ) -> tuple[int, dict[str, str], tuple[bytes, ...]]:
+            return (200, {}, (b"x",))
+
+    for partial in (_OnlyResolve(), _OnlyGet()):
+        with pytest.raises(ValueError) as exc_partial:
+            fetch("https://allowed.example/", policy, max_bytes=10, transport=partial)  # type: ignore[arg-type]
+        assert not isinstance(exc_partial.value, NetworkRefused)
+
+    # 4. resolve returning text instead of a sequence of addresses is refused
+    class _TextResolveTransport(_FakeTransport):
+        def resolve(self, host: str) -> str:  # type: ignore[override]
+            return "93.184.216.34"
+
+    with pytest.raises(NetworkRefused):
+        fetch("https://allowed.example/", policy, max_bytes=10, transport=_TextResolveTransport())
+
+    # 5. Headers not a mapping, non-text header name, and non-text Content-Length value refused
+    for bad_headers in (
+        "Content-Length: 2",
+        b"Content-Length: 2",
+        [("Content-Length", "2")],
+        {123: "2"},
+        {"Content-Length": 2},
+    ):
+        t_hdr = _FakeTransport(headers=bad_headers, body=_CountingChunks((b"ok",)))  # type: ignore[arg-type]
+        with pytest.raises(NetworkRefused):
+            fetch("https://allowed.example/", policy, max_bytes=10, transport=t_hdr)
+
+    # 6. Body that is raw bytes, bytearray, or str in place of chunks of bytes is refused
+    for bad_body in (b"ok", bytearray(b"ok"), "ok"):
+        t_body = _FakeTransport(body=bad_body)  # type: ignore[arg-type]
+        with pytest.raises(NetworkRefused):
+            fetch("https://allowed.example/", policy, max_bytes=10, transport=t_body)
