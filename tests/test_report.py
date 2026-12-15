@@ -1,0 +1,839 @@
+"""Tests for report generation and prose number checking (rule R13)."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import zipfile
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+from pydantic import ValidationError
+
+from honua_fire.bundle import Level, Receipt, replay_bundle, verify_bundle
+from honua_fire.claims import CheckResult, CheckStatus, Claim, Exposure, Verdict, build_claim
+from honua_fire.contract import (
+    Arms,
+    Contract,
+    Decision,
+    Entity,
+    Inference,
+    Metric,
+    MetricSpec,
+    Rule,
+    Split,
+    SplitKind,
+    Status,
+    Timing,
+    TimingMode,
+    canonical_json,
+    cluster_digest,
+    sha256_hex,
+)
+from honua_fire.policy import default_policy
+from honua_fire.predictions import make_predictions, make_truth, write_predictions, write_truth
+from honua_fire.report import (
+    IGNORED_AFTER,
+    Finding,
+    bundle_claim,
+    check_numbers,
+    render_report,
+)
+from honua_fire.run import Fold, InputUse, RunPlan, RunRecord
+from honua_fire.stats import compare
+from honua_fire.steps import Session, bundle, canary, declare, evaluate
+from honua_fire.workspace import open_workspace
+
+_AT = datetime(2026, 7, 1, 12, 0, tzinfo=UTC)
+_VALID = datetime(2026, 7, 1, 18, 0, tzinfo=UTC)
+_ISSUED = datetime(2026, 7, 1, 12, 0, tzinfo=UTC)
+_DATA_FROM = datetime(2026, 7, 1, 0, 0, tzinfo=UTC)
+_DATA_TO = datetime(2026, 7, 1, 6, 0, tzinfo=UTC)
+_LABELS_UNTIL = datetime(2026, 6, 30, 0, 0, tzinfo=UTC)
+_HEX_A = "a" * 64
+_HEX_B = "b" * 64
+_HEX_C = "c" * 64
+
+
+def _write_json(path: Path, doc: dict[str, Any]) -> None:
+    path.write_text(canonical_json(doc) + "\n", encoding="utf-8")
+
+
+def _write_study_inputs(
+    ws_dir: Path, verdict_kind: str
+) -> tuple[Contract, RunRecord, list[str], list[str], list[float], list[float]]:
+    clusters = [f"fire:c{i:02d}" for i in range(6)]
+    decision = (
+        Decision(rule=Rule.EQUIVALENCE, equivalence_margin=0.5)
+        if verdict_kind == "equiv"
+        else Decision(rule=Rule.DIRECTIONAL, minimum_meaningful_effect=0.2)
+    )
+    min_clusters = 8 if verdict_kind == "insufficient" else 6
+    contract = Contract(
+        schema_version="honua.fire.contract.v2",
+        contract_id=f"c_{verdict_kind}",
+        study_id="study_report",
+        question=f"Does cand beat base on 10-hour fuel moisture ({verdict_kind})?",
+        unit=Entity(namespace="u", description="station hour"),
+        cluster=Entity(namespace="fire", description="wildfire episode"),
+        arms=Arms(candidate="cand", baseline="base"),
+        metric=MetricSpec(name=Metric.MAE, units="pct"),
+        decision=decision,
+        inference=Inference(alpha=0.05, family_size=1, min_clusters=min_clusters),
+        timing=Timing(mode=TimingMode.FORECAST),
+        split=Split(kind=SplitKind.HOLDOUT, scored_clusters_digest=cluster_digest(clusters)),
+        status=Status.CONFIRMATORY,
+    )
+    _write_json(ws_dir / "contract.json", contract.model_dump(mode="json"))
+
+    unit_ids: list[str] = []
+    cluster_ids: list[str] = []
+    truth_vals: list[float] = []
+    cand_preds: list[float] = []
+    base_preds: list[float] = []
+    for i, cid in enumerate(clusters):
+        for j in range(2):
+            unit_ids.append(f"u:{i}_{j}")
+            cluster_ids.append(cid)
+            t_val = float(10 + i + j)
+            truth_vals.append(t_val)
+            if verdict_kind == "superior":
+                cand_err, base_err = 0.1, 1.0 + 0.05 * i
+            elif verdict_kind == "inferior":
+                cand_err, base_err = 1.0 + 0.05 * i, 0.1
+            elif verdict_kind == "equiv":
+                cand_err, base_err = 0.5, 0.5 + (0.02 if i % 2 == 0 else -0.02)
+            else:
+                cand_err, base_err = 0.5, 0.5 + (0.6 if i % 2 == 0 else -0.5)
+            cand_preds.append(t_val + cand_err)
+            base_preds.append(t_val + base_err)
+
+    preds = make_predictions(
+        {
+            "unit_id": unit_ids + unit_ids,
+            "cluster_id": cluster_ids + cluster_ids,
+            "arm": ["cand"] * len(unit_ids) + ["base"] * len(unit_ids),
+            "valid_at": [_VALID] * (2 * len(unit_ids)),
+            "issued_at": [_ISSUED] * (2 * len(unit_ids)),
+            "prediction": cand_preds + base_preds,
+        },
+        units="pct",
+        synthetic=False,
+        run_id="run_main",
+    )
+    write_predictions(preds, ws_dir / "preds.parquet")
+    truth = make_truth(
+        {"unit_id": unit_ids, "cluster_id": cluster_ids, "truth": truth_vals},
+        units="pct",
+        synthetic=False,
+        label_version="lbl_v1",
+    )
+    write_truth(truth, ws_dir / "truth.parquet")
+
+    fitted = verdict_kind != "no_truth"
+    plan = RunPlan(
+        model_card=None,
+        model_inputs=(),
+        input_sources=("gfs",),
+        variables=(),
+        area=None,
+        lead_hours=(),
+        valid_from=_VALID,
+        valid_to=_VALID,
+    )
+    record = RunRecord(
+        schema_version="honua.fire.run.v2",
+        run_id="run_main",
+        plan=plan,
+        started_at=_ISSUED,
+        finished_at=_VALID,
+        code_version="0.3.0",
+        code_digest=_HEX_A,
+        weights_sha256=None,
+        weights_licence=None,
+        fitted=fitted,
+        label_version="lbl_v1" if fitted else None,
+        folds=(
+            Fold(
+                scored=tuple(clusters),
+                fitted_on=("fire:train_0",) if fitted else (),
+                labels_until=_LABELS_UNTIL if fitted else None,
+            ),
+        ),
+        inputs=(
+            InputUse(
+                source="gfs",
+                data_from=_DATA_FROM,
+                data_to=_DATA_TO,
+                latest_offset_hours=-6.0,
+                digest=_HEX_B,
+            ),
+        ),
+        seed=42,
+        device="cpu",
+        synthetic=False,
+        cost=None,
+    )
+    _write_json(ws_dir / "record.json", record.model_dump(mode="json"))
+    return contract, record, unit_ids, cluster_ids, cand_preds, base_preds
+
+
+def _build_study_bundle(
+    ws_dir: Path,
+    *,
+    verdict_kind: str,
+    include_truth: bool = True,
+) -> tuple[Path, Claim, Receipt]:
+    """Build a study on disk, run evaluate+bundle+replay, and return (path, claim, receipt)."""
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    ws = open_workspace(ws_dir)
+    policy = default_policy()
+    if verdict_kind == "invalid":
+        policy = policy.model_copy(update={"licences_allowed": ("mit",)})
+    session = Session(workspace=ws, policy=policy)
+    _, record, unit_ids, cluster_ids, cand_preds, base_preds = _write_study_inputs(
+        ws_dir, verdict_kind
+    )
+
+    declare(session, "contract.json", at=_AT)
+    reruns: list[tuple[str, str]] = []
+    if record.fitted:
+        canary_out = canary(session, "record.json", "truth.parquet", "canaries")
+        control_rec = record.model_copy(update={"run_id": "run_ctrl"})
+        control_preds = make_predictions(
+            {
+                "unit_id": unit_ids + unit_ids,
+                "cluster_id": cluster_ids + cluster_ids,
+                "arm": ["cand"] * len(unit_ids) + ["base"] * len(unit_ids),
+                "valid_at": [_VALID] * (2 * len(unit_ids)),
+                "issued_at": [_ISSUED] * (2 * len(unit_ids)),
+                "prediction": cand_preds + base_preds,
+            },
+            units="pct",
+            synthetic=False,
+            run_id="run_ctrl",
+        )
+        _write_json(ws_dir / "ctrl_rec.json", control_rec.model_dump(mode="json"))
+        write_predictions(control_preds, ws_dir / "ctrl_preds.parquet")
+        reruns.append(("ctrl_rec.json", "ctrl_preds.parquet"))
+
+        for idx, rel_truth in enumerate(canary_out.written):
+            from honua_fire.predictions import read_truth
+
+            c_truth = read_truth(ws_dir / rel_truth)
+            rid = f"run_canary_{idx}"
+            c_rec = record.model_copy(
+                update={"run_id": rid, "label_version": c_truth.label_version}
+            )
+            c_preds = make_predictions(
+                {
+                    "unit_id": unit_ids + unit_ids,
+                    "cluster_id": cluster_ids + cluster_ids,
+                    "arm": ["cand"] * len(unit_ids) + ["base"] * len(unit_ids),
+                    "valid_at": [_VALID] * (2 * len(unit_ids)),
+                    "issued_at": [_ISSUED] * (2 * len(unit_ids)),
+                    "prediction": cand_preds + base_preds,
+                },
+                units="pct",
+                synthetic=True,
+                run_id=rid,
+            )
+            _write_json(ws_dir / f"{rid}_rec.json", c_rec.model_dump(mode="json"))
+            write_predictions(c_preds, ws_dir / f"{rid}_preds.parquet")
+            reruns.append((f"{rid}_rec.json", f"{rid}_preds.parquet"))
+
+    truth_arg = None if verdict_kind == "no_truth" else "truth.parquet"
+    eval_out = evaluate(
+        session,
+        "contract.json",
+        "record.json",
+        "preds.parquet",
+        truth=truth_arg,
+        reruns=reruns,
+        at=_AT,
+    )
+    assert eval_out.claim is not None
+    bundle_name = "out.firebundle"
+    bundle(
+        session,
+        "contract.json",
+        "record.json",
+        "preds.parquet",
+        truth=truth_arg,
+        reruns=reruns,
+        out=bundle_name,
+        include_truth=include_truth,
+    )
+    bundle_path = ws_dir / bundle_name
+    receipt = replay_bundle(bundle_path)
+    return bundle_path, eval_out.claim, receipt
+
+
+def _make_sample_claim(
+    *,
+    question: str = "Does model beat base on 10-hour moisture?",
+    effect: float = 0.42,
+    low: float = 0.15,
+    high: float = 0.69,
+    worst: float = -0.35,
+    bar: float = 0.1,
+    alpha: float = 0.05,
+    n_clusters: int = 12,
+    wins: int = 9,
+    losses: int = 2,
+    ties: int = 1,
+    units: str = "pct",
+    candidate: str = "cand_v1",
+    baseline: str = "base_v1",
+    contract_id: str = "ctr_01",
+    study_id: str = "std_01",
+    run_id: str = "run_01",
+    check_reason: str = "",
+) -> Claim:
+    """Build a valid Claim with controlled numeric fields for check_numbers tests."""
+    clusters = [f"fire:c{i:02d}" for i in range(n_clusters)]
+    contract = Contract(
+        schema_version="honua.fire.contract.v2",
+        contract_id=contract_id,
+        study_id=study_id,
+        question=question,
+        unit=Entity(namespace="u", description="unit"),
+        cluster=Entity(namespace="fire", description="fire"),
+        arms=Arms(candidate=candidate, baseline=baseline),
+        metric=MetricSpec(name=Metric.MAE, units=units),
+        decision=Decision(rule=Rule.DIRECTIONAL, minimum_meaningful_effect=bar),
+        inference=Inference(alpha=alpha, family_size=1, min_clusters=6),
+        timing=Timing(mode=TimingMode.FORECAST),
+        split=Split(kind=SplitKind.HOLDOUT, scored_clusters_digest=cluster_digest(clusters)),
+        status=Status.CONFIRMATORY,
+    )
+    unit_ids = [f"u:{i}" for i in range(n_clusters)]
+    truth_vals = [10.0] * n_clusters
+    # Construct cluster differences with known values, then override Claim fields if needed
+    cand_preds = [10.0] * n_clusters
+    base_preds = [10.5] * n_clusters
+    preds = make_predictions(
+        {
+            "unit_id": unit_ids + unit_ids,
+            "cluster_id": clusters + clusters,
+            "arm": [candidate] * n_clusters + [baseline] * n_clusters,
+            "valid_at": [_VALID] * (2 * n_clusters),
+            "issued_at": [_ISSUED] * (2 * n_clusters),
+            "prediction": cand_preds + base_preds,
+        },
+        units=units,
+        synthetic=False,
+        run_id=run_id,
+    )
+    truth = make_truth(
+        {"unit_id": unit_ids, "cluster_id": clusters, "truth": truth_vals},
+        units=units,
+        synthetic=False,
+        label_version="v1",
+    )
+    comp = compare(contract, preds, truth)
+    checks = (
+        CheckResult(check="fit.model", status=CheckStatus.PASS, reason=check_reason),
+        CheckResult(check="fit.licence", status=CheckStatus.PASS),
+        CheckResult(check="time.asof", status=CheckStatus.PASS),
+        CheckResult(check="split.clusters_disjoint", status=CheckStatus.PASS),
+        CheckResult(check="split.label_canary", status=CheckStatus.PASS),
+        CheckResult(check="inputs.present", status=CheckStatus.PASS),
+        CheckResult(check="ledger.recorded", status=CheckStatus.PASS),
+    )
+    base_claim = build_claim(
+        contract, checks, comp, Exposure(declared_before_look=True), run_id=run_id
+    )
+    return base_claim.model_copy(
+        update={
+            "effect": effect,
+            "interval_low": low,
+            "interval_high": high,
+            "worst_difference": worst,
+            "n_clusters": n_clusters,
+            "wins": wins,
+            "losses": losses,
+            "ties": ties,
+        }
+    )
+
+
+def test_finding_validation_and_immutability() -> None:
+    """R13: Finding enforces strict positive lines, non-empty spaceless text, and immutability."""
+    f = Finding(line=1, text="3.14")
+    assert f.line == 1
+    assert f.text == "3.14"
+    with pytest.raises(ValidationError):
+        Finding(line=0, text="3.14")
+    with pytest.raises(ValidationError):
+        Finding(line=-2, text="3.14")
+    with pytest.raises(ValidationError):
+        Finding(line=1, text="")
+    with pytest.raises(ValidationError):
+        Finding(line=1, text="3 14")
+    with pytest.raises(ValidationError):
+        Finding.model_validate({"line": True, "text": "1"})
+    with pytest.raises(ValidationError):
+        Finding.model_validate({"line": "1", "text": "1"})
+    with pytest.raises(ValidationError):
+        Finding.model_validate({"line": 1, "text": "1", "extra": 2})
+
+
+def test_bundle_claim_right_bytes_and_refusals(tmp_path: Path) -> None:
+    """R13: bundle_claim extracts the stored Claim only when bytes match a clean receipt."""
+    b_path, expected_claim, receipt = _build_study_bundle(tmp_path / "ws1", verdict_kind="superior")
+    raw = b_path.read_bytes()
+
+    # Right bytes with replay receipt (L2) and verify receipt (L1)
+    assert bundle_claim(raw, receipt) == expected_claim
+    v_receipt = verify_bundle(b_path)
+    assert v_receipt.level == Level.L1_INTACT
+    assert bundle_claim(raw, v_receipt) == expected_claim
+
+    # Right bytes with L1 replay receipt (truth omitted)
+    b_l1, claim_l1, rec_l1 = _build_study_bundle(
+        tmp_path / "ws_l1", verdict_kind="superior", include_truth=False
+    )
+    assert rec_l1.level == Level.L1_INTACT
+    assert bundle_claim(b_l1.read_bytes(), rec_l1) == claim_l1
+
+    # Other bytes (flipped byte, empty bytes, different bundle)
+    flipped = bytes([raw[0] ^ 0xFF]) + raw[1:]
+    with pytest.raises(ValueError, match="sha256"):
+        bundle_claim(flipped, receipt)
+    with pytest.raises(ValueError, match="sha256"):
+        bundle_claim(b"", receipt)
+    with pytest.raises(ValueError, match="sha256"):
+        bundle_claim(b_l1.read_bytes(), receipt)
+
+    # Receipt with a problem (even when sha256 matches and level is set)
+    bad_prob = receipt.model_copy(update={"problems": ("results.json: mismatch",)})
+    with pytest.raises(ValueError, match="problems"):
+        bundle_claim(raw, bad_prob)
+
+    # Receipt with level=None (even when problems is empty and sha256 matches)
+    no_level = receipt.model_copy(update={"level": None})
+    with pytest.raises(ValueError, match="level"):
+        bundle_claim(raw, no_level)
+
+    # Non-zip bytes matching a forged receipt
+    junk = b"not a zip file"
+    forged_rec = receipt.model_copy(update={"bundle_sha256": sha256_hex(junk)})
+    with pytest.raises(ValueError):
+        bundle_claim(junk, forged_rec)
+
+    # Zip without claims.json matching a forged receipt
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("other.txt", "hello")
+    no_claims_zip = buf.getvalue()
+    with pytest.raises(ValueError):
+        bundle_claim(
+            no_claims_zip, receipt.model_copy(update={"bundle_sha256": sha256_hex(no_claims_zip)})
+        )
+
+    # Zip with invalid claims.json matching a forged receipt
+    buf2 = io.BytesIO()
+    with zipfile.ZipFile(buf2, "w") as zf:
+        zf.writestr("claims.json", '{"bad": true}')
+    bad_claims_zip = buf2.getvalue()
+    with pytest.raises(ValueError):
+        bundle_claim(
+            bad_claims_zip,
+            receipt.model_copy(update={"bundle_sha256": sha256_hex(bad_claims_zip)}),
+        )
+
+    # Wrong argument kinds
+    for bad_data in ("bytes", bytearray(raw), b_path, None, 123):
+        with pytest.raises(ValueError):
+            bundle_claim(bad_data, receipt)  # type: ignore[arg-type]
+    for bad_rec in (None, {}, "receipt", 42):
+        with pytest.raises(ValueError):
+            bundle_claim(raw, bad_rec)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected_verdict"),
+    [
+        ("superior", Verdict.SUPERIOR),
+        ("inferior", Verdict.INFERIOR),
+        ("equiv", Verdict.PRACTICALLY_EQUIVALENT),
+        ("inconclusive", Verdict.INCONCLUSIVE),
+        ("invalid", Verdict.INVALID_EVALUATION),
+        ("insufficient", Verdict.INSUFFICIENT_EVIDENCE),
+        ("no_truth", Verdict.FORECAST_NO_TRUTH),
+    ],
+)
+def test_render_report_all_verdicts_and_both_levels(
+    tmp_path: Path, kind: str, expected_verdict: Verdict
+) -> None:
+    """R13: render_report satisfies all five properties for every evaluate verdict at L1 and L2."""
+    b_l2, claim_l2, rec_l2 = _build_study_bundle(tmp_path / f"ws_{kind}_l2", verdict_kind=kind)
+    assert claim_l2.verdict == expected_verdict
+    assert rec_l2.level == Level.L2_RECOMPUTED
+
+    if kind == "no_truth":
+        claim_l1 = claim_l2
+        rec_l1 = rec_l2.model_copy(
+            update={"level": Level.L1_INTACT, "notes": ("truth was not observed yet.",)}
+        )
+    else:
+        _, claim_l1, rec_l1 = _build_study_bundle(
+            tmp_path / f"ws_{kind}_l1", verdict_kind=kind, include_truth=False
+        )
+        assert rec_l1.level == Level.L1_INTACT
+
+    for level, claim, receipt in (
+        (Level.L2_RECOMPUTED, claim_l2, rec_l2),
+        (Level.L1_INTACT, claim_l1, rec_l1),
+    ):
+        text = render_report(claim, receipt)
+        # Property 5: deterministic
+        assert render_report(claim, receipt) == text
+        # Property 1: first line and single trailing newline
+        assert text.split("\n")[0] == f"# {claim.study_id}: {claim.contract_id}"
+        assert text.endswith("\n")
+        assert not text.endswith("\n\n")
+        # Property 2: required content
+        assert claim.question in text
+        assert claim.wording in text
+        assert f"Verdict: {claim.verdict.value}" in text
+        for chk in claim.checks:
+            assert chk.check in text
+            assert chk.status.value in text
+            if chk.reason:
+                assert chk.reason in text
+        for item in claim.does_not_show:
+            assert item in text
+        for item in receipt.does_not_show:
+            assert item in text
+        for note in receipt.notes:
+            assert note in text
+        assert level.value in text
+        assert claim.contract_digest in text
+        assert receipt.bundle_sha256 in text
+        assert receipt.ledger_head is not None
+        assert receipt.ledger_head in text
+        # Property 3: L1 warning
+        l1_line = "The results in this bundle were not recomputed."
+        if level == Level.L1_INTACT:
+            assert l1_line in text
+        else:
+            assert l1_line not in text
+        # Property 4: passes its own checker
+        assert check_numbers(text, [claim]) == ()
+
+
+def test_render_report_refusals(tmp_path: Path) -> None:
+    """R13: render_report refuses wrong kinds, receipt problems, missing fields, or mismatches."""
+    b_path, claim, receipt = _build_study_bundle(tmp_path / "ws", verdict_kind="superior")
+
+    for bad_claim in (None, "claim", {}, 1):
+        with pytest.raises(ValueError):
+            render_report(bad_claim, receipt)  # type: ignore[arg-type]
+    for bad_receipt in (None, "receipt", {}, 1):
+        with pytest.raises(ValueError):
+            render_report(claim, bad_receipt)  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="problems"):
+        render_report(claim, receipt.model_copy(update={"problems": ("broken",)}))
+    with pytest.raises(ValueError, match="level"):
+        render_report(claim, receipt.model_copy(update={"level": None}))
+    with pytest.raises(ValueError, match="ledger_head"):
+        render_report(claim, receipt.model_copy(update={"ledger_head": None}))
+    with pytest.raises(ValueError, match="contract_digest"):
+        render_report(claim, receipt.model_copy(update={"contract_digest": _HEX_C}))
+    with pytest.raises(ValueError, match="run_id"):
+        render_report(claim, receipt.model_copy(update={"run_id": "other_run"}))
+    with pytest.raises(ValueError, match="verdict"):
+        render_report(claim, receipt.model_copy(update={"verdict": Verdict.INFERIOR}))
+    # verify_bundle receipt has verdict=None, so render_report must refuse it
+    v_receipt = verify_bundle(b_path)
+    assert v_receipt.verdict is None
+    with pytest.raises(ValueError, match="verdict"):
+        render_report(claim, v_receipt)
+
+
+def test_check_numbers_input_refusals() -> None:
+    """R13: check_numbers refuses non-string text and non-sequence or non-Claim claims."""
+    claim = _make_sample_claim()
+    for bad_text in (b"123", None, 42, ["123"]):
+        with pytest.raises(ValueError):
+            check_numbers(bad_text, [claim])  # type: ignore[arg-type]
+    for bad_claims in (claim, "claims", {claim}, (c for c in [claim]), None, [claim, "bad"]):
+        with pytest.raises(ValueError):
+            check_numbers("value 1", bad_claims)  # type: ignore[arg-type]
+
+
+def test_check_numbers_step1_dates_and_timestamps() -> None:
+    """R13: check_numbers removes ISO dates and timestamps while flagging partial numbers."""
+    passed = (
+        "Observed on 2024-07-01, forecast at 2024-07-01T12:30Z, "
+        "detail 2024-07-01T12:30:45.123456+00:00 and 2024-07-01T08:00:00-07:00 "
+        "plus naive 2024-07-01T12:00:00."
+    )
+    assert check_numbers(passed, ()) == ()
+
+    findings = check_numbers(
+        "Year 2024 only.\nPartial 2024-07 date.\nClock 12:30 time.\nShort 07-01 day.",
+        (),
+    )
+    assert findings == (
+        Finding(line=1, text="2024"),
+        Finding(line=2, text="2024"),
+        Finding(line=2, text="07"),
+        Finding(line=3, text="12"),
+        Finding(line=3, text="30"),
+        Finding(line=4, text="07"),
+        Finding(line=4, text="01"),
+    )
+
+
+def test_check_numbers_step2_tokens_and_normalization() -> None:
+    """R13: check_numbers ignores word-embedded numbers and versions and normalizes matches."""
+    ignored = "Released under Apache-2.0, model v2, fire10, SHA-256, semver 1.2.3."
+    assert check_numbers(ignored, ()) == ()
+    # Digit before hyphen (cc0-1.0) is not [A-Za-z]- so 1.0 matches the exact pattern
+    assert check_numbers("License cc0-1.0", ()) == (Finding(line=1, text="1.0"),)
+
+    text = (
+        "Count 39 fires, gain 2.5x, share 42 %, drop \u22120.75, "
+        "scale 1,234.5, sci 3.5e-2, plus +7."
+    )
+    assert check_numbers(text, ()) == (
+        Finding(line=1, text="39"),
+        Finding(line=1, text="2.5x"),
+        Finding(line=1, text="42%"),
+        Finding(line=1, text="-0.75"),
+        Finding(line=1, text="1,234.5"),
+        Finding(line=1, text="3.5e-2"),
+        Finding(line=1, text="+7"),
+    )
+
+
+def test_check_numbers_step3_backed_word_for_word() -> None:
+    """R13: check_numbers backs exact tokens from every permitted Claim text field independently."""
+    base = _make_sample_claim(
+        question="Does 10-hour moisture improve on 2024-07-01?",
+        units="g/m3 77",
+        candidate="cand 88",
+        baseline="base 99",
+        contract_id="ctr 111",
+        study_id="std 222",
+        run_id="run 333",
+        check_reason="checked 444 stations",
+    )
+    # Isolate wording/reasons/does_not_show so each token comes from exactly one Claim field
+    claim = base.model_copy(
+        update={
+            "reasons": ("gap 555 recorded",),
+            "does_not_show": ("limit 666 applies",),
+            "wording": "SUPERIOR: note 777",
+        }
+    )
+    backed_prose = "Tokens 10 77 88 99 111 222 333 444 555 666 777."
+    assert check_numbers(backed_prose, [claim]) == ()
+
+    # Date 2024-07-01 inside question does NOT back bare 2024; nearby unbacked tokens are findings
+    unbacked = check_numbers("Year 2024, wrong 11, wrong 445, wrong 778.", [claim])
+    assert unbacked == (
+        Finding(line=1, text="2024"),
+        Finding(line=1, text="11"),
+        Finding(line=1, text="445"),
+        Finding(line=1, text="778"),
+    )
+
+
+def test_check_numbers_step4_lists_headings_and_ignored_after() -> None:
+    """R13: check_numbers skips list markers, heading numbers, and digits after IGNORED_AFTER."""
+    assert IGNORED_AFTER == (
+        "figure",
+        "rule",
+        "section",
+        "stage",
+        "step",
+        "table",
+        "version",
+    )
+    passed_lines = [
+        "1. First item",
+        "  2) Second item",
+        "# 3. Heading",
+        "## 4) Subheading",
+        "5.",
+        "### 6)",
+        "See figure 1 and FIGURE 2 and Figure 3.",
+        "Under rule 4 and RULE 5.",
+        "In section 6 and Section 7.",
+        "At stage 8 and STAGE 9.",
+        "In (step 10) and Step 11.",
+        "From table 12 and TABLE 13.",
+        "For version 14 and Version 15.",
+    ]
+    assert check_numbers("\n".join(passed_lines), ()) == ()
+
+    # Every word of IGNORED_AFTER with a decimal, sign, %, comma, x, or exponent is a finding
+    finding_lines = [
+        "figure 1.5",
+        "rule 2.0",
+        "section 3.1",
+        "stage 4.2",
+        "step 5.5",
+        "table 6.0",
+        "version 7.1",
+        "step +1",
+        "rule -2",
+        "table 5%",
+        "stage 2x",
+        "figure 1,000",
+        "section 1e2",
+        "subsection 3",
+        "section: 4",
+        "midline 1. item",
+        "1.5 item",
+        "-1. item",
+        "1.nospace",
+    ]
+    got = check_numbers("\n".join(finding_lines), ())
+    expected = (
+        Finding(line=1, text="1.5"),
+        Finding(line=2, text="2.0"),
+        Finding(line=3, text="3.1"),
+        Finding(line=4, text="4.2"),
+        Finding(line=5, text="5.5"),
+        Finding(line=6, text="6.0"),
+        Finding(line=7, text="7.1"),
+        Finding(line=8, text="+1"),
+        Finding(line=9, text="-2"),
+        Finding(line=10, text="5%"),
+        Finding(line=11, text="2x"),
+        Finding(line=12, text="1,000"),
+        Finding(line=13, text="1e2"),
+        Finding(line=14, text="3"),
+        Finding(line=15, text="4"),
+        Finding(line=16, text="1"),
+        Finding(line=17, text="1.5"),
+        Finding(line=18, text="-1"),
+        Finding(line=19, text="1"),
+    )
+    assert got == expected
+
+
+def test_check_numbers_step5_values_signs_percent_exponents_and_nonfinite() -> None:
+    """R13: check_numbers checks precision, signs, percent, commas, exponents, and overflow."""
+    base = _make_sample_claim(
+        question="plain question",
+        effect=0.425,
+        low=0.15,
+        high=1234.0,
+        worst=-0.35,
+        bar=0.27,
+        alpha=0.04,  # level = 0.96, 1 - level = 0.04
+        n_clusters=17,
+        wins=11,
+        losses=4,
+        ties=2,
+        units="u",
+        candidate="cand",
+        baseline="base",
+        contract_id="ctr",
+        study_id="std",
+        run_id="run",
+    )
+    # Clear all text-field numbers so every value must be backed strictly by step 5
+    claim = base.model_copy(
+        update={"wording": "SUPERIOR: plain", "reasons": ("plain",), "does_not_show": ("plain",)}
+    )
+    # Every one of the 12 numeric fields is distinct and tested:
+    # effect=0.425 (exact half-unit boundary for 0.42!), low=0.15, high=1234.0, worst=-0.35,
+    # bar=0.27, level=0.96, 1-level=0.04, n_clusters=17, min_clusters=6, wins=11, losses=4, ties=2
+    backed = (
+        "effect 0.42 +0.42 42.5% 4.25e-1; level 96% 0.96 0.96%; alpha 4% 0.04 4e-2; "
+        "high 1,234; worst -0.35 \u22120.35 0.35 -35% 35%; "
+        "counts 17 17% 6 11 4 2; low 0.15; bar 0.27."
+    )
+    assert check_numbers(backed, [claim]) == ()
+
+    # Findings: wrong sign, out-of-precision, non-finite float, and non-finite half-unit
+    unbacked_lines = [
+        "Wrong sign on negative: +0.35 and +35%",
+        "Wrong sign on positive: -0.42",
+        "Precision miss: 0.41 and 4.27e-1 and 95%",
+        "Thousands miss: 1,235",
+        "Overflow float and half: 1e309 and 0e309 and 1e999999999999 and 0e999999999999",
+        "Underflow non-zero miss: 1e-500",
+    ]
+    got = check_numbers("\n".join(unbacked_lines), [claim])
+    assert got == (
+        Finding(line=1, text="+0.35"),
+        Finding(line=1, text="+35%"),
+        Finding(line=2, text="-0.42"),
+        Finding(line=3, text="0.41"),
+        Finding(line=3, text="4.27e-1"),
+        Finding(line=3, text="95%"),
+        Finding(line=4, text="1,235"),
+        Finding(line=5, text="1e309"),
+        Finding(line=5, text="0e309"),
+        Finding(line=5, text="1e999999999999"),
+        Finding(line=5, text="0e999999999999"),
+        Finding(line=6, text="1e-500"),
+    )
+
+
+def test_check_numbers_detects_single_changed_digit_in_report(tmp_path: Path) -> None:
+    """R13: Changing a single digit in a rendered report is flagged by check_numbers."""
+    _, claim, receipt = _build_study_bundle(tmp_path / "ws", verdict_kind="superior")
+    report_text = render_report(claim, receipt)
+    assert check_numbers(report_text, [claim]) == ()
+
+    # Mutate the percentage level "95%" in the wording to "96%"
+    assert "95%" in report_text
+    mutated = report_text.replace("95%", "96%", 1)
+    expected_line = next(
+        idx for idx, line in enumerate(mutated.split("\n"), start=1) if "96%" in line
+    )
+    findings = check_numbers(mutated, [claim])
+    assert findings == (Finding(line=expected_line, text="96%"),)
+
+
+def test_check_numbers_multiple_claims_and_order() -> None:
+    """R13: check_numbers combines backing across claims and reports findings in text order."""
+    c1 = _make_sample_claim(effect=0.42, low=0.15, high=0.69, n_clusters=12)
+    c2 = _make_sample_claim(effect=0.81, low=0.55, high=1.05, n_clusters=14)
+    text = "First has 0.42 and 0.81.\nSecond has 0.99 then 17.\nThird has 88.5%."
+    # With only c1, 0.81 is a finding too
+    assert check_numbers(text, [c1]) == (
+        Finding(line=1, text="0.81"),
+        Finding(line=2, text="0.99"),
+        Finding(line=2, text="17"),
+        Finding(line=3, text="88.5%"),
+    )
+    # With both c1 and c2, 0.81 is backed; remaining findings keep line and column order
+    assert check_numbers(text, (c1, c2)) == (
+        Finding(line=2, text="0.99"),
+        Finding(line=2, text="17"),
+        Finding(line=3, text="88.5%"),
+    )
+
+
+def test_check_numbers_bar_zero_does_not_back_nonfinite_half() -> None:
+    """R13: Even when a claim contains zero, a number with non-finite half-unit is never backed."""
+    claim = _make_sample_claim(bar=0.0, ties=0)
+    assert check_numbers("Zero 0 and 0.0 are backed.", [claim]) == ()
+    assert check_numbers("Overflow half 0e309 and 0e500.", [claim]) == (
+        Finding(line=1, text="0e309"),
+        Finding(line=1, text="0e500"),
+    )
+
+
+def test_check_numbers_crlf_and_hash_sha256_independence() -> None:
+    """R13: check_numbers splits strictly on LF and does not crash on CRLF or hex hashes."""
+    digest = hashlib.sha256(b"demo").hexdigest()
+    text = f"1. First\r\nDigest {digest}\r\nBad 77\r\n"
+    assert check_numbers(text, ()) == (Finding(line=3, text="77"),)
+    # Verify JSON round-trip of Finding
+    f = Finding(line=3, text="77")
+    assert Finding.model_validate_json(json.dumps(f.model_dump(mode="json"))) == f
