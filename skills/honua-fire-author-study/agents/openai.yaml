@@ -1,4 +1,0 @@
-interface:
-  display_name: "honua-fire Author Study"
-  short_description: "Onboard new wildfire models, adapters, and paired clean/faulty fixtures under honua-fire guardrails"
-  default_prompt: "Onboard a new wildfire model or study into honua-fire by freezing an immutable EvaluationContract first, checking permissive open-source licenses (excluding pyretechnics), separating fit/calibrate/predict/decide stages, pairing every fault fixture with a clean control, and keeping fixtures free of pickle, SSRF, and workstation paths."

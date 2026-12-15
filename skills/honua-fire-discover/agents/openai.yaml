@@ -1,4 +1,0 @@
-interface:
-  display_name: "honua-fire Discover"
-  short_description: "Discover regional wildfire inputs with honua-fire discover, caveats, and unsupported-scenario refusals"
-  default_prompt: "Run honua-fire discover for the requested AOI, UTC date, task, and optional local GeoJSON/GeoParquet overlays, surfacing regional fallbacks, temporal caveats, missing inputs, and the mandatory Experimental scenario — no observed outcome warning on prospective forecasts."

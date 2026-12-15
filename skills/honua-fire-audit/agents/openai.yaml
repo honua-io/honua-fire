@@ -1,4 +1,0 @@
-interface:
-  display_name: "honua-fire Audit"
-  short_description: "Audit and reproduce wildfire modeling claims offline with L1-L5 levels and exact ClaimState rules"
-  default_prompt: "Use honua-fire inventory, challenge, run, verify, replay, compare, and summarize-suite offline, quote claims.json verbatim with L1-L5 evidence levels, and preserve all negative results and discrepancies."

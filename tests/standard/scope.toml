@@ -1,0 +1,117 @@
+# Standard file, owned by the outside checker. Commit unchanged.
+# A new version arrives with each stage block.
+stage = 2
+package_root = "src/honua_fire"
+total_ceiling = 8000
+
+# Line ceilings. A key ending in "/" is a folder and its ceiling is the folder total.
+[ceilings]
+"__init__.py" = 100
+"contract.py" = 450
+"predictions.py" = 400
+"modelcards.py" = 350
+"sources.py" = 300
+"asof.py" = 350
+"leakage.py" = 600
+"stats.py" = 700
+"claims.py" = 350
+"ledger.py" = 450
+"bundle.py" = 800
+"physics/" = 800
+"policy.py" = 400
+"netguard.py" = 500
+"workspace.py" = 120
+"cli.py" = 400
+"mcp.py" = 500
+"report.py" = 350
+
+# Modules that may exist at this stage. A Python file under package_root outside these fails.
+[active]
+modules = ["__init__.py", "contract.py", "predictions.py", "stats.py", "claims.py"]
+
+# The complete public interface of each module, described in docs/API.md.
+[api]
+"__init__.py" = ["__version__"]
+"contract.py" = [
+  "SCHEMA_VERSION", "DEFAULT_ALPHA", "EXEMPTABLE_CHECKS",
+  "Metric", "Rule", "TimingMode", "SplitKind", "Status",
+  "Entity", "Arms", "MetricSpec", "Decision", "Inference", "Timing", "Split", "Exemption",
+  "Contract",
+  "canonical_json", "sha256_hex", "min_clusters_floor", "cluster_digest", "load_contract",
+]
+"predictions.py" = [
+  "PREDICTIONS_SCHEMA", "TRUTH_SCHEMA", "FormatError", "PredictionSet", "TruthSet", "Aligned",
+  "make_predictions", "make_truth", "write_predictions", "read_predictions", "write_truth",
+  "read_truth", "align",
+]
+"stats.py" = [
+  "SIGN_FLIP_EXACT_MAX", "SIGN_FLIP_RESAMPLES", "SIGN_FLIP_SEED", "BOOTSTRAP_RESAMPLES",
+  "BOOTSTRAP_SEED", "Interval", "ClusterValue", "Comparison",
+  "metric_value", "paired_t_interval", "percentile_bootstrap_interval", "sign_flip_p_value",
+  "compare",
+]
+"claims.py" = [
+  "CLAIM_SCHEMA", "REQUIRED_CHECKS", "Verdict", "CheckStatus", "Stamp", "CheckResult",
+  "Exposure", "Claim", "decide", "build_claim", "format_number",
+]
+
+[tooling]
+line_length = 100
+ruff_select = ["E", "F", "I", "W", "UP", "B", "BLE", "C90", "PLR0915"]
+ruff_never_ignored = ["E501", "E702", "BLE001", "C901", "PLR0915", "F401", "F841"]
+max_complexity = 12
+max_statements = 60
+# "# noqa: CODE" and "# type: ignore[code]" comments allowed in the whole package.
+max_inline_suppressions = 5
+mypy_override_keys = ["module", "ignore_missing_imports"]
+
+# Every dependency in pyproject.toml, extras included, must be on this list.
+[dependencies]
+allowed = [
+  "numpy", "scipy", "pyarrow", "pydantic", "click", "pyyaml",
+  "mcp",
+  "pytest", "ruff", "mypy",
+]
+
+[imports]
+# Never imported inside the package.
+forbidden = [
+  "pickle", "cPickle", "dill", "joblib", "cloudpickle", "marshal", "shelve",
+  "subprocess", "pty", "multiprocessing", "ctypes",
+  "importlib.util", "importlib.machinery", "runpy", "imp",
+  "packs", "honua_nvidia", "earth2studio", "physicsnemo", "torch", "geonemo",
+  "pyretechnics", "pandas", "sklearn", "pint",
+]
+# Imported only by the modules listed in network_allowed_in.
+network = [
+  "socket", "ssl", "http", "urllib.request", "urllib3", "requests", "httpx", "aiohttp",
+  "ftplib", "smtplib", "websockets", "boto3", "botocore", "fsspec", "s3fs", "gcsfs",
+]
+network_allowed_in = ["netguard.py"]
+forbidden_calls = [
+  "eval", "exec", "compile", "__import__", "os.system", "os.popen", "importlib.import_module",
+]
+
+# Words that say a check happened.
+# Each use in a scoped file needs a [[word]] entry in tests/claims_allow.toml.
+[wording]
+words = [
+  "verified", "validated", "audited", "certified", "production-ready", "bit-for-bit",
+  "quantitatively",
+]
+scope = ["README.md", "pyproject.toml", "docs/**/*.md", "src/**/*", "skills/**/*"]
+exclude = []
+
+# Result-like numbers.
+# Each one in a scoped file needs a [[number]] entry in tests/claims_allow.toml.
+[numbers]
+scope = ["README.md", "docs/**/*.md", "src/**/*.py", "skills/**/*"]
+exclude = ["docs/SPEC.md", "docs/API.md", "docs/generated/**"]
+ignore_after = ["python", "section", "sections", "version"]
+# Files a number may be traced to with "from" and "key".
+value_roots = ["docs/generated/", "tests/standard/scope.toml", "pyproject.toml"]
+
+# Every test outside tests/standard starts its docstring with the rule it proves: "R5: ...".
+[rule_tags]
+rules = 13
+other = ["SEAM", "TOOL"]
