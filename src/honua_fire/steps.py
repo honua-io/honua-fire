@@ -20,6 +20,7 @@ from honua_fire.bundle import (
 )
 from honua_fire.claims import CheckResult, CheckStatus, Claim
 from honua_fire.contract import Contract, load_contract
+from honua_fire.enrolment import Enrolment, check_population, check_unit_times, read_enrolment
 from honua_fire.fit import check_fit as fit_check_fit
 from honua_fire.fit import check_fit_record
 from honua_fire.leakage import canary_tasks, check_clusters_disjoint, check_label_canary
@@ -139,12 +140,14 @@ def _read_run_inputs(
     contract_path: Path,
     record_path: Path,
     preds_path: Path,
+    enrolment_path: Path,
     truth_path: Path | None,
     rerun_paths: tuple[tuple[Path, Path], ...],
 ) -> tuple[
     Contract,
     RunRecord,
     PredictionSet,
+    Enrolment,
     TruthSet | None,
     tuple[tuple[RunRecord, PredictionSet], ...],
 ]:
@@ -156,9 +159,10 @@ def _read_run_inputs(
             f"predictions.run_id {preds_obj.run_id!r} differs from "
             f"record.run_id {record_obj.run_id!r}"
         )
+    enrolment_obj = read_enrolment(enrolment_path)
     truth_obj = None if truth_path is None else read_truth(truth_path)
     rerun_objs = tuple((load_run_record(rp), read_predictions(pp)) for rp, pp in rerun_paths)
-    return contract_obj, record_obj, preds_obj, truth_obj, rerun_objs
+    return contract_obj, record_obj, preds_obj, enrolment_obj, truth_obj, rerun_objs
 
 
 def _run_checks_without_canary(
@@ -166,16 +170,22 @@ def _run_checks_without_canary(
     contract_obj: Contract,
     record_obj: RunRecord,
     preds_obj: PredictionSet,
-) -> tuple[CheckResult, CheckResult, CheckResult, CheckResult, CheckResult]:
-    cards = load_model_cards()
-    sources = load_source_cards()
+    enrolment_obj: Enrolment,
+    truth_obj: TruthSet | None = None,
+) -> tuple[CheckResult, ...]:
+    cards, sources = load_model_cards(), load_source_cards()
     fit_model, fit_licence = check_fit_record(
         contract_obj, record_obj, preds_obj, cards, sources, session.policy.licences_allowed
     )
-    asof_check = check_asof(contract_obj, preds_obj, record_obj, sources)
-    disjoint_check = check_clusters_disjoint(contract_obj, record_obj, preds_obj)
-    inputs_check = check_inputs_present(record_obj, preds_obj)
-    return (fit_model, fit_licence, asof_check, disjoint_check, inputs_check)
+    return (
+        fit_model,
+        fit_licence,
+        check_asof(contract_obj, preds_obj, record_obj, sources),
+        check_unit_times(contract_obj, enrolment_obj, preds_obj),
+        check_clusters_disjoint(contract_obj, record_obj, preds_obj),
+        check_inputs_present(record_obj, preds_obj),
+        check_population(contract_obj, enrolment_obj, preds_obj, truth_obj),
+    )
 
 
 def _all_run_checks(
@@ -183,11 +193,12 @@ def _all_run_checks(
     contract_obj: Contract,
     record_obj: RunRecord,
     preds_obj: PredictionSet,
+    enrolment_obj: Enrolment,
     truth_obj: TruthSet | None,
     rerun_objs: tuple[tuple[RunRecord, PredictionSet], ...],
 ) -> tuple[CheckResult, ...]:
-    fit_model, fit_licence, asof_check, disjoint_check, inputs_check = _run_checks_without_canary(
-        session, contract_obj, record_obj, preds_obj
+    base = _run_checks_without_canary(
+        session, contract_obj, record_obj, preds_obj, enrolment_obj, truth_obj
     )
     if truth_obj is not None:
         canary_check = check_label_canary(record_obj, preds_obj, truth_obj, rerun_objs)
@@ -203,7 +214,7 @@ def _all_run_checks(
             status=CheckStatus.NOT_RUN,
             reason="no truth was given",
         )
-    return (fit_model, fit_licence, asof_check, disjoint_check, canary_check, inputs_check)
+    return (*base[:5], canary_check, *base[5:])
 
 
 def _read_bundle_claim(bundle_path: Path) -> tuple[Receipt, Claim]:
@@ -245,16 +256,19 @@ def check_fit(session: Session, contract: str, plan: str) -> Outcome:
     return Outcome(step="check_fit", contract_digest=contract_obj.digest(), checks=checks)
 
 
-def check_run(session: Session, contract: str, record: str, predictions: str) -> Outcome:
-    """Step 3: run the five checks that require no truth."""
+def check_run(
+    session: Session, contract: str, record: str, predictions: str, *, enrolment: str
+) -> Outcome:
+    """Step 3: run the seven checks that require no truth."""
     sess = _req_session(session)
     contract_path = _resolve_place(sess, contract, "contract")
     record_path = _resolve_place(sess, record, "record")
     preds_path = _resolve_place(sess, predictions, "predictions")
-    contract_obj, record_obj, preds_obj, _, _ = _read_run_inputs(
-        contract_path, record_path, preds_path, None, ()
+    enrolment_path = _resolve_place(sess, enrolment, "enrolment")
+    contract_obj, record_obj, preds_obj, enrolment_obj, _, _ = _read_run_inputs(
+        contract_path, record_path, preds_path, enrolment_path, None, ()
     )
-    checks = _run_checks_without_canary(sess, contract_obj, record_obj, preds_obj)
+    checks = _run_checks_without_canary(sess, contract_obj, record_obj, preds_obj, enrolment_obj)
     return Outcome(step="check_run", contract_digest=contract_obj.digest(), checks=checks)
 
 
@@ -286,6 +300,7 @@ def evaluate(
     record: str,
     predictions: str,
     *,
+    enrolment: str,
     truth: str | None,
     reruns: Sequence[tuple[str, str]] = (),
     at: datetime,
@@ -295,13 +310,16 @@ def evaluate(
     contract_path = _resolve_place(sess, contract, "contract")
     record_path = _resolve_place(sess, record, "record")
     preds_path = _resolve_place(sess, predictions, "predictions")
+    enrolment_path = _resolve_place(sess, enrolment, "enrolment")
     truth_path = None if truth is None else _resolve_place(sess, truth, "truth")
     rerun_paths = _resolve_reruns(sess, reruns)
 
-    contract_obj, record_obj, preds_obj, truth_obj, rerun_objs = _read_run_inputs(
-        contract_path, record_path, preds_path, truth_path, rerun_paths
+    contract_obj, record_obj, preds_obj, enrolment_obj, truth_obj, rerun_objs = _read_run_inputs(
+        contract_path, record_path, preds_path, enrolment_path, truth_path, rerun_paths
     )
-    checks = _all_run_checks(sess, contract_obj, record_obj, preds_obj, truth_obj, rerun_objs)
+    checks = _all_run_checks(
+        sess, contract_obj, record_obj, preds_obj, enrolment_obj, truth_obj, rerun_objs
+    )
     ev = evidence_of(preds_obj, truth_obj, record_obj, rerun_objs, sess.policy.licences_allowed)
     look = record_look(sess.workspace, contract_obj, ev, at=at)
     entries = read_ledger(sess.workspace.ledger_path)
@@ -321,6 +339,7 @@ def bundle(
     record: str,
     predictions: str,
     *,
+    enrolment: str,
     truth: str | None,
     reruns: Sequence[tuple[str, str]] = (),
     out: str,
@@ -331,16 +350,19 @@ def bundle(
     contract_path = _resolve_place(sess, contract, "contract")
     record_path = _resolve_place(sess, record, "record")
     preds_path = _resolve_place(sess, predictions, "predictions")
+    enrolment_path = _resolve_place(sess, enrolment, "enrolment")
     truth_path = None if truth is None else _resolve_place(sess, truth, "truth")
     rerun_paths = _resolve_reruns(sess, reruns)
     out_path = _resolve_place(sess, out, "out")
     if (sess.workspace.root / out).is_symlink():
         raise BundleError(f"bundle path already exists: {out_path}")
 
-    contract_obj, record_obj, preds_obj, truth_obj, rerun_objs = _read_run_inputs(
-        contract_path, record_path, preds_path, truth_path, rerun_paths
+    contract_obj, record_obj, preds_obj, enrolment_obj, truth_obj, rerun_objs = _read_run_inputs(
+        contract_path, record_path, preds_path, enrolment_path, truth_path, rerun_paths
     )
-    checks = _all_run_checks(sess, contract_obj, record_obj, preds_obj, truth_obj, rerun_objs)
+    checks = _all_run_checks(
+        sess, contract_obj, record_obj, preds_obj, enrolment_obj, truth_obj, rerun_objs
+    )
     ev = evidence_of(preds_obj, truth_obj, record_obj, rerun_objs, sess.policy.licences_allowed)
     ev_payload = ev.model_dump(mode="json")
     c_digest = contract_obj.digest()

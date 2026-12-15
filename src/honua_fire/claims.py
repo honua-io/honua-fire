@@ -31,9 +31,11 @@ REQUIRED_CHECKS = (
     "fit.model",
     "fit.licence",
     "time.asof",
+    "time.per_unit",
     "split.clusters_disjoint",
     "split.label_canary",
     "inputs.present",
+    "population.complete",
     "ledger.recorded",
 )
 _REFUSED = frozenset({"INVALID_EVALUATION", "FORECAST_NO_TRUTH", "INSUFFICIENT_EVIDENCE"})

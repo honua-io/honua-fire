@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, ValidationInfo, field_validator, model_validator
 
 __all__ = [
     "SCHEMA_VERSION",
@@ -40,7 +40,7 @@ __all__ = [
     "load_contract",
 ]
 
-SCHEMA_VERSION: Literal["honua.fire.contract.v2"] = "honua.fire.contract.v2"
+SCHEMA_VERSION: Literal["honua.fire.contract.v3"] = "honua.fire.contract.v3"
 DEFAULT_ALPHA = 0.05
 EXEMPTABLE_CHECKS = ("split.label_canary",)
 
@@ -213,15 +213,16 @@ class Timing(_StrictModel):
 
 
 class Split(_StrictModel):
-    """Cluster split kind and digest of scored cluster identifiers."""
+    """Cluster split kind and digests of scored clusters and enrolment."""
 
     kind: SplitKind
     scored_clusters_digest: str
+    enrolment_digest: str
 
-    @field_validator("scored_clusters_digest")
+    @field_validator("scored_clusters_digest", "enrolment_digest")
     @classmethod
-    def _check_digest(cls, value: str) -> str:
-        return _require_hex64(value, "scored_clusters_digest")
+    def _check_digest(cls, value: str, info: ValidationInfo) -> str:
+        return _require_hex64(value, info.field_name or "digest")
 
 
 class Exemption(_StrictModel):
@@ -266,9 +267,9 @@ def _diff_mappings(
 
 
 class Contract(_StrictModel):
-    """Immutable evaluation contract (honua.fire.contract.v2)."""
+    """Immutable evaluation contract (honua.fire.contract.v3)."""
 
-    schema_version: Literal["honua.fire.contract.v2"]
+    schema_version: Literal["honua.fire.contract.v3"]
     contract_id: str
     study_id: str
     question: str

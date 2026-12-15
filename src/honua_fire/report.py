@@ -194,6 +194,8 @@ def _claim_backed_texts(claims: Sequence[Claim]) -> set[str]:
             *claim.does_not_show,
             *(check.reason for check in claim.checks),
         ]
+        if claim.worst_cluster is not None:
+            fields.append(claim.worst_cluster)
         for field in fields:
             backed.update(_extract_tokens(field))
     return backed

@@ -44,7 +44,9 @@ def _check_input_asof(
             )
 
 
-def _issued_bounds(predictions: PredictionSet) -> tuple[datetime, dict[str, datetime]] | None:
+def _issued_bounds(
+    predictions: PredictionSet,
+) -> tuple[datetime, datetime, dict[str, datetime]] | None:
     if "issued_at" not in predictions.table.column_names:
         return None
     clusters: list[str] = predictions.table.column("cluster_id").to_pylist()
@@ -53,7 +55,7 @@ def _issued_bounds(predictions: PredictionSet) -> tuple[datetime, dict[str, date
     for cid, ts in zip(clusters, issued, strict=True):
         if cid not in earliest or ts < earliest[cid]:
             earliest[cid] = ts
-    return max(issued), earliest
+    return min(issued), max(issued), earliest
 
 
 def _check_fold_asof(
@@ -81,6 +83,22 @@ def _check_fold_asof(
         )
 
 
+def _check_data_from(
+    inputs: tuple[InputUse, ...], earliest_issued: datetime | None, fails: list[str]
+) -> None:
+    if earliest_issued is None:
+        return
+    for inp in inputs:
+        if inp.latest_offset_hours is None:
+            continue
+        limit = earliest_issued + timedelta(hours=inp.latest_offset_hours)
+        if inp.data_from > limit:
+            fails.append(
+                f"Input source {inp.source} data_from ({inp.data_from.isoformat()}) exceeds "
+                f"earliest issued_at + offset ({limit.isoformat()})."
+            )
+
+
 def check_asof(
     contract: Contract,
     predictions: PredictionSet,
@@ -102,7 +120,9 @@ def check_asof(
     fails: list[str] = []
     not_runs: list[str] = []
     bounds = _issued_bounds(predictions)
-    latest_issued, earliest_by_cluster = bounds if bounds is not None else (None, None)
+    earliest_issued, latest_issued, earliest_by_cluster = (
+        bounds if bounds is not None else (None, None, None)
+    )
     if bounds is None:
         fails.append("Predictions are missing the issued_at column required in forecast mode.")
     if not record.inputs:
@@ -111,6 +131,7 @@ def check_asof(
         _check_input_asof(inp, latest_issued, sources, fails, not_runs)
     for fold in record.folds:
         _check_fold_asof(fold, earliest_by_cluster, fails, not_runs)
+    _check_data_from(record.inputs, earliest_issued, fails)
     if fails:
         return CheckResult(check="time.asof", status=CheckStatus.FAIL, reason=" ".join(fails))
     if not_runs:
