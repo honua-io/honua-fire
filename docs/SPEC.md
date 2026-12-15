@@ -81,7 +81,7 @@ A changed contract is a new contract with `supersedes` set.
 - **Cannot catch.** A wrong rule. The rule is section 5 of this file, and it is short so it can be reviewed.
 
 ### R7 Every look recorded
-- **Requirement.** One append-only ledger file per workspace. Each line holds the hash of the line before it. Appends are locked. `evaluate` writes its `look` line before computing. The head hash is copied into every bundle. Clusters examined before this tool existed are entered with a `prior` line.
+- **Requirement.** One append-only ledger file per workspace. Each line holds the hash of the line before it. Appends are locked. `evaluate` writes its `look` line before computing. A look names everything it was taken on: predictions, truth, run record, reruns and the licence list. A result names its look. A second try on other evidence stays in the ledger beside the first, and its claim is exploratory. The head hash is copied into every bundle. Clusters examined before this tool existed are entered with a `prior` line.
 - **Prevents.** Running a test many times and reporting the best one. In the earlier code, recording a look was optional.
 - **Tested by.** Removing, editing or reordering a line is detected. Two writers at once lose nothing. The same cluster under a second contract is recognised.
 - **Cannot catch.** Looks taken outside the tool and not declared. A ledger file deleted whole, unless a bundle already carries its head hash.
@@ -117,7 +117,7 @@ A changed contract is a new contract with `supersedes` set.
 - **Cannot catch.** An agent with a shell can run its own code beside the tools. Then no claim record exists, and nothing this tool reports will contain that work.
 
 ### R13 Reports say only what the evidence says
-- **Requirement.** Report text is generated from claim records. A checker MUST find every result-like number in a prose file in the bundle, to the precision printed.
+- **Requirement.** Report text is generated from claim records. A checker MUST find every result-like number in a prose file in the bundle, to the precision printed. The checker is a lint: it does not know what a number describes, and a clean result MUST NOT be used as a score or a reward.
 - **Prevents.** Headline numbers in a skill or README that no code computes. In this project a test passed by finding such numbers as text in a skill file.
 - **Tested by.** A changed digit in a report fails the checker.
 - **Cannot catch.** Numbers written as words, and claims that contain no number.
@@ -203,7 +203,7 @@ The cards are standard files. The outside checker reads them from the publishers
 1. **Estimand.** The metric is computed inside each cluster for each arm. The difference is oriented so that positive means the candidate is better. The effect is the mean of the cluster differences. Every cluster counts once. Pooled numbers may be shown as description and never decide a verdict.
 2. **Deciding interval.** A two-sided paired t-interval on the cluster differences, at level 1 − alpha / family_size. No seed, no resampling.
 3. **Why not the bootstrap that decided before.** Measured on simulated differences with no true effect, at a stated 2.5%: the percentile bootstrap said "better" 8.0% of the time with 5 clusters, 4.6% with 10, 3.8% with 15 and 3.1% with 30 to 50. The paired t-interval stayed between 2.2% and 2.5%. These figures are from the checker's own simulation (4,000 trials per cell). The generated table of item 10 replaces them once it exists.
-4. **Bar.** `SUPERIOR` needs the lower end above the bar. With no real difference the chance of a false "better" is at most alpha / 2.
+4. **Bar.** `SUPERIOR` needs the lower end above the bar. With no real difference and cluster differences that are roughly symmetric, the chance of a false "better" is about alpha / 2. This is not a bound: with rare large losses it was 10% to 18% in simulation (section 11, item 3), and no method on the mean repairs that with few clusters.
 5. **Several comparisons.** `family_size` comparisons share alpha by division (Bonferroni).
 6. **Floor.** The number of clusters MUST be at least the smallest n for which 2^(1−n) is no more than alpha / family_size: 6 for one comparison at 0.05, 8 for four. Below that, no exact sign-flip test can reach the required level, and the interval would rest on the normal assumption alone.
 7. **Undefined clusters.** A cluster with no rows, or with one class under `auroc`, is undefined. It is listed in the claim and counts against `undefined_clusters_allowed`.

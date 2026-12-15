@@ -17,17 +17,17 @@ total_ceiling = 8000
 "asof.py" = 120
 "leakage.py" = 400
 "stats.py" = 400
-"claims.py" = 350
-"ledger.py" = 450
-"bundle.py" = 800
+"claims.py" = 370
+"ledger.py" = 520
+"bundle.py" = 850
 "physics/" = 800
-"policy.py" = 400
-"netguard.py" = 500
+"policy.py" = 250
+"netguard.py" = 400
 "workspace.py" = 120
 "cli.py" = 400
 "mcp.py" = 500
 "report.py" = 350
-"steps.py" = 420
+"steps.py" = 450
 
 # Modules that may exist at this stage. A Python file under package_root outside these fails.
 [active]
@@ -78,7 +78,7 @@ modules = [
 ]
 "workspace.py" = ["LEDGER_NAME", "Workspace", "open_workspace"]
 "ledger.py" = [
-  "GENESIS", "KINDS", "LedgerError", "Entry",
+  "GENESIS", "KINDS", "LedgerError", "Entry", "Evidence", "evidence_of",
   "parse_ledger", "read_ledger", "declare", "record_look", "record_result", "record_prior",
   "claim_digest", "contains_head", "check_recorded", "exposure",
 ]

@@ -1,7 +1,7 @@
-# honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b, 4c and 5a
+# honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b, 4c, 5a and 5c
 
 Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build.
-Version 8. Text marked **(v8)** is new or changed since version 7; **(v7)** to **(v2)** mark what those versions brought. The last seven sections list every change.
+Version 9. Text marked **(v9)** is new or changed since version 8; **(v8)** to **(v2)** mark what those versions brought. The last eight sections list every change.
 
 It lists every public name of the modules built so far. Each module sets `__all__` to exactly the names listed for it.
 `tests/standard/test_api.py` checks this, and the values of the public constants. Everything else starts with an underscore.
@@ -224,7 +224,7 @@ class Claim(BaseModel):
     does_not_show: tuple[str, ...]
 
 def decide(contract: Contract, checks: Sequence[CheckResult], comparison: Comparison | None, *, truth_available: bool = True) -> tuple[Verdict, tuple[str, ...]]
-def build_claim(contract: Contract, checks: Sequence[CheckResult], comparison: Comparison | None, exposure: Exposure, *, run_id: str, truth_available: bool = True) -> Claim
+def build_claim(contract: Contract, checks: Sequence[CheckResult], comparison: Comparison | None, exposure: Exposure, *, run_id: str, truth_available: bool = True, synthetic: bool = False) -> Claim     # (v9) synthetic
 def format_number(value: float) -> str      # f"{value:+.4g}"
 ```
 
@@ -247,7 +247,7 @@ A claim whose verdict comes from steps 1 to 3 has no result to quote: its `effec
 Stamps, in this order:
 
 1. `CONFIRMATORY` when the contract's status is `confirmatory`, `exposure.declared_before_look` is true, `exposure.clusters_seen_before` is empty and the contract has no exemption. Otherwise `EXPLORATORY`, and each failing condition is added to `reasons`.
-2. `SYNTHETIC` when the contract or the comparison is marked synthetic.
+2. `SYNTHETIC` when the contract or the comparison is marked synthetic, **(v9)** or `synthetic` is true: a forecast made from synthetic predictions is stamped before any truth exists. `synthetic` must be a boolean.
 3. `HINDCAST` when the timing mode is `hindcast`.
 4. `IN_SAMPLE` when a check carries that stamp.
 5. `NO_LEAK_TEST` when `split.label_canary` is exempted.
@@ -567,13 +567,20 @@ class Entry(BaseModel):
 def parse_ledger(data: bytes) -> tuple[Entry, ...]      # (v6)
 def read_ledger(path: Path) -> tuple[Entry, ...]
 def declare(workspace: Workspace, contract: Contract, *, at: datetime) -> Entry
-def record_look(workspace: Workspace, contract: Contract, predictions: PredictionSet, truth: TruthSet | None, *, at: datetime) -> Entry
-def record_result(workspace: Workspace, claim: Claim, *, at: datetime) -> Entry
+class Evidence(BaseModel):                  # (v9) everything one look was taken on
+    run_id: str; clusters: tuple[str, ...]
+    predictions_digest: str; truth_digest: str | None
+    record_digest: str; reruns_digest: str; policy_digest: str
+
+def evidence_of(predictions: PredictionSet, truth: TruthSet | None, record: RunRecord,
+                reruns: Sequence[tuple[RunRecord, PredictionSet]], licences_allowed: Collection[str]) -> Evidence     # (v9)
+def record_look(workspace: Workspace, contract: Contract, evidence: Evidence, *, at: datetime) -> Entry             # (v9)
+def record_result(workspace: Workspace, claim: Claim, look: Entry, *, at: datetime) -> Entry                         # (v9)
 def record_prior(workspace: Workspace, namespace: str, clusters: Sequence[str], where: str, *, at: datetime) -> Entry
 def claim_digest(claim: Claim) -> str       # sha256_hex(canonical_json(claim.model_dump(mode="json")))
 def contains_head(entries: Sequence[Entry], head: str) -> bool
-def check_recorded(entries: Sequence[Entry], contract: Contract, predictions: PredictionSet, truth: TruthSet | None) -> CheckResult
-def exposure(entries: Sequence[Entry], contract: Contract, predictions: PredictionSet, truth: TruthSet | None) -> Exposure
+def check_recorded(entries: Sequence[Entry], contract: Contract, look: Entry) -> CheckResult                        # (v9)
+def exposure(entries: Sequence[Entry], contract: Contract, look: Entry) -> Exposure                                 # (v9)
 ```
 
 The ledger of a workspace is the file `workspace.ledger_path`. Nothing else is a ledger.
@@ -592,8 +599,8 @@ The payload of each kind has exactly these keys:
 | Kind | Payload | Further rules |
 |---|---|---|
 | `declare` | `contract`: the contract as `model_dump(mode="json")` | It validates as a `Contract`, its digest is `contract_digest`, and no earlier line declares that digest |
-| `look` | `run_id`; `clusters`: the cluster ids of the predictions, sorted, each once; `predictions_digest`; `truth_digest`, `None` when there is no truth | An earlier line declares `contract_digest` |
-| `result` | `run_id`; `verdict`: the verdict's name; `claim_digest` | An earlier `look` line has the same `contract_digest` and `run_id` |
+| `look` | **(v9)** the seven fields of an `Evidence`: `run_id`; `clusters`: the cluster ids of the predictions, sorted, each once; `predictions_digest`; `truth_digest`, `None` when there is no truth; `record_digest`; `reruns_digest`; `policy_digest` | An earlier line declares `contract_digest` |
+| `result` | `run_id`; `verdict`: the verdict's name; `claim_digest`; **(v9)** `look`: the `hash` of the look line the claim was built on | **(v9)** An earlier `look` line has that hash, the same `contract_digest` and the same `run_id` |
 | `prior` | `namespace`: matches `[a-z][a-z0-9_]*`; `clusters`: sorted, each once, not empty; `where`: text, not empty | |
 
 **(v6)** `parse_ledger` does the same for the bytes of a ledger; `read_ledger(path)` is `parse_ledger` of the bytes of the file, and `()` for a file that does not exist. No bytes give `()`.
@@ -610,8 +617,9 @@ The payload of each kind has exactly these keys:
 Writers in several processes at once lose no line and leave a valid file. A refused call adds nothing.
 
 - `declare` adds a `declare` line. When the ledger already declares this digest it adds nothing and returns the line that is there.
-- `record_look` adds a `look` line with `predictions.run_id`, the distinct values of the `cluster_id` column of the predictions, `predictions.digest()` and `truth.digest()`. It refuses with `LedgerError` when the ledger does not declare `contract.digest()`. It adds a line on every call, also when an equal look is already there: every look is recorded.
-- `record_result` adds a `result` line for `claim.contract_digest` and `claim.run_id`. It refuses with `LedgerError` when no `look` line has that digest and run id.
+- **(v9)** `evidence_of` says what a look is taken on. `run_id` is `record.run_id`, and predictions with another run id are refused. `clusters`, `predictions_digest` and `truth_digest` are as before. `record_digest` is `record.digest()`. `reruns_digest` is `sha256_hex(canonical_json(pairs))`, where `pairs` is the sorted list of `[record.digest(), predictions.digest()]` of the reruns. `policy_digest` is `sha256_hex(canonical_json(sorted(licences_allowed)))`. So a changed seed, code digest, input digest, rerun or licence list is other evidence. `Evidence` is refused when a digest is not 64 lower-case hex characters, the run id is empty, or the clusters are not sorted, each once and not empty.
+- **(v9)** `record_look` adds a `look` line whose payload is `evidence.model_dump(mode="json")`. It refuses with `LedgerError` when the ledger does not declare `contract.digest()`. It adds a line on every call, also when an equal look is already there: every look is recorded.
+- **(v9)** `record_result` adds a `result` line for `claim.contract_digest` and `claim.run_id` that names `look.hash`. It refuses with `LedgerError` when the ledger holds no look line with that hash, contract digest and run id.
 - `record_prior` enters clusters that were examined before this tool existed. `clusters` is a list or a tuple of non-empty texts, not empty; it is stored sorted with each id once.
 
 **(v6)** Stated after stage 4a, as built: a file of 0 bytes reads as `()`; a cluster id in a line is non-empty text and the ids ascend strictly, with no further pattern; the `contract` of a `declare` line equals the full dump of the contract, defaults included; `ts` is a real date and time; `verdict` is the name of a verdict; `read_ledger` follows a symbolic link and only the writers refuse one; a path that is a folder is refused by the reader and by the writers. Readers take no lock: a read that falls in the middle of another process's write may be refused once as an incomplete file, and never returns wrong lines.
@@ -619,9 +627,12 @@ Writers in several processes at once lose no line and leave a valid file. A refu
 **Reading.** These three take the entries `read_ledger` returned and read no file. **(v6)** Each refuses `entries` that is not a sequence of `Entry`.
 
 - `contains_head(entries, head)` is true when `head` is `GENESIS` or the `hash` of one of the entries. A bundle carries the head of its ledger; a ledger that no longer contains that head has lost lines or is another ledger. A `head` that is not 64 lower-case hex characters is refused.
-- `check_recorded` returns the check `ledger.recorded`. A look *matches* when its `contract_digest`, `run_id`, `predictions_digest` and `truth_digest` equal those of the arguments. `PASS` when a look matches; otherwise `FAIL`, with a reason. It never returns another status and carries no stamp.
-- `exposure` describes the first matching look, and refuses with `LedgerError` when none matches. With `namespace` the cluster namespace of `contract`:
-  - `clusters_seen_before` holds, sorted, each cluster of that look that an earlier line also holds under the same namespace, where an earlier line is a `prior` line with this namespace, or a `look` line that has a truth digest, whose contract has this cluster namespace, and which is not an equal look (same contract digest, predictions digest and truth digest). A look without truth has seen no outcome and counts for nothing. The run id plays no part beyond the digests.
+- **(v9)** `check_recorded(entries, contract, look)` returns the check `ledger.recorded`: `PASS` when `look` is one of `entries`, is a `look` line and has the digest of `contract`; otherwise `FAIL`, with a reason. It never returns another status and carries no stamp.
+- **(v9)** `exposure(entries, contract, look)` describes that one look line, and refuses with `LedgerError` when it is not among `entries` or is not a look of `contract`. Two look lines are *equal* when their contract digests and their whole payloads are equal. With `namespace` the cluster namespace of `contract`:
+  - `clusters_seen_before` holds, sorted, each cluster of the look that an earlier line also holds, where an earlier line is one of:
+    1. a `prior` line with this namespace;
+    2. a `look` line with a truth digest, whose contract has this cluster namespace, and which is not equal to this look. So the same evidence read again counts for nothing, and a second try with another record, other reruns or another policy counts: its claim is `EXPLORATORY`, and the first stays in the ledger;
+    3. a `look` line without a truth digest, of the same contract digest and run id, whose `predictions_digest` differs from this look's: a forecast that was entered and then replaced. This rule applies only when this look has a truth digest.
   - `declared_before_look` is true unless the question was changed after a look. Follow `supersedes` from `contract` through the contracts the ledger declares. It is false when a contract on that path is not declared in the ledger, or has a `look` line with a truth digest that stands before the `declare` line of `contract`. A contract that supersedes nothing gives true.
 
 ## bundle.py (evidence that can be recomputed; rule R8) **(v6)**
@@ -656,8 +667,8 @@ class Receipt(BaseModel):
     verdict: Verdict | None
     does_not_show: tuple[str, ...]
 
-def build_evidence(contract: Contract, predictions: PredictionSet, truth: TruthSet | None, checks: Sequence[CheckResult], entries: Sequence[Entry]) -> tuple[Comparison | None, Claim]
-def write_bundle(path: Path, *, contract: Contract, predictions: PredictionSet, truth: TruthSet | None, run_record: RunRecord, checks: Sequence[CheckResult], entries: Sequence[Entry], include_truth: bool = True) -> Manifest
+def build_evidence(contract: Contract, predictions: PredictionSet, truth: TruthSet | None, checks: Sequence[CheckResult], entries: Sequence[Entry], look: Entry) -> tuple[Comparison | None, Claim]     # (v9) look
+def write_bundle(path: Path, *, contract: Contract, predictions: PredictionSet, truth: TruthSet | None, run_record: RunRecord, checks: Sequence[CheckResult], entries: Sequence[Entry], look: Entry, include_truth: bool = True) -> Manifest     # (v9) look
 def verify_bundle(path: Path) -> Receipt
 def replay_bundle(path: Path) -> Receipt
 ```
@@ -666,8 +677,8 @@ def replay_bundle(path: Path) -> Receipt
 
 1. `checks` is a list or a tuple of `CheckResult`. It must not hold `ledger.recorded`: that check is worked out here.
 2. The comparison is `compare(contract, predictions, truth)`, and `None` when `truth` is `None`.
-3. The exposure is `exposure(entries, contract, predictions, truth)` of ledger.py. No matching look in `entries` is therefore refused with `LedgerError`: nothing is evaluated that the ledger has not recorded.
-4. The claim is `build_claim(contract, [*checks, recorded], comparison, exposure, run_id=predictions.run_id, truth_available=truth is not None)`, where `recorded` is `CheckResult(check="ledger.recorded", status=PASS)`.
+3. **(v9)** The exposure is `exposure(entries, contract, look)` of ledger.py, so a look that is not in `entries` is refused with `LedgerError`: nothing is evaluated that the ledger has not recorded. A look whose `run_id`, `predictions_digest` or `truth_digest` is not that of the predictions and truth given is refused with `BundleError`.
+4. The claim is `build_claim(contract, [*checks, recorded], comparison, exposure, run_id=predictions.run_id, truth_available=truth is not None, synthetic=predictions.synthetic or (truth is not None and truth.synthetic))` **(v9)**, where `recorded` is `CheckResult(check="ledger.recorded", status=PASS)`.
 
 Every refusal of the functions it calls is passed on.
 
@@ -690,7 +701,8 @@ The manifest: `package_version` is `honua_fire.__version__`; `ledger_head` is th
 
 1. a `path` that is not a `Path`, does not end in `.firebundle`, already exists (a link counts), or whose folder does not exist;
 2. an `include_truth` that is not a boolean, and a `run_record` that is not a `RunRecord` or whose `run_id` is not that of the predictions;
-3. with `BundleError`, entries that hold no `result` line with this contract digest, this run id and `claim_digest` of the claim just built. The result is recorded in the ledger first, then bundled.
+3. with `BundleError`, entries that hold no `result` line with this contract digest, this run id, `claim_digest` of the claim just built and **(v9)** `look` equal to `look.hash`. The result is recorded in the ledger first, then bundled;
+4. **(v9)** with `BundleError`, a `run_record` whose digest is not the `record_digest` of `look`. The record in a bundle is the record that was evaluated.
 
 With `include_truth=False` the truth is used and left out of the file. The file is created with exclusive creation, never over another file. It returns the manifest.
 
@@ -705,7 +717,7 @@ A problem at step 1 ends the check, and so does one at step 2. With no problem t
 
 3. Members. The five JSON members other than the manifest are canonical JSON and validate as a `Contract`, a `RunRecord`, a list of `CheckResult`, a `Comparison` or `null`, and a `Claim`; the ledger member parses with `parse_ledger`; the Parquet members read with `read_predictions` and `read_truth`. The contract has the digest of the manifest. The predictions, the run record, the manifest and the claim name one run id. The ledger is not empty and ends at `ledger_head`. A truth that is present has the digest the manifest names. A problem here ends the replay, and `verdict` stays `None`: a bundle whose parts disagree shows no verdict. **(v7)** Without a problem `verdict` is that of `claims.json` from here on.
 4. Truth left out. When `truth_digest` is given and `truth.parquet` is absent, nothing can be recomputed: the receipt has no problem, level `L1_INTACT`, and a note that says so.
-5. Recomputing. `build_evidence` is called with the contract, predictions and truth of the bundle, the stored checks without `ledger.recorded`, and the entries of the ledger member. A refusal there is a problem. Its comparison and claim are compared with `results.json` and `claims.json`, and the claim's checks with `checks.json`: as JSON values, where two numbers of which one is not whole agree when `math.isclose(a, b, rel_tol=REPLAY_REL_TOL, abs_tol=REPLAY_ABS_TOL)`, and everything else agrees when equal and of the same kind. Each difference is a problem that names the member and the field. The ledger member must also hold a `result` line with the contract digest, the run id, the verdict and `claim_digest` of the stored claim. With no problem the level is `L2_RECOMPUTED`.
+5. Recomputing. **(v9)** The ledger member must hold a `result` line with the contract digest, the run id, the verdict and the `claim_digest` of the stored claim; take the first. The look line it names must have the digests of the bundle's predictions and truth, and a `record_digest` equal to the digest of the bundle's run record. Either failing is a problem and ends the replay at `L1_INTACT`: a bundle whose record is not the one evaluated does not reach level 2. Then `build_evidence` is called with the contract, predictions and truth of the bundle, the stored checks without `ledger.recorded`, the entries of the ledger member and that look. A refusal there is a problem. Its comparison and claim are compared with `results.json` and `claims.json`, and the claim's checks with `checks.json`: as JSON values, where two numbers of which one is not whole agree when `math.isclose(a, b, rel_tol=REPLAY_REL_TOL, abs_tol=REPLAY_ABS_TOL)`, and everything else agrees when equal and of the same kind. Each difference is a problem that names the member and the field.
 
 **(v7)** Stated after stage 4b, as built: `verify_bundle` asks for no order of the members; only stored and deflated members are read, a stored member whose two sizes differ is a problem, and so is an entry with the encrypted bit; whole numbers are compared exactly and a boolean never equals a number; with no truth at all `truth_included` is false and `truth_digest` is `None`; in predictions.py text in place of a `Path`, a text file object and an object that cannot be read or written raise `FormatError`, and so does a corrupt file, while a missing file or a folder raises `OSError`.
 
@@ -778,13 +790,13 @@ All three refuse with `StepError` when `predictions.run_id` differs from `record
 - `evaluate`, in this order:
   1. reads every file; any refusal ends the call before the ledger is touched;
   2. works out the six checks of the table;
-  3. `record_look(workspace, contract, predictions, truth, at=at)`, which refuses a contract the ledger does not declare. From here on the look is recorded, whatever happens next;
-  4. `build_evidence(contract, predictions, truth, checks, read_ledger(ledger_path))`;
-  5. `record_result(workspace, claim, at=at)`.
+  3. **(v9)** `look = record_look(workspace, contract, evidence_of(predictions, truth, record, reruns, licences_allowed), at=at)`, which refuses a contract the ledger does not declare. From here on the look is recorded, whatever happens next;
+  4. `build_evidence(contract, predictions, truth, checks, read_ledger(ledger_path), look)`;
+  5. `record_result(workspace, claim, look, at=at)`.
 
-  It returns `contract_digest`, the claim, and the claim's checks as `checks`. It writes no file but the ledger. Called twice on the same files it records two looks and two results and returns equal claims.
+  It returns `contract_digest`, the claim, and the claim's checks as `checks`. It writes no file but the ledger. Called twice on the same files it records two looks and two results and returns equal claims. **(v9)** Called again after any of the files, a rerun or the policy changed, it records other evidence: where the earlier look had truth, the new claim is `EXPLORATORY` and names the clusters seen before.
   When step 4 refuses, for instance because `compare` will not score clusters the contract did not freeze, the refusal passes through: the look stays in the ledger and no result follows it.
-- `bundle` works out the same six checks and calls `write_bundle(place of out, contract=..., predictions=..., truth=..., run_record=record, checks=checks, entries=read_ledger(ledger_path), include_truth=include_truth)`. So it refuses, as `write_bundle` and `build_evidence` do, a run that `evaluate` has not seen with the same files and reruns: with a `LedgerError` when the ledger holds no such look, with a `BundleError` when it holds no result for this claim. It adds no line to the ledger. It returns `contract_digest` and `written`.
+- **(v9)** `bundle` works out the same six checks and the same `Evidence` as `evaluate`, and takes the first `look` line of the ledger that has the digest of the contract and that evidence as its payload. With no such line it refuses with `StepError`: this run, with this record, these reruns and this policy, was never evaluated. It then calls `write_bundle(place of out, contract=..., predictions=..., truth=..., run_record=record, checks=checks, entries=read_ledger(ledger_path), look=look, include_truth=include_truth)`. It adds no line to the ledger. It returns `contract_digest` and `written`.
 - `replay` returns the receipt of `replay_bundle`, `contract_digest` from the receipt, and `in_ledger`: whether `contains_head(read_ledger(ledger_path), receipt.ledger_head)`, and `None` when the receipt has no ledger head. A bundle from another workspace replays with `in_ledger` false; that is information, not a refusal.
 - `report` reads the bytes of the bundle once, calls `replay_bundle`, takes the claim with `bundle_claim(bytes, receipt)` and writes `render_report(claim, receipt)` as UTF-8 to `out`. `out` must end in `.md`, must not exist, and its parent must be an existing folder; the file is created exclusively. It returns the receipt, the claim, `contract_digest` and `written`. A bundle whose receipt has a problem gets no report.
 - `check_report` reads the text file as UTF-8, takes the claim of each bundle as `report` does, and returns `check_numbers(text, claims)` as `findings`. A bundle whose receipt has a problem is refused. With no bundle every number of the text is a finding.
@@ -808,10 +820,12 @@ def check_numbers(text: str, claims: Sequence[Claim]) -> tuple[Finding, ...]
 1. The first line is `# <study_id>: <contract_id>`. The text ends with one newline.
 2. It contains the question; the claim's `wording`, unchanged; the text `Verdict: <verdict>`; every check's name and status, and its reason when it has one; every entry of the claim's and of the receipt's `does_not_show`; every note of the receipt; the name of the receipt's level; the full contract digest, `bundle_sha256` and `ledger_head`.
 3. At level `L1_INTACT` it contains "The results in this bundle were not recomputed."
+   **(v9)** When the claim has them, it contains the text `<wins> wins, <losses> losses, <ties> ties`, and the worst cluster's id with `format_number` of its difference. The mean is never shown without the worst case beside it.
 4. `check_numbers(render_report(claim, receipt), [claim])` is empty: a generated report holds no number that is not in its claim.
 5. The same claim and receipt always give the same text.
 
-`check_numbers` finds every number in a text that the claims do not back. It is the checker for prose a person or an agent wrote. Line by line, lines split at `"\n"`:
+`check_numbers` finds every number in a text that the claims do not back. It is the checker for prose a person or an agent wrote.
+**(v9)** It is a lint for numbers and nothing more. It does not know what a number describes: "reduced error by 95%" passes when 95% is the level of the interval, and wins and losses can be swapped. An empty result does not mean the text is true. It must not be used to score, rank or reward a text. Line by line, lines split at `"\n"`:
 
 1. **Dates are taken out.** Each match of
    `(?<![\w.])\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+\-]\d{2}:\d{2})?)?(?!\w)` is replaced by spaces. Steps 2 to 4 read the line as it stands after this.
@@ -1110,3 +1124,19 @@ New modules: steps.py and report.py, stage 5a. The command line and the MCP serv
 Line ceilings: steps.py is new at 420. stats.py goes from 500 to 400 and modelcards.py from 300 to 250; both are built and stay well under the new figure. The ceilings together stay at the total of 8,000.
 
 docs/SPEC.md, rule R12: "the same six functions" now reads "the functions of steps.py and nothing else".
+
+## Changes in version 9
+
+Stage 5c, after an outside review of stage 5a. No new module.
+
+ledger.py: a look is taken on an `Evidence`, which now also names the run record, the reruns and the licence list. A result names the look it was built on. `check_recorded` and `exposure` take that look line. A second try with other evidence is seen by `exposure`; so is a forecast that was replaced before truth arrived.
+
+bundle.py: `build_evidence` and `write_bundle` take the look. A bundle whose run record is not the one evaluated cannot be written, and one made by hand does not replay to level 2.
+
+claims.py: `build_claim` takes `synthetic`.
+
+steps.py: `evaluate` and `bundle` follow from the above. report.py: the report shows wins, losses, ties and the worst cluster; `check_numbers` is described as the lint it is.
+
+Line ceilings, the total unchanged at 8,000: ledger.py 450 to 520, bundle.py 800 to 850, claims.py 350 to 370, steps.py 420 to 450; netguard.py 500 to 400, policy.py 400 to 250.
+
+docs/SPEC.md: rule R7, rule R13 and section 7 item 4 say what the above means.
