@@ -59,7 +59,11 @@ def _base_contract_dict() -> dict[str, Any]:
             "undefined_clusters_allowed": 0,
         },
         "timing": {"mode": "forecast"},
-        "split": {"kind": "holdout", "scored_clusters_digest": DIGEST_A},
+        "split": {
+            "kind": "holdout",
+            "scored_clusters_digest": DIGEST_A,
+            "enrolment_digest": DIGEST_A,
+        },
         "exempt": [],
         "status": "exploratory",
         "synthetic": False,
@@ -251,10 +255,35 @@ def test_changing_any_field_changes_digest_and_appears_in_diff() -> None:
             },
         ),
         ("timing.mode", {"timing": {"mode": "hindcast"}}),
-        ("split.kind", {"split": {"kind": "cluster_folds", "scored_clusters_digest": DIGEST_A}}),
+        (
+            "split.kind",
+            {
+                "split": {
+                    "kind": "cluster_folds",
+                    "scored_clusters_digest": DIGEST_A,
+                    "enrolment_digest": DIGEST_A,
+                }
+            },
+        ),
         (
             "split.scored_clusters_digest",
-            {"split": {"kind": "holdout", "scored_clusters_digest": DIGEST_B}},
+            {
+                "split": {
+                    "kind": "holdout",
+                    "scored_clusters_digest": DIGEST_B,
+                    "enrolment_digest": DIGEST_A,
+                }
+            },
+        ),
+        (
+            "split.enrolment_digest",
+            {
+                "split": {
+                    "kind": "holdout",
+                    "scored_clusters_digest": DIGEST_A,
+                    "enrolment_digest": DIGEST_B,
+                }
+            },
         ),
         ("exempt", {"exempt": [{"check": EXEMPTABLE_CHECKS[0], "reason": "unfitted run"}]}),
         ("status", {"status": "confirmatory"}),
@@ -370,12 +399,16 @@ def test_refusal_rules_5_to_9() -> None:
             exempt=[{"check": "split.label_canary", "reason": "not allowed"}],
         )
 
-    # Rule 9: scored_clusters_digest or supersedes not 64 lower-case hex
+    # Rule 9: scored_clusters_digest, enrolment_digest or supersedes not 64 lower-case hex
     for bad_hex in ("A" * 64, "a" * 63, "a" * 65, "g" * 64, "a" * 64 + "\n", ""):
         with pytest.raises(ValueError):
-            Split(kind=SplitKind.HOLDOUT, scored_clusters_digest=bad_hex)
+            Split(kind=SplitKind.HOLDOUT, scored_clusters_digest=bad_hex, enrolment_digest=DIGEST_A)
+        with pytest.raises(ValueError):
+            Split(kind=SplitKind.HOLDOUT, scored_clusters_digest=DIGEST_A, enrolment_digest=bad_hex)
         with pytest.raises(ValueError):
             _make_contract(supersedes=bad_hex)
+    with pytest.raises(ValueError):
+        Split(kind=SplitKind.HOLDOUT, scored_clusters_digest=DIGEST_A, enrolment_digest=123)  # type: ignore[arg-type]
 
 
 def test_load_contract_json_yaml_and_refusals(tmp_path: Path) -> None:
@@ -432,7 +465,9 @@ def test_load_contract_json_yaml_and_refusals(tmp_path: Path) -> None:
         decision=Decision(rule=Rule.DIRECTIONAL, minimum_meaningful_effect=0.1),
         inference=Inference(alpha=DEFAULT_ALPHA, family_size=1, min_clusters=6),
         timing=Timing(mode=TimingMode.FORECAST),
-        split=Split(kind=SplitKind.HOLDOUT, scored_clusters_digest=DIGEST_A),
+        split=Split(
+            kind=SplitKind.HOLDOUT, scored_clusters_digest=DIGEST_A, enrolment_digest=DIGEST_A
+        ),
         status=Status.EXPLORATORY,
     )
     assert direct == expected
@@ -546,3 +581,39 @@ def test_read_document_refusals_and_load_contract_duplicate_keys(tmp_path: Path)
     alias_yaml = tmp_path / "alias.yaml"
     alias_yaml.write_text("a: &shared\n  k: 1\nb: *shared\n", encoding="utf-8")
     assert read_document(alias_yaml) == '{"a":{"k":1},"b":{"k":1}}'
+
+
+def test_contract_v2_refused_and_enrolment_digest_frozen(tmp_path: Path) -> None:
+    """R1: schema v2 contracts are refused and enrolment_digest changes the contract digest."""
+    # v2 contract without enrolment_digest is refused
+    v2_no_enr = _base_contract_dict()
+    v2_no_enr["schema_version"] = "honua.fire.contract.v2"
+    del v2_no_enr["split"]["enrolment_digest"]
+    p_v2 = tmp_path / "v2.json"
+    p_v2.write_text(json.dumps(v2_no_enr), encoding="utf-8")
+    with pytest.raises(ValidationError):
+        load_contract(p_v2)
+
+    # v2 contract even with enrolment_digest is refused
+    v2_with_enr = _base_contract_dict()
+    v2_with_enr["schema_version"] = "honua.fire.contract.v2"
+    p_v2b = tmp_path / "v2_with_enr.json"
+    p_v2b.write_text(json.dumps(v2_with_enr), encoding="utf-8")
+    with pytest.raises(ValidationError):
+        load_contract(p_v2b)
+
+    # v3 contract missing enrolment_digest is refused
+    v3_missing = _base_contract_dict()
+    del v3_missing["split"]["enrolment_digest"]
+    with pytest.raises(ValidationError):
+        Contract.model_validate_json(json.dumps(v3_missing))
+
+    # Changing enrolment_digest changes digest and appears in diff
+    c1 = _make_contract(
+        split={"kind": "holdout", "scored_clusters_digest": DIGEST_A, "enrolment_digest": DIGEST_A}
+    )
+    c2 = _make_contract(
+        split={"kind": "holdout", "scored_clusters_digest": DIGEST_A, "enrolment_digest": DIGEST_B}
+    )
+    assert c1.digest() != c2.digest()
+    assert c1.diff(c2) == {"split.enrolment_digest": (DIGEST_A, DIGEST_B)}

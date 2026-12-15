@@ -33,6 +33,12 @@ from honua_fire.contract import (
     canonical_json,
     cluster_digest,
 )
+from honua_fire.enrolment import (
+    check_population,
+    check_unit_times,
+    make_enrolment,
+    write_enrolment,
+)
 from honua_fire.fit import check_fit_record
 from honua_fire.leakage import canary_tasks, check_clusters_disjoint, check_label_canary
 from honua_fire.ledger import (
@@ -116,8 +122,30 @@ def _build_study_files(
     """Write a complete, consistent study into ws_dir and return its Python objects and paths."""
     ws_dir.mkdir(parents=True, exist_ok=True)
     clusters = [f"fire:c{i:02d}" for i in range(6)]
+    unit_ids: list[str] = []
+    cluster_ids: list[str] = []
+    truth_vals: list[float] = []
+    cand_preds: list[float] = []
+    base_preds: list[float] = []
+    for i, cid in enumerate(clusters):
+        for j in range(2):
+            unit_ids.append(f"u:{i}_{j}")
+            cluster_ids.append(cid)
+            t_val = float(10 + i + j)
+            truth_vals.append(t_val)
+            cand_preds.append(t_val + 0.1)
+            base_preds.append(t_val + 1.0 + 0.05 * i)
+
+    enrolment = make_enrolment(
+        {
+            "unit_id": unit_ids,
+            "cluster_id": cluster_ids,
+            "valid_at": [_VALID] * len(unit_ids),
+            "decide_by": [_ISSUED] * len(unit_ids),
+        }
+    )
     contract = Contract(
-        schema_version="honua.fire.contract.v2",
+        schema_version="honua.fire.contract.v3",
         contract_id=contract_id,
         study_id="study_ca",
         question="Does cand reduce MAE compared with base on 10-hour fuel moisture?",
@@ -128,7 +156,11 @@ def _build_study_files(
         decision=Decision(rule=Rule.DIRECTIONAL, minimum_meaningful_effect=0.2),
         inference=Inference(alpha=0.05, family_size=1, min_clusters=6),
         timing=Timing(mode=TimingMode.FORECAST),
-        split=Split(kind=SplitKind.HOLDOUT, scored_clusters_digest=cluster_digest(clusters)),
+        split=Split(
+            kind=SplitKind.HOLDOUT,
+            scored_clusters_digest=cluster_digest(clusters),
+            enrolment_digest=enrolment.digest(),
+        ),
         status=Status.CONFIRMATORY,
     )
     plan = RunPlan(
@@ -175,20 +207,6 @@ def _build_study_files(
         cost=None,
     )
 
-    unit_ids: list[str] = []
-    cluster_ids: list[str] = []
-    truth_vals: list[float] = []
-    cand_preds: list[float] = []
-    base_preds: list[float] = []
-    for i, cid in enumerate(clusters):
-        for j in range(2):
-            unit_ids.append(f"u:{i}_{j}")
-            cluster_ids.append(cid)
-            t_val = float(10 + i + j)
-            truth_vals.append(t_val)
-            cand_preds.append(t_val + 0.1)
-            base_preds.append(t_val + 1.0 + 0.05 * i)
-
     preds = make_predictions(
         {
             "unit_id": unit_ids + unit_ids,
@@ -212,10 +230,12 @@ def _build_study_files(
     _write_json(ws_dir / "contract.json", contract.model_dump(mode="json"))
     _write_json(ws_dir / "plan.json", plan.model_dump(mode="json"))
     _write_json(ws_dir / "record.json", record.model_dump(mode="json"))
+    write_enrolment(enrolment, ws_dir / "enrolment.parquet")
     write_predictions(preds, ws_dir / "preds.parquet")
     write_truth(truth, ws_dir / "truth.parquet")
     return {
         "contract": contract,
+        "enrolment": enrolment,
         "plan": plan,
         "record": record,
         "preds": preds,
@@ -295,9 +315,11 @@ def _direct_compose_study(
         fm,
         fl,
         check_asof(study["contract"], study["preds"], study["record"], sources),
+        check_unit_times(study["contract"], study["enrolment"], study["preds"]),
         check_clusters_disjoint(study["contract"], study["record"], study["preds"]),
         check_label_canary(study["record"], study["preds"], study["truth"], reruns_obj),
         check_inputs_present(study["record"], study["preds"]),
+        check_population(study["contract"], study["enrolment"], study["preds"], study["truth"]),
     )
     ledger_declare(ref_ws, study["contract"], at=_AT_DECLARE)
     ev = evidence_of(
@@ -343,13 +365,17 @@ def test_whole_study_end_to_end_and_byte_exact_ledger(tmp_path: Path) -> None:
     )
     assert ledger_path.read_bytes() == ledger_after_declare
 
-    out_run = check_run(session, "contract.json", "record.json", "preds.parquet")
+    out_run = check_run(
+        session, "contract.json", "record.json", "preds.parquet", enrolment="enrolment.parquet"
+    )
     assert [c.check for c in out_run.checks] == [
         "fit.model",
         "fit.licence",
         "time.asof",
+        "time.per_unit",
         "split.clusters_disjoint",
         "inputs.present",
+        "population.complete",
     ]
     assert ledger_path.read_bytes() == ledger_after_declare
 
@@ -372,6 +398,7 @@ def test_whole_study_end_to_end_and_byte_exact_ledger(tmp_path: Path) -> None:
         "contract.json",
         "record.json",
         "preds.parquet",
+        enrolment="enrolment.parquet",
         truth="truth.parquet",
         reruns=reruns_rel,
         at=_AT_EVAL,
@@ -393,6 +420,7 @@ def test_whole_study_end_to_end_and_byte_exact_ledger(tmp_path: Path) -> None:
         "contract.json",
         "record.json",
         "preds.parquet",
+        enrolment="enrolment.parquet",
         truth="truth.parquet",
         reruns=reruns_rel,
         out="study.firebundle",
@@ -407,6 +435,7 @@ def test_whole_study_end_to_end_and_byte_exact_ledger(tmp_path: Path) -> None:
         "contract.json",
         "record.json",
         "preds.parquet",
+        enrolment="enrolment.parquet",
         truth="truth.parquet",
         reruns=reruns_rel,
         out="study_l1.firebundle",
@@ -462,6 +491,7 @@ def test_step_order_and_double_evaluate(tmp_path: Path) -> None:
             "contract.json",
             "record.json",
             "preds.parquet",
+            enrolment="enrolment.parquet",
             truth="truth.parquet",
             reruns=reruns_rel,
             at=_AT_EVAL,
@@ -477,6 +507,7 @@ def test_step_order_and_double_evaluate(tmp_path: Path) -> None:
             "contract.json",
             "record.json",
             "preds.parquet",
+            enrolment="enrolment.parquet",
             truth="truth.parquet",
             reruns=reruns_rel,
             out="early.firebundle",
@@ -490,6 +521,7 @@ def test_step_order_and_double_evaluate(tmp_path: Path) -> None:
         "contract.json",
         "record.json",
         "preds.parquet",
+        enrolment="enrolment.parquet",
         truth="truth.parquet",
         reruns=reruns_rel,
         at=_AT_EVAL,
@@ -501,6 +533,7 @@ def test_step_order_and_double_evaluate(tmp_path: Path) -> None:
             "contract.json",
             "record.json",
             "preds.parquet",
+            enrolment="enrolment.parquet",
             truth="truth.parquet",
             reruns=(),
             out="wrong_reruns.firebundle",
@@ -514,6 +547,7 @@ def test_step_order_and_double_evaluate(tmp_path: Path) -> None:
         "contract.json",
         "record.json",
         "preds.parquet",
+        enrolment="enrolment.parquet",
         truth="truth.parquet",
         reruns=reruns_rel,
         at=_AT_EVAL_2,
@@ -534,6 +568,7 @@ def test_step_order_and_double_evaluate(tmp_path: Path) -> None:
         "contract.json",
         "record.json",
         "preds.parquet",
+        "enrolment.parquet",
         "truth.parquet",
         "ctrl_rec.json",
         "ctrl_preds.parquet",
@@ -559,6 +594,7 @@ def test_unreadable_file_in_evaluate_leaves_ledger_unchanged(
             "contract.json",
             "record.json",
             "preds.parquet",
+            enrolment="enrolment.parquet",
             truth="truth.parquet",
             reruns=reruns_rel,
             at=_AT_EVAL,
@@ -584,13 +620,16 @@ def test_run_id_mismatch_and_naive_at_leave_ledger_unchanged(tmp_path: Path) -> 
 
     # Mismatched run_id in check_run, evaluate, and bundle
     with pytest.raises(StepError, match="run_id"):
-        check_run(session, "contract.json", "record.json", "preds.parquet")
+        check_run(
+            session, "contract.json", "record.json", "preds.parquet", enrolment="enrolment.parquet"
+        )
     with pytest.raises(StepError, match="run_id"):
         evaluate(
             session,
             "contract.json",
             "record.json",
             "preds.parquet",
+            enrolment="enrolment.parquet",
             truth="truth.parquet",
             at=_AT_EVAL,
         )
@@ -600,6 +639,7 @@ def test_run_id_mismatch_and_naive_at_leave_ledger_unchanged(tmp_path: Path) -> 
             "contract.json",
             "record.json",
             "preds.parquet",
+            enrolment="enrolment.parquet",
             truth="truth.parquet",
             out="mismatch.firebundle",
         )
@@ -618,6 +658,7 @@ def test_run_id_mismatch_and_naive_at_leave_ledger_unchanged(tmp_path: Path) -> 
             "contract.json",
             "record.json",
             "preds.parquet",
+            enrolment="enrolment.parquet",
             truth="truth.parquet",
             at=naive,
         )
@@ -636,6 +677,7 @@ def test_no_truth_label_canary_reasons_and_claim(tmp_path: Path) -> None:
         "contract.json",
         "record.json",
         "preds.parquet",
+        enrolment="enrolment.parquet",
         truth=None,
         at=_AT_EVAL,
     )
@@ -662,6 +704,7 @@ def test_no_truth_label_canary_reasons_and_claim(tmp_path: Path) -> None:
             "contract.json",
             "record.json",
             "preds.parquet",
+            enrolment="enrolment.parquet",
             truth=None,
             reruns=[("missing_rec.json", "ctrl_preds.parquet")],
             at=_AT_EVAL,
@@ -674,6 +717,7 @@ def test_no_truth_label_canary_reasons_and_claim(tmp_path: Path) -> None:
         "contract.json",
         "record.json",
         "preds.parquet",
+        enrolment="enrolment.parquet",
         truth=None,
         reruns=reruns_rel,
         at=_AT_EVAL,
@@ -701,6 +745,7 @@ def test_compare_refusal_inside_evaluate_keeps_look_without_result(tmp_path: Pat
             "contract.json",
             "record.json",
             "preds.parquet",
+            enrolment="enrolment.parquet",
             truth="truth.parquet",
             at=_AT_EVAL,
         )
@@ -730,6 +775,7 @@ def test_places_outside_workspace_refused_for_every_argument_of_every_step(tmp_p
         "contract.json",
         "record.json",
         "preds.parquet",
+        enrolment="enrolment.parquet",
         truth="truth.parquet",
         at=_AT_EVAL,
     )
@@ -738,6 +784,7 @@ def test_places_outside_workspace_refused_for_every_argument_of_every_step(tmp_p
         "contract.json",
         "record.json",
         "preds.parquet",
+        enrolment="enrolment.parquet",
         truth="truth.parquet",
         out="ok.firebundle",
     )
@@ -764,34 +811,91 @@ def test_places_outside_workspace_refused_for_every_argument_of_every_step(tmp_p
         ("declare.contract", lambda b: declare(session, b, at=_AT_DECLARE)),
         ("check_fit.contract", lambda b: check_fit(session, b, "plan.json")),
         ("check_fit.plan", lambda b: check_fit(session, "contract.json", b)),
-        ("check_run.contract", lambda b: check_run(session, b, "record.json", "preds.parquet")),
-        ("check_run.record", lambda b: check_run(session, "contract.json", b, "preds.parquet")),
-        ("check_run.predictions", lambda b: check_run(session, "contract.json", "record.json", b)),
+        (
+            "check_run.contract",
+            lambda b: check_run(
+                session, b, "record.json", "preds.parquet", enrolment="enrolment.parquet"
+            ),
+        ),
+        (
+            "check_run.record",
+            lambda b: check_run(
+                session, "contract.json", b, "preds.parquet", enrolment="enrolment.parquet"
+            ),
+        ),
+        (
+            "check_run.predictions",
+            lambda b: check_run(
+                session, "contract.json", "record.json", b, enrolment="enrolment.parquet"
+            ),
+        ),
+        (
+            "check_run.enrolment",
+            lambda b: check_run(
+                session, "contract.json", "record.json", "preds.parquet", enrolment=b
+            ),
+        ),
         ("canary.record", lambda b: canary(session, b, "truth.parquet", "new_can")),
         ("canary.truth", lambda b: canary(session, "record.json", b, "new_can")),
         ("canary.out", lambda b: canary(session, "record.json", "truth.parquet", b)),
         (
             "evaluate.contract",
             lambda b: evaluate(
-                session, b, "record.json", "preds.parquet", truth="truth.parquet", at=_AT_EVAL
+                session,
+                b,
+                "record.json",
+                "preds.parquet",
+                enrolment="enrolment.parquet",
+                truth="truth.parquet",
+                at=_AT_EVAL,
             ),
         ),
         (
             "evaluate.record",
             lambda b: evaluate(
-                session, "contract.json", b, "preds.parquet", truth="truth.parquet", at=_AT_EVAL
+                session,
+                "contract.json",
+                b,
+                "preds.parquet",
+                enrolment="enrolment.parquet",
+                truth="truth.parquet",
+                at=_AT_EVAL,
             ),
         ),
         (
             "evaluate.predictions",
             lambda b: evaluate(
-                session, "contract.json", "record.json", b, truth="truth.parquet", at=_AT_EVAL
+                session,
+                "contract.json",
+                "record.json",
+                b,
+                enrolment="enrolment.parquet",
+                truth="truth.parquet",
+                at=_AT_EVAL,
+            ),
+        ),
+        (
+            "evaluate.enrolment",
+            lambda b: evaluate(
+                session,
+                "contract.json",
+                "record.json",
+                "preds.parquet",
+                enrolment=b,
+                truth="truth.parquet",
+                at=_AT_EVAL,
             ),
         ),
         (
             "evaluate.truth",
             lambda b: evaluate(
-                session, "contract.json", "record.json", "preds.parquet", truth=b, at=_AT_EVAL
+                session,
+                "contract.json",
+                "record.json",
+                "preds.parquet",
+                enrolment="enrolment.parquet",
+                truth=b,
+                at=_AT_EVAL,
             ),
         ),
         (
@@ -801,6 +905,7 @@ def test_places_outside_workspace_refused_for_every_argument_of_every_step(tmp_p
                 "contract.json",
                 "record.json",
                 "preds.parquet",
+                enrolment="enrolment.parquet",
                 truth="truth.parquet",
                 reruns=[(b, "r_preds.parquet")],
                 at=_AT_EVAL,
@@ -813,6 +918,7 @@ def test_places_outside_workspace_refused_for_every_argument_of_every_step(tmp_p
                 "contract.json",
                 "record.json",
                 "preds.parquet",
+                enrolment="enrolment.parquet",
                 truth="truth.parquet",
                 reruns=[("r_rec.json", b)],
                 at=_AT_EVAL,
@@ -825,6 +931,7 @@ def test_places_outside_workspace_refused_for_every_argument_of_every_step(tmp_p
                 b,
                 "record.json",
                 "preds.parquet",
+                enrolment="enrolment.parquet",
                 truth="truth.parquet",
                 out="new.firebundle",
             ),
@@ -836,6 +943,7 @@ def test_places_outside_workspace_refused_for_every_argument_of_every_step(tmp_p
                 "contract.json",
                 b,
                 "preds.parquet",
+                enrolment="enrolment.parquet",
                 truth="truth.parquet",
                 out="new.firebundle",
             ),
@@ -847,6 +955,19 @@ def test_places_outside_workspace_refused_for_every_argument_of_every_step(tmp_p
                 "contract.json",
                 "record.json",
                 b,
+                enrolment="enrolment.parquet",
+                truth="truth.parquet",
+                out="new.firebundle",
+            ),
+        ),
+        (
+            "bundle.enrolment",
+            lambda b: bundle(
+                session,
+                "contract.json",
+                "record.json",
+                "preds.parquet",
+                enrolment=b,
                 truth="truth.parquet",
                 out="new.firebundle",
             ),
@@ -858,6 +979,7 @@ def test_places_outside_workspace_refused_for_every_argument_of_every_step(tmp_p
                 "contract.json",
                 "record.json",
                 "preds.parquet",
+                enrolment="enrolment.parquet",
                 truth=b,
                 out="new.firebundle",
             ),
@@ -869,6 +991,7 @@ def test_places_outside_workspace_refused_for_every_argument_of_every_step(tmp_p
                 "contract.json",
                 "record.json",
                 "preds.parquet",
+                enrolment="enrolment.parquet",
                 truth="truth.parquet",
                 reruns=[(b, "r_preds.parquet")],
                 out="new.firebundle",
@@ -881,6 +1004,7 @@ def test_places_outside_workspace_refused_for_every_argument_of_every_step(tmp_p
                 "contract.json",
                 "record.json",
                 "preds.parquet",
+                enrolment="enrolment.parquet",
                 truth="truth.parquet",
                 reruns=[("r_rec.json", b)],
                 out="new.firebundle",
@@ -893,6 +1017,7 @@ def test_places_outside_workspace_refused_for_every_argument_of_every_step(tmp_p
                 "contract.json",
                 "record.json",
                 "preds.parquet",
+                enrolment="enrolment.parquet",
                 truth="truth.parquet",
                 out=b,
             ),
@@ -920,6 +1045,7 @@ def test_places_outside_workspace_refused_for_every_argument_of_every_step(tmp_p
             "contract.json",
             "record.json",
             "preds.parquet",
+            enrolment="enrolment.parquet",
             truth="truth.parquet",
             reruns="bad",  # type: ignore[arg-type]
             at=_AT_EVAL,
@@ -930,6 +1056,7 @@ def test_places_outside_workspace_refused_for_every_argument_of_every_step(tmp_p
             "contract.json",
             "record.json",
             "preds.parquet",
+            enrolment="enrolment.parquet",
             truth="truth.parquet",
             reruns=[("only_one",)],  # type: ignore[list-item]
             at=_AT_EVAL,
@@ -950,6 +1077,7 @@ def test_write_target_refusals_and_wrong_session_kinds(tmp_path: Path) -> None:
         "contract.json",
         "record.json",
         "preds.parquet",
+        enrolment="enrolment.parquet",
         truth="truth.parquet",
         at=_AT_EVAL,
     )
@@ -958,6 +1086,7 @@ def test_write_target_refusals_and_wrong_session_kinds(tmp_path: Path) -> None:
         "contract.json",
         "record.json",
         "preds.parquet",
+        enrolment="enrolment.parquet",
         truth="truth.parquet",
         out="existing.firebundle",
     )
@@ -986,6 +1115,7 @@ def test_write_target_refusals_and_wrong_session_kinds(tmp_path: Path) -> None:
                 "contract.json",
                 "record.json",
                 "preds.parquet",
+                enrolment="enrolment.parquet",
                 truth="truth.parquet",
                 out=bad_bun,
             )
@@ -1014,7 +1144,13 @@ def test_write_target_refusals_and_wrong_session_kinds(tmp_path: Path) -> None:
         with pytest.raises(StepError):
             check_fit(bad_sess, "contract.json", "plan.json")  # type: ignore[arg-type]
         with pytest.raises(StepError):
-            check_run(bad_sess, "contract.json", "record.json", "preds.parquet")  # type: ignore[arg-type]
+            check_run(
+                bad_sess,  # type: ignore[arg-type]
+                "contract.json",
+                "record.json",
+                "preds.parquet",
+                enrolment="enrolment.parquet",
+            )
         with pytest.raises(StepError):
             canary(bad_sess, "record.json", "truth.parquet", "c_out")  # type: ignore[arg-type]
         with pytest.raises(StepError):
@@ -1023,6 +1159,7 @@ def test_write_target_refusals_and_wrong_session_kinds(tmp_path: Path) -> None:
                 "contract.json",
                 "record.json",
                 "preds.parquet",
+                enrolment="enrolment.parquet",
                 truth="truth.parquet",
                 at=_AT_EVAL,
             )
@@ -1032,6 +1169,7 @@ def test_write_target_refusals_and_wrong_session_kinds(tmp_path: Path) -> None:
                 "contract.json",
                 "record.json",
                 "preds.parquet",
+                enrolment="enrolment.parquet",
                 truth="truth.parquet",
                 out="b.firebundle",
             )
@@ -1085,6 +1223,7 @@ def test_no_knobs_policy_files_cards_and_env_ignored(
         "contract.json",
         "record.json",
         "preds.parquet",
+        enrolment="enrolment.parquet",
         truth="truth.parquet",
         at=_AT_EVAL,
     )
@@ -1107,6 +1246,7 @@ def test_replay_report_check_report_foreign_damaged_and_non_zip_bundles(tmp_path
         "contract.json",
         "record.json",
         "preds.parquet",
+        enrolment="enrolment.parquet",
         truth="truth.parquet",
         at=_AT_EVAL,
     )
@@ -1115,6 +1255,7 @@ def test_replay_report_check_report_foreign_damaged_and_non_zip_bundles(tmp_path
         "contract.json",
         "record.json",
         "preds.parquet",
+        enrolment="enrolment.parquet",
         truth="truth.parquet",
         out="valid.firebundle",
     )
@@ -1212,7 +1353,9 @@ def test_shipped_model_card_and_pre_creation_refusals(tmp_path: Path) -> None:
         CheckStatus.PASS,
         CheckStatus.PASS,
     )
-    run_out = check_run(session, "contract.json", "fcn_rec.json", "preds.parquet")
+    run_out = check_run(
+        session, "contract.json", "fcn_rec.json", "preds.parquet", enrolment="enrolment.parquet"
+    )
     # fourcastnet3 card has weights.sha256=None -> fit.model is NOT_RUN; fit.licence is PASS
     assert run_out.checks[0].status == CheckStatus.NOT_RUN
     assert run_out.checks[1].status == CheckStatus.PASS
@@ -1229,6 +1372,7 @@ def test_shipped_model_card_and_pre_creation_refusals(tmp_path: Path) -> None:
         "contract.json",
         "record.json",
         "preds.parquet",
+        enrolment="enrolment.parquet",
         truth="truth.parquet",
         at=_AT_EVAL,
     )
@@ -1238,6 +1382,7 @@ def test_shipped_model_card_and_pre_creation_refusals(tmp_path: Path) -> None:
             "contract.json",
             "record.json",
             "preds.parquet",
+            enrolment="enrolment.parquet",
             truth="truth.parquet",
             out="bad_flag.firebundle",
             include_truth="yes",  # type: ignore[arg-type]
@@ -1258,6 +1403,7 @@ def test_stage5c_why_1_and_2_record_changed_after_scoring_and_hand_crafted_bundl
         "contract.json",
         "record.json",
         "preds.parquet",
+        enrolment="enrolment.parquet",
         truth="truth.parquet",
         at=_AT_EVAL,
     )
@@ -1266,6 +1412,7 @@ def test_stage5c_why_1_and_2_record_changed_after_scoring_and_hand_crafted_bundl
         "contract.json",
         "record.json",
         "preds.parquet",
+        enrolment="enrolment.parquet",
         truth="truth.parquet",
         out="clean.firebundle",
     )
@@ -1289,6 +1436,7 @@ def test_stage5c_why_1_and_2_record_changed_after_scoring_and_hand_crafted_bundl
                 "contract.json",
                 rec_name,
                 "preds.parquet",
+                enrolment="enrolment.parquet",
                 truth="truth.parquet",
                 out=f"refused_{label}.firebundle",
             )
@@ -1335,6 +1483,7 @@ def test_stage5c_why_3_failed_evaluation_put_right_is_exploratory(tmp_path: Path
         "contract.json",
         "bad_record.json",
         "preds.parquet",
+        enrolment="enrolment.parquet",
         truth="truth.parquet",
         at=_AT_EVAL,
     )
@@ -1347,6 +1496,7 @@ def test_stage5c_why_3_failed_evaluation_put_right_is_exploratory(tmp_path: Path
         "contract.json",
         "record.json",
         "preds.parquet",
+        enrolment="enrolment.parquet",
         truth="truth.parquet",
         at=_AT_EVAL_2,
     )
@@ -1372,6 +1522,7 @@ def test_stage5c_why_4_replaced_forecast_is_exploratory_and_unchanged_is_confirm
         "contract.json",
         "record.json",
         "preds.parquet",
+        enrolment="enrolment.parquet",
         truth=None,
         at=_AT_EVAL,
     )
@@ -1399,6 +1550,7 @@ def test_stage5c_why_4_replaced_forecast_is_exploratory_and_unchanged_is_confirm
         "contract.json",
         "record.json",
         "preds.parquet",
+        enrolment="enrolment.parquet",
         truth="truth.parquet",
         at=_AT_EVAL_2,
     )
@@ -1416,6 +1568,7 @@ def test_stage5c_why_4_replaced_forecast_is_exploratory_and_unchanged_is_confirm
         "contract.json",
         "record.json",
         "preds.parquet",
+        enrolment="enrolment.parquet",
         truth=None,
         at=_AT_EVAL,
     )
@@ -1424,6 +1577,7 @@ def test_stage5c_why_4_replaced_forecast_is_exploratory_and_unchanged_is_confirm
         "contract.json",
         "record.json",
         "preds.parquet",
+        enrolment="enrolment.parquet",
         truth="truth.parquet",
         at=_AT_EVAL_2,
     )
@@ -1464,6 +1618,7 @@ def test_stage5c_why_5_synthetic_forecast_without_truth_carries_synthetic_stamp(
         "contract.json",
         "record.json",
         "preds.parquet",
+        enrolment="enrolment.parquet",
         truth=None,
         at=_AT_EVAL,
     )
@@ -1477,6 +1632,7 @@ def test_stage5c_why_5_synthetic_forecast_without_truth_carries_synthetic_stamp(
         "contract.json",
         "record.json",
         "preds.parquet",
+        enrolment="enrolment.parquet",
         truth=None,
         out="syn_forecast.firebundle",
     )
@@ -1497,6 +1653,7 @@ def test_owed_stage5a_reruns_and_bundles_refuse_single_text_or_mapping(tmp_path:
         "contract.json",
         "record.json",
         "preds.parquet",
+        enrolment="enrolment.parquet",
         truth="truth.parquet",
         at=_AT_EVAL,
     )
@@ -1505,6 +1662,7 @@ def test_owed_stage5a_reruns_and_bundles_refuse_single_text_or_mapping(tmp_path:
         "contract.json",
         "record.json",
         "preds.parquet",
+        enrolment="enrolment.parquet",
         truth="truth.parquet",
         out="ok.firebundle",
     )
@@ -1518,6 +1676,7 @@ def test_owed_stage5a_reruns_and_bundles_refuse_single_text_or_mapping(tmp_path:
                 "contract.json",
                 "record.json",
                 "preds.parquet",
+                enrolment="enrolment.parquet",
                 truth="truth.parquet",
                 reruns=bad_reruns,  # type: ignore[arg-type]
                 at=_AT_EVAL_2,
@@ -1528,6 +1687,7 @@ def test_owed_stage5a_reruns_and_bundles_refuse_single_text_or_mapping(tmp_path:
                 "contract.json",
                 "record.json",
                 "preds.parquet",
+                enrolment="enrolment.parquet",
                 truth="truth.parquet",
                 reruns=bad_reruns,  # type: ignore[arg-type]
                 out="should_not_exist.firebundle",
@@ -1536,3 +1696,241 @@ def test_owed_stage5a_reruns_and_bundles_refuse_single_text_or_mapping(tmp_path:
     with pytest.raises(StepError):
         check_report(session, "note.md", "ok.firebundle")  # type: ignore[arg-type]
     assert _snapshot_tree(ws_dir) == snap
+
+
+def test_stage5d_dropping_or_adding_unit_is_invalid_evaluation(tmp_path: Path) -> None:
+    """R1: Dropping a hard unit or adding an unenrolled unit yields INVALID_EVALUATION via steps."""
+    ws_dir = tmp_path / "ws_pop"
+    study = _build_study_files(ws_dir, fitted=False)
+    unit_ids: list[str] = study["unit_ids"]
+    cluster_ids: list[str] = study["cluster_ids"]
+
+    # Make every second unit (j=1) a hard unit where cand is terrible, so whole study is INFERIOR
+    truth_vals = [10.0] * len(unit_ids)
+    cand_vals = [10.1 if idx % 2 == 0 else 15.0 + 0.1 * idx for idx in range(len(unit_ids))]
+    base_vals = [11.0 if idx % 2 == 0 else 10.5 for idx in range(len(unit_ids))]
+    full_preds = make_predictions(
+        {
+            "unit_id": unit_ids + unit_ids,
+            "cluster_id": cluster_ids + cluster_ids,
+            "arm": ["cand"] * len(unit_ids) + ["base"] * len(unit_ids),
+            "valid_at": [_VALID] * (2 * len(unit_ids)),
+            "issued_at": [_ISSUED] * (2 * len(unit_ids)),
+            "prediction": cand_vals + base_vals,
+        },
+        units="pct",
+        synthetic=False,
+        run_id=study["record"].run_id,
+    )
+    full_truth = make_truth(
+        {"unit_id": unit_ids, "cluster_id": cluster_ids, "truth": truth_vals},
+        units="pct",
+        synthetic=False,
+        label_version="lbl_v1",
+    )
+    write_predictions(full_preds, ws_dir / "preds.parquet")
+    write_truth(full_truth, ws_dir / "truth.parquet")
+
+    session = Session(workspace=open_workspace(ws_dir), policy=default_policy())
+    declare(session, "contract.json", at=_AT_DECLARE)
+    out_whole = evaluate(
+        session,
+        "contract.json",
+        "record.json",
+        "preds.parquet",
+        enrolment="enrolment.parquet",
+        truth="truth.parquet",
+        at=_AT_EVAL,
+    )
+    assert out_whole.claim is not None
+    assert out_whole.claim.verdict == Verdict.INFERIOR
+
+    # Drop one hard unit (u:0_1) from both predictions and truth -> INVALID_EVALUATION
+    keep = [i for i, uid in enumerate(unit_ids) if uid != "u:0_1"]
+    u_drop = [unit_ids[i] for i in keep]
+    c_drop = [cluster_ids[i] for i in keep]
+    preds_drop = make_predictions(
+        {
+            "unit_id": u_drop + u_drop,
+            "cluster_id": c_drop + c_drop,
+            "arm": ["cand"] * len(u_drop) + ["base"] * len(u_drop),
+            "valid_at": [_VALID] * (2 * len(u_drop)),
+            "issued_at": [_ISSUED] * (2 * len(u_drop)),
+            "prediction": [cand_vals[i] for i in keep] + [base_vals[i] for i in keep],
+        },
+        units="pct",
+        synthetic=False,
+        run_id=study["record"].run_id,
+    )
+    truth_drop = make_truth(
+        {"unit_id": u_drop, "cluster_id": c_drop, "truth": [truth_vals[i] for i in keep]},
+        units="pct",
+        synthetic=False,
+        label_version="lbl_v1",
+    )
+    write_predictions(preds_drop, ws_dir / "preds_drop.parquet")
+    write_truth(truth_drop, ws_dir / "truth_drop.parquet")
+    out_drop = evaluate(
+        session,
+        "contract.json",
+        "record.json",
+        "preds_drop.parquet",
+        enrolment="enrolment.parquet",
+        truth="truth_drop.parquet",
+        at=_AT_EVAL_2,
+    )
+    assert out_drop.claim is not None
+    assert out_drop.claim.verdict == Verdict.INVALID_EVALUATION
+    assert out_drop.claim.effect is None
+    pop_drop = next(c for c in out_drop.checks if c.check == "population.complete")
+    assert pop_drop.status == CheckStatus.FAIL and "u:0_1" in pop_drop.reason
+
+    # Drop all hard units (leaving only easy units where cand wins) -> still INVALID_EVALUATION
+    easy = [i for i in range(len(unit_ids)) if i % 2 == 0]
+    u_easy = [unit_ids[i] for i in easy]
+    c_easy = [cluster_ids[i] for i in easy]
+    preds_easy = make_predictions(
+        {
+            "unit_id": u_easy + u_easy,
+            "cluster_id": c_easy + c_easy,
+            "arm": ["cand"] * len(u_easy) + ["base"] * len(u_easy),
+            "valid_at": [_VALID] * (2 * len(u_easy)),
+            "issued_at": [_ISSUED] * (2 * len(u_easy)),
+            "prediction": [cand_vals[i] for i in easy] + [base_vals[i] for i in easy],
+        },
+        units="pct",
+        synthetic=False,
+        run_id=study["record"].run_id,
+    )
+    truth_easy = make_truth(
+        {"unit_id": u_easy, "cluster_id": c_easy, "truth": [truth_vals[i] for i in easy]},
+        units="pct",
+        synthetic=False,
+        label_version="lbl_v1",
+    )
+    write_predictions(preds_easy, ws_dir / "preds_easy.parquet")
+    write_truth(truth_easy, ws_dir / "truth_easy.parquet")
+    out_easy = evaluate(
+        session,
+        "contract.json",
+        "record.json",
+        "preds_easy.parquet",
+        enrolment="enrolment.parquet",
+        truth="truth_easy.parquet",
+        at=_AT_EVAL_2,
+    )
+    assert out_easy.claim is not None
+    assert out_easy.claim.verdict == Verdict.INVALID_EVALUATION
+
+    # Add one unenrolled unit to both predictions and truth -> INVALID_EVALUATION
+    u_add = unit_ids + ["u:0_extra"]
+    c_add = cluster_ids + ["fire:c00"]
+    preds_add = make_predictions(
+        {
+            "unit_id": u_add + u_add,
+            "cluster_id": c_add + c_add,
+            "arm": ["cand"] * len(u_add) + ["base"] * len(u_add),
+            "valid_at": [_VALID] * (2 * len(u_add)),
+            "issued_at": [_ISSUED] * (2 * len(u_add)),
+            "prediction": cand_vals + [10.0] + base_vals + [11.0],
+        },
+        units="pct",
+        synthetic=False,
+        run_id=study["record"].run_id,
+    )
+    truth_add = make_truth(
+        {"unit_id": u_add, "cluster_id": c_add, "truth": truth_vals + [10.0]},
+        units="pct",
+        synthetic=False,
+        label_version="lbl_v1",
+    )
+    write_predictions(preds_add, ws_dir / "preds_add.parquet")
+    write_truth(truth_add, ws_dir / "truth_add.parquet")
+    out_add = evaluate(
+        session,
+        "contract.json",
+        "record.json",
+        "preds_add.parquet",
+        enrolment="enrolment.parquet",
+        truth="truth_add.parquet",
+        at=_AT_EVAL_2,
+    )
+    assert out_add.claim is not None
+    assert out_add.claim.verdict == Verdict.INVALID_EVALUATION
+    pop_add = next(c for c in out_add.checks if c.check == "population.complete")
+    assert pop_add.status == CheckStatus.FAIL and "u:0_extra" in pop_add.reason
+
+
+def test_stage5d_late_arm_or_wrong_valid_time_is_invalid_evaluation(tmp_path: Path) -> None:
+    """R3: Arm issued at valid_at past decide_by or answering a day late is INVALID_EVALUATION."""
+    from datetime import timedelta
+
+    ws_dir = tmp_path / "ws_time"
+    study = _build_study_files(ws_dir, fitted=False)
+    unit_ids: list[str] = study["unit_ids"]
+    cluster_ids: list[str] = study["cluster_ids"]
+    cand_preds: list[float] = study["cand_preds"]
+    base_preds: list[float] = study["base_preds"]
+    session = Session(workspace=open_workspace(ws_dir), policy=default_policy())
+    declare(session, "contract.json", at=_AT_DECLARE)
+
+    # Case 1: decide_by is _ISSUED (6 hours before _VALID); baseline issued at decide_by,
+    # candidate issued at _VALID (6 hours after decide_by) -> INVALID_EVALUATION
+    preds_late = make_predictions(
+        {
+            "unit_id": unit_ids + unit_ids,
+            "cluster_id": cluster_ids + cluster_ids,
+            "arm": ["cand"] * len(unit_ids) + ["base"] * len(unit_ids),
+            "valid_at": [_VALID] * (2 * len(unit_ids)),
+            "issued_at": [_VALID] * len(unit_ids) + [_ISSUED] * len(unit_ids),
+            "prediction": cand_preds + base_preds,
+        },
+        units="pct",
+        synthetic=False,
+        run_id=study["record"].run_id,
+    )
+    write_predictions(preds_late, ws_dir / "preds_late.parquet")
+    out_late = evaluate(
+        session,
+        "contract.json",
+        "record.json",
+        "preds_late.parquet",
+        enrolment="enrolment.parquet",
+        truth="truth.parquet",
+        at=_AT_EVAL,
+    )
+    assert out_late.claim is not None
+    assert out_late.claim.verdict == Verdict.INVALID_EVALUATION
+    assert out_late.claim.effect is None
+    chk_late = next(c for c in out_late.checks if c.check == "time.per_unit")
+    assert chk_late.status == CheckStatus.FAIL
+
+    # Case 2: candidate arm answers for valid_at one day later than enrolment -> INVALID_EVALUATION
+    preds_day_late = make_predictions(
+        {
+            "unit_id": unit_ids + unit_ids,
+            "cluster_id": cluster_ids + cluster_ids,
+            "arm": ["cand"] * len(unit_ids) + ["base"] * len(unit_ids),
+            "valid_at": [_VALID + timedelta(days=1)] * len(unit_ids) + [_VALID] * len(unit_ids),
+            "issued_at": [_ISSUED] * (2 * len(unit_ids)),
+            "prediction": cand_preds + base_preds,
+        },
+        units="pct",
+        synthetic=False,
+        run_id=study["record"].run_id,
+    )
+    write_predictions(preds_day_late, ws_dir / "preds_day_late.parquet")
+    out_day = evaluate(
+        session,
+        "contract.json",
+        "record.json",
+        "preds_day_late.parquet",
+        enrolment="enrolment.parquet",
+        truth="truth.parquet",
+        at=_AT_EVAL_2,
+    )
+    assert out_day.claim is not None
+    assert out_day.claim.verdict == Verdict.INVALID_EVALUATION
+    assert out_day.claim.effect is None
+    chk_day = next(c for c in out_day.checks if c.check == "time.per_unit")
+    assert chk_day.status == CheckStatus.FAIL

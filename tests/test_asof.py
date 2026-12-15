@@ -46,7 +46,7 @@ def _contract(mode: TimingMode = TimingMode.FORECAST) -> Contract:
         decision=Decision(rule=Rule.DIRECTIONAL, minimum_meaningful_effect=0.1),
         inference=Inference(alpha=0.05, family_size=1, min_clusters=6),
         timing=Timing(mode=mode),
-        split=Split(kind=SplitKind.HOLDOUT, scored_clusters_digest=HEX_A),
+        split=Split(kind=SplitKind.HOLDOUT, scored_clusters_digest=HEX_A, enrolment_digest=HEX_B),
         status=Status.EXPLORATORY,
     )
 
@@ -464,4 +464,57 @@ def test_forecast_fold_labels_until_boundaries_not_run_and_precedence() -> None:
     # Unfitted run passes as before
     assert check_asof(ctr, preds, _record((ok_inp,), fitted=False), sources).status == (
         CheckStatus.PASS
+    )
+
+
+def test_forecast_rule_5_data_from_boundary_and_ordering() -> None:
+    """R3: rule 5 fails if data_from exceeds earliest issued_at + offset and passes on equality."""
+    ctr = _contract(TimingMode.FORECAST)
+    earliest_issue = datetime(2024, 7, 2, 6, 0, tzinfo=UTC)
+    latest_issue = datetime(2024, 7, 3, 6, 0, tzinfo=UTC)
+    preds = _preds(with_issued=True, issued_times=[earliest_issue, latest_issue])
+    sources = {"gfs": _source("gfs", delay_hours=5.25)}
+    exact_needed = earliest_issue + timedelta(hours=-6.0)
+    data_to_ok = latest_issue + timedelta(hours=-6.0)
+
+    # Exact boundary: data_from == earliest_issued + latest_offset_hours -> PASS
+    exact_inp = InputUse(
+        source="gfs",
+        data_from=exact_needed,
+        data_to=data_to_ok,
+        latest_offset_hours=-6.0,
+        digest=HEX_B,
+    )
+    assert check_asof(ctr, preds, _record((exact_inp,)), sources).status == CheckStatus.PASS
+
+    # 1 microsecond later -> FAIL naming source
+    late_start = InputUse(
+        source="gfs",
+        data_from=exact_needed + timedelta(microseconds=1),
+        data_to=data_to_ok,
+        latest_offset_hours=-6.0,
+        digest=HEX_B,
+    )
+    res_late = check_asof(ctr, preds, _record((late_start,)), sources)
+    assert res_late.check == "time.asof"
+    assert res_late.status == CheckStatus.FAIL
+    assert "gfs" in res_late.reason
+
+    # Evaluated after rules 1 to 4 and listed with them in the reason
+    fold_late = Fold(
+        scored=("fire:1", "fire:2"),
+        fitted_on=("fire:train",),
+        labels_until=earliest_issue + timedelta(seconds=1),
+    )
+    res_both = check_asof(
+        ctr, preds, _record((late_start,), fitted=True, folds=(fold_late,)), sources
+    )
+    assert res_both.status == CheckStatus.FAIL
+    assert "fire:1" in res_both.reason and "gfs" in res_both.reason
+    assert res_both.reason.index("fire:1") < res_both.reason.index("gfs")
+
+    # Hindcast ignores rule 5 and stays NOT_APPLICABLE
+    assert (
+        check_asof(_contract(TimingMode.HINDCAST), preds, _record((late_start,)), sources).status
+        == CheckStatus.NOT_APPLICABLE
     )

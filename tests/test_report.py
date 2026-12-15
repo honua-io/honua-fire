@@ -41,6 +41,7 @@ from honua_fire.contract import (
     cluster_digest,
     sha256_hex,
 )
+from honua_fire.enrolment import make_enrolment, write_enrolment
 from honua_fire.policy import default_policy
 from honua_fire.predictions import make_predictions, make_truth, write_predictions, write_truth
 from honua_fire.report import (
@@ -71,31 +72,15 @@ def _write_json(path: Path, doc: dict[str, Any]) -> None:
 
 
 def _write_study_inputs(
-    ws_dir: Path, verdict_kind: str
+    ws_dir: Path, verdict_kind: str, *, clusters: list[str] | None = None
 ) -> tuple[Contract, RunRecord, list[str], list[str], list[float], list[float]]:
-    clusters = [f"fire:c{i:02d}" for i in range(6)]
+    clusters = clusters or [f"fire:c{i:02d}" for i in range(6)]
     decision = (
         Decision(rule=Rule.EQUIVALENCE, equivalence_margin=0.5)
         if verdict_kind == "equiv"
         else Decision(rule=Rule.DIRECTIONAL, minimum_meaningful_effect=0.2)
     )
     min_clusters = 8 if verdict_kind == "insufficient" else 6
-    contract = Contract(
-        schema_version="honua.fire.contract.v2",
-        contract_id=f"c_{verdict_kind}",
-        study_id="study_report",
-        question=f"Does cand beat base on 10-hour fuel moisture ({verdict_kind})?",
-        unit=Entity(namespace="u", description="station hour"),
-        cluster=Entity(namespace="fire", description="wildfire episode"),
-        arms=Arms(candidate="cand", baseline="base"),
-        metric=MetricSpec(name=Metric.MAE, units="pct"),
-        decision=decision,
-        inference=Inference(alpha=0.05, family_size=1, min_clusters=min_clusters),
-        timing=Timing(mode=TimingMode.FORECAST),
-        split=Split(kind=SplitKind.HOLDOUT, scored_clusters_digest=cluster_digest(clusters)),
-        status=Status.CONFIRMATORY,
-    )
-    _write_json(ws_dir / "contract.json", contract.model_dump(mode="json"))
 
     unit_ids: list[str] = []
     cluster_ids: list[str] = []
@@ -118,6 +103,37 @@ def _write_study_inputs(
                 cand_err, base_err = 0.5, 0.5 + (0.6 if i % 2 == 0 else -0.5)
             cand_preds.append(t_val + cand_err)
             base_preds.append(t_val + base_err)
+
+    enrolment = make_enrolment(
+        {
+            "unit_id": unit_ids,
+            "cluster_id": cluster_ids,
+            "valid_at": [_VALID] * len(unit_ids),
+            "decide_by": [_ISSUED] * len(unit_ids),
+        }
+    )
+    write_enrolment(enrolment, ws_dir / "enrolment.parquet")
+
+    contract = Contract(
+        schema_version="honua.fire.contract.v3",
+        contract_id=f"c_{verdict_kind}",
+        study_id="study_report",
+        question=f"Does cand beat base on 10-hour fuel moisture ({verdict_kind})?",
+        unit=Entity(namespace="u", description="station hour"),
+        cluster=Entity(namespace="fire", description="wildfire episode"),
+        arms=Arms(candidate="cand", baseline="base"),
+        metric=MetricSpec(name=Metric.MAE, units="pct"),
+        decision=decision,
+        inference=Inference(alpha=0.05, family_size=1, min_clusters=min_clusters),
+        timing=Timing(mode=TimingMode.FORECAST),
+        split=Split(
+            kind=SplitKind.HOLDOUT,
+            scored_clusters_digest=cluster_digest(clusters),
+            enrolment_digest=enrolment.digest(),
+        ),
+        status=Status.CONFIRMATORY,
+    )
+    _write_json(ws_dir / "contract.json", contract.model_dump(mode="json"))
 
     preds = make_predictions(
         {
@@ -194,6 +210,7 @@ def _build_study_bundle(
     *,
     verdict_kind: str,
     include_truth: bool = True,
+    clusters: list[str] | None = None,
 ) -> tuple[Path, Claim, Receipt]:
     """Build a study on disk, run evaluate+bundle+replay, and return (path, claim, receipt)."""
     ws_dir.mkdir(parents=True, exist_ok=True)
@@ -203,7 +220,7 @@ def _build_study_bundle(
         policy = policy.model_copy(update={"licences_allowed": ("mit",)})
     session = Session(workspace=ws, policy=policy)
     _, record, unit_ids, cluster_ids, cand_preds, base_preds = _write_study_inputs(
-        ws_dir, verdict_kind
+        ws_dir, verdict_kind, clusters=clusters
     )
 
     declare(session, "contract.json", at=_AT)
@@ -259,6 +276,7 @@ def _build_study_bundle(
         "contract.json",
         "record.json",
         "preds.parquet",
+        enrolment="enrolment.parquet",
         truth=truth_arg,
         reruns=reruns,
         at=_AT,
@@ -270,6 +288,7 @@ def _build_study_bundle(
         "contract.json",
         "record.json",
         "preds.parquet",
+        enrolment="enrolment.parquet",
         truth=truth_arg,
         reruns=reruns,
         out=bundle_name,
@@ -304,7 +323,7 @@ def _make_sample_claim(
     """Build a valid Claim with controlled numeric fields for check_numbers tests."""
     clusters = [f"fire:c{i:02d}" for i in range(n_clusters)]
     contract = Contract(
-        schema_version="honua.fire.contract.v2",
+        schema_version="honua.fire.contract.v3",
         contract_id=contract_id,
         study_id=study_id,
         question=question,
@@ -315,7 +334,11 @@ def _make_sample_claim(
         decision=Decision(rule=Rule.DIRECTIONAL, minimum_meaningful_effect=bar),
         inference=Inference(alpha=alpha, family_size=1, min_clusters=6),
         timing=Timing(mode=TimingMode.FORECAST),
-        split=Split(kind=SplitKind.HOLDOUT, scored_clusters_digest=cluster_digest(clusters)),
+        split=Split(
+            kind=SplitKind.HOLDOUT,
+            scored_clusters_digest=cluster_digest(clusters),
+            enrolment_digest=_HEX_C,
+        ),
         status=Status.CONFIRMATORY,
     )
     unit_ids = [f"u:{i}" for i in range(n_clusters)]
@@ -347,9 +370,11 @@ def _make_sample_claim(
         CheckResult(check="fit.model", status=CheckStatus.PASS, reason=check_reason),
         CheckResult(check="fit.licence", status=CheckStatus.PASS),
         CheckResult(check="time.asof", status=CheckStatus.PASS),
+        CheckResult(check="time.per_unit", status=CheckStatus.PASS),
         CheckResult(check="split.clusters_disjoint", status=CheckStatus.PASS),
         CheckResult(check="split.label_canary", status=CheckStatus.PASS),
         CheckResult(check="inputs.present", status=CheckStatus.PASS),
+        CheckResult(check="population.complete", status=CheckStatus.PASS),
         CheckResult(check="ledger.recorded", status=CheckStatus.PASS),
     )
     base_claim = build_claim(
@@ -910,3 +935,17 @@ def test_check_numbers_huge_negative_exponent_and_exact_half_unit_boundary() -> 
         Finding(line=1, text="0.50"),
         Finding(line=1, text="+0.50"),
     )
+
+
+def test_check_numbers_worst_cluster_id_with_number_is_backed(tmp_path: Path) -> None:
+    """R13: a report whose worst_cluster id contains a number yields no check_numbers finding."""
+    numeric_clusters = [f"fire:{847 + i}" for i in range(6)]
+    _, claim, receipt = _build_study_bundle(
+        tmp_path / "ws_num_cluster", verdict_kind="superior", clusters=numeric_clusters
+    )
+    assert claim.worst_cluster == "fire:847"
+    report_text = render_report(claim, receipt)
+    assert "fire:847" in report_text
+    assert check_numbers(report_text, [claim]) == ()
+    assert check_numbers("Worst episode was 847.", [claim]) == ()
+    assert check_numbers("Unrelated episode 848.", [claim]) == (Finding(line=1, text="848"),)

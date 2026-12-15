@@ -98,7 +98,7 @@ def _make_contract(
 ) -> Contract:
     c_digest = _indep_sha256(_indep_json(sorted(set(clusters))))
     return Contract(
-        schema_version="honua.fire.contract.v2",
+        schema_version="honua.fire.contract.v3",
         contract_id=contract_id,
         study_id="study-1",
         question=question,
@@ -109,7 +109,11 @@ def _make_contract(
         decision=Decision(rule=Rule.DIRECTIONAL, minimum_meaningful_effect=0.0),
         inference=Inference(alpha=0.05, family_size=1, min_clusters=6),
         timing=Timing(mode=timing),
-        split=Split(kind=SplitKind.HOLDOUT, scored_clusters_digest=c_digest),
+        split=Split(
+            kind=SplitKind.HOLDOUT,
+            scored_clusters_digest=c_digest,
+            enrolment_digest="e" * 64,
+        ),
         status=Status.CONFIRMATORY,
         supersedes=supersedes,
     )

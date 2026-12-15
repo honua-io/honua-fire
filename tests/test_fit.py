@@ -60,7 +60,7 @@ def _contract(*, in_sample_ok: bool = False) -> Contract:
         decision=Decision(rule=Rule.DIRECTIONAL, minimum_meaningful_effect=0.1),
         inference=Inference(alpha=0.05, family_size=1, min_clusters=6),
         timing=Timing(mode=TimingMode.FORECAST),
-        split=Split(kind=SplitKind.HOLDOUT, scored_clusters_digest=HEX_A),
+        split=Split(kind=SplitKind.HOLDOUT, scored_clusters_digest=HEX_A, enrolment_digest=HEX_B),
         status=Status.EXPLORATORY,
         in_sample_ok=in_sample_ok,
     )

@@ -58,7 +58,11 @@ def _contract(split_kind: SplitKind, clusters: list[str]) -> Contract:
         decision=Decision(rule=Rule.DIRECTIONAL, minimum_meaningful_effect=0.1),
         inference=Inference(alpha=0.05, family_size=1, min_clusters=6),
         timing=Timing(mode=TimingMode.HINDCAST),
-        split=Split(kind=split_kind, scored_clusters_digest=cluster_digest(clusters)),
+        split=Split(
+            kind=split_kind,
+            scored_clusters_digest=cluster_digest(clusters),
+            enrolment_digest=HEX_B,
+        ),
         status=Status.EXPLORATORY,
     )
 

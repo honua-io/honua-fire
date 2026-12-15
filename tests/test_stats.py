@@ -72,7 +72,11 @@ def _contract_for(
         decision=Decision(rule=Rule.DIRECTIONAL, minimum_meaningful_effect=0.0),
         inference=Inference(alpha=0.05, family_size=1, min_clusters=min_clusters),
         timing=Timing(mode=TimingMode.HINDCAST),
-        split=Split(kind=SplitKind.HOLDOUT, scored_clusters_digest=cluster_digest(cluster_ids)),
+        split=Split(
+            kind=SplitKind.HOLDOUT,
+            scored_clusters_digest=cluster_digest(cluster_ids),
+            enrolment_digest="e" * 64,
+        ),
     )
 
 
@@ -446,7 +450,7 @@ def test_compare_zero_and_one_defined_clusters() -> None:
 
 def test_public_constants_and_default_bootstrap_replay() -> None:
     """R5: all stage 2 public constants and default bootstrap match literal docs/API.md values."""
-    assert SCHEMA_VERSION == "honua.fire.contract.v2"
+    assert SCHEMA_VERSION == "honua.fire.contract.v3"
     assert DEFAULT_ALPHA == 0.05
     assert EXEMPTABLE_CHECKS == ("split.label_canary",)
     assert PREDICTIONS_SCHEMA == "honua.fire.predictions.v1"
@@ -461,9 +465,11 @@ def test_public_constants_and_default_bootstrap_replay() -> None:
         "fit.model",
         "fit.licence",
         "time.asof",
+        "time.per_unit",
         "split.clusters_disjoint",
         "split.label_canary",
         "inputs.present",
+        "population.complete",
         "ledger.recorded",
     )
 

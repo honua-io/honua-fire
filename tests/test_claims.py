@@ -71,7 +71,9 @@ def _make_contract(
             undefined_clusters_allowed=undefined_allowed,
         ),
         timing=Timing(mode=timing),
-        split=Split(kind=SplitKind.HOLDOUT, scored_clusters_digest=DIGEST_A),
+        split=Split(
+            kind=SplitKind.HOLDOUT, scored_clusters_digest=DIGEST_A, enrolment_digest=DIGEST_A
+        ),
         exempt=exempt,
         status=status,
         synthetic=synthetic,
@@ -515,3 +517,31 @@ def test_build_claim_synthetic_parameter_stamps_without_truth_and_preserves_defa
                 truth_available=False,
                 synthetic=bad,  # type: ignore[arg-type]
             )
+
+
+@pytest.mark.parametrize("new_check", ("time.per_unit", "population.complete"))
+def test_stage5d_missing_or_failed_new_required_checks(new_check: str) -> None:
+    """R6: omitting or failing time.per_unit or population.complete yields expected verdicts."""
+    contract = _make_contract(status=Status.CONFIRMATORY)
+    comp = _make_comparison(contract)
+    exp = Exposure(declared_before_look=True)
+
+    # Missing the check -> INSUFFICIENT_EVIDENCE naming the check
+    without_one = [c for c in _all_pass() if c.check != new_check]
+    claim_missing = build_claim(contract, without_one, comp, exp, run_id="run-5d-miss")
+    assert claim_missing.verdict == Verdict.INSUFFICIENT_EVIDENCE
+    assert any(new_check in r for r in claim_missing.reasons)
+    assert claim_missing.effect is None and claim_missing.interval_low is None
+
+    # Failing the check -> INVALID_EVALUATION naming the check
+    failed_one = _all_pass(
+        **{
+            new_check: CheckResult(
+                check=new_check, status=CheckStatus.FAIL, reason=f"{new_check} failed in test"
+            )
+        }
+    )
+    claim_failed = build_claim(contract, failed_one, comp, exp, run_id="run-5d-fail")
+    assert claim_failed.verdict == Verdict.INVALID_EVALUATION
+    assert any(new_check in r for r in claim_failed.reasons)
+    assert claim_failed.effect is None and claim_failed.interval_low is None
