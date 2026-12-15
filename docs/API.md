@@ -1,7 +1,7 @@
-# honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b, 4c, 5a and 5c
+# honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b, 4c, 5a, 5c and 5d
 
 Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build.
-Version 9. Text marked **(v9)** is new or changed since version 8; **(v8)** to **(v2)** mark what those versions brought. The last eight sections list every change.
+Version 10. Text marked **(v10)** is new or changed since version 9; **(v9)** to **(v2)** mark what those versions brought. The last nine sections list every change.
 
 It lists every public name of the modules built so far. Each module sets `__all__` to exactly the names listed for it.
 `tests/standard/test_api.py` checks this, and the values of the public constants. Everything else starts with an underscore.
@@ -17,7 +17,7 @@ Common rules:
 ## contract.py (rule R1)
 
 ```python
-SCHEMA_VERSION = "honua.fire.contract.v2"
+SCHEMA_VERSION = "honua.fire.contract.v3"      # (v10)
 DEFAULT_ALPHA = 0.05
 EXEMPTABLE_CHECKS = ("split.label_canary",)
 
@@ -33,11 +33,11 @@ class MetricSpec(BaseModel): name: Metric; units: str
 class Decision(BaseModel):   rule: Rule; minimum_meaningful_effect: float | None = None; equivalence_margin: float | None = None
 class Inference(BaseModel):  alpha: float = DEFAULT_ALPHA; family_size: int = 1; min_clusters: int; undefined_clusters_allowed: int = 0
 class Timing(BaseModel):     mode: TimingMode
-class Split(BaseModel):      kind: SplitKind; scored_clusters_digest: str
+class Split(BaseModel):      kind: SplitKind; scored_clusters_digest: str; enrolment_digest: str      # (v10)
 class Exemption(BaseModel):  check: str; reason: str
 
 class Contract(BaseModel):
-    schema_version: Literal["honua.fire.contract.v2"]
+    schema_version: Literal["honua.fire.contract.v3"]
     contract_id: str; study_id: str; question: str
     unit: Entity; cluster: Entity; arms: Arms; metric: MetricSpec
     decision: Decision; inference: Inference; timing: Timing; split: Split
@@ -79,7 +79,9 @@ A contract is refused when:
 6. The rule is `equivalence` and `equivalence_margin` is missing, not above zero or not finite, or `minimum_meaningful_effect` is given.
 7. An exemption names a check outside `EXEMPTABLE_CHECKS`, has an empty reason, or repeats a check.
 8. `status` is `confirmatory` and there is an exemption.
-9. `scored_clusters_digest` or a given `supersedes` is not 64 lower-case hex characters.
+9. `scored_clusters_digest`, **(v10)** `enrolment_digest` or a given `supersedes` is not 64 lower-case hex characters.
+
+**(v10)** `enrolment_digest` is the digest of the study's enrolment (enrolment.py): the list of units that will be scored, each with the time its prediction is for and the time by which its forecast must be issued. It is part of the contract, so it is frozen with the question. A contract of the earlier schema `honua.fire.contract.v2` is refused; nothing reads or upgrades one.
 
 ## predictions.py (the seam every producer writes to)
 
@@ -199,8 +201,8 @@ def compare(contract: Contract, predictions: PredictionSet, truth: TruthSet) -> 
 
 ```python
 CLAIM_SCHEMA = "honua.fire.claim.v1"
-REQUIRED_CHECKS = ("fit.model", "fit.licence", "time.asof", "split.clusters_disjoint", "split.label_canary",
-                   "inputs.present", "ledger.recorded")
+REQUIRED_CHECKS = ("fit.model", "fit.licence", "time.asof", "time.per_unit", "split.clusters_disjoint", "split.label_canary",
+                   "inputs.present", "population.complete", "ledger.recorded")      # (v10) time.per_unit, population.complete
 
 class Verdict(StrEnum):      INVALID_EVALUATION; FORECAST_NO_TRUTH; INSUFFICIENT_EVIDENCE; PRACTICALLY_EQUIVALENT; SUPERIOR; INFERIOR; INCONCLUSIVE
 class CheckStatus(StrEnum):  PASS; FAIL; NOT_RUN; NOT_APPLICABLE
@@ -454,6 +456,7 @@ def check_asof(contract: Contract, predictions: PredictionSet, record: RunRecord
   1. the predictions have no `issued_at` column;
   2. for an input, `latest_offset_hours` plus the `delay_hours` of its source card is above zero: the data was not yet out when the forecast was issued;
   3. for an input, `data_to` is later than the latest `issued_at` plus `latest_offset_hours`: the record contradicts itself;
+  5. **(v10)** for an input, `data_from` is later than the earliest `issued_at` plus `latest_offset_hours`: the data the record names begins after the first forecast needed it. The rule is evaluated after rules 1 to 4 and listed with them;
   4. **(v3)** the predictions have an `issued_at` column, and a fold's `labels_until` is later than the earliest `issued_at` among the rows of the fold's scored clusters: the fold was fitted on labels that did not exist when its first forecast was issued.
 - `NOT_RUN` when nothing fails and the record has no inputs, an input has no `latest_offset_hours`, an input's source has no card, or that card has no `delay_hours`. **(v3)** Also when a fold has `fitted_on` entries and no `labels_until`, and when a fold has a `labels_until` and the predictions hold no row of its scored clusters.
 - `PASS` otherwise.
@@ -527,6 +530,58 @@ A rerun repeats the baseline on a fold when its own fold with the same `scored` 
 The reason lists every finding of the status reported. For an answer that fails it names the rerun's `run_id` and the kind of its task. For a rerun that is not usable it names the `run_id`.
 For a task without an answer it names the label version of the task's truth. For a fold without a control, or whose control differs, it names the fold's scored clusters.
 For a scored cluster without a label or without a prediction it names the cluster, and for label versions that differ it names both.
+
+## enrolment.py (who is scored, for which time, decided by when; rules R1, R3, R5) **(v10)**
+
+```python
+ENROLMENT_SCHEMA = "honua.fire.enrolment.v1"
+
+@dataclass(frozen=True)
+class Enrolment:
+    table: pyarrow.Table        # rows sorted by unit_id
+    def digest(self) -> str
+
+def make_enrolment(columns: Mapping[str, Sequence[object]]) -> Enrolment
+def write_enrolment(enrolment: Enrolment, path: Path | BinaryIO) -> None
+def read_enrolment(path: Path | BinaryIO) -> Enrolment
+def check_population(contract: Contract, enrolment: Enrolment, predictions: PredictionSet, truth: TruthSet | None) -> CheckResult
+def check_unit_times(contract: Contract, enrolment: Enrolment, predictions: PredictionSet) -> CheckResult
+```
+
+An enrolment is written before any forecast is scored. It says which units the study scores and, for each, the time its prediction is for and the last moment a forecast for it may be issued. Its digest is in the contract. Units cannot be dropped after the outcome is known, an arm cannot answer for another time, and an arm cannot forecast later than the other without the checks failing.
+
+Columns and Arrow types: `unit_id` string, `cluster_id` string, `valid_at` timestamp[us, UTC], `decide_by` timestamp[us, UTC]. Parquet file metadata key: `honua.fire.schema`, with the value of `ENROLMENT_SCHEMA`. Making, writing and reading follow predictions.py in every respect not stated here: the same id pattern, the same handling of times and zones, a `Path` or a binary file object, reading validates as making does, and the same errors for a file that is not Parquet, has no metadata, holds a null or holds a column twice.
+
+`Enrolment.digest()` is `sha256_hex(canonical_json(document))` where `document` is
+
+```python
+{"schema": ENROLMENT_SCHEMA, "columns": ["unit_id", "cluster_id", "valid_at", "decide_by"],
+ "rows": [[unit_id, cluster_id, valid_at, decide_by], ...]}      # sorted by unit_id, times as YYYY-MM-DDTHH:MM:SS.ffffffZ
+```
+
+`FormatError` (of predictions.py) is raised when a column is missing, unknown, of the wrong type or of a different length; there are no rows; an id does not match `[a-z][a-z0-9_]*:\S+`; a time has no timezone; a unit appears twice; or a `decide_by` is later than its `valid_at`. In reading also when the schema key is missing or wrong.
+
+**`check_population`** gives the check `population.complete`. `FAIL`, with a reason that names every finding, when:
+
+1. `enrolment.digest()` is not `contract.split.enrolment_digest`;
+2. the namespace of a unit id or of a cluster id (the text before the first `:`) is not the contract's `unit.namespace` or `cluster.namespace`;
+3. `cluster_digest` of the enrolment's clusters is not `contract.split.scored_clusters_digest`;
+4. the units of the predictions are not exactly the enrolled units; the reason gives the number missing and the number not enrolled, and up to five ids of each, in sorted order;
+5. a unit's cluster in the predictions is not its enrolled cluster;
+6. `truth` is given and its units are not exactly the enrolled units, or a unit's cluster differs; reported as in 4 and 5.
+
+Otherwise `PASS` with an empty reason. There is no allowance for a unit without a label: a study whose labels did not all arrive is not the study that was declared. It never returns another status and carries no stamp.
+
+**`check_unit_times`** gives the check `time.per_unit`. `FAIL`, with a reason that names every finding and gives the number of rows and up to five unit ids for each, when:
+
+1. a row of the predictions is for a unit that is not enrolled;
+2. a row's `valid_at` is not the enrolled `valid_at` of its unit;
+3. in `forecast` mode, the predictions have no `issued_at` column;
+4. in `forecast` mode, a row's `issued_at` is later than the `decide_by` of its unit.
+
+Otherwise `PASS` with an empty reason. Every arm in the predictions is checked, not only the two of the contract. In `hindcast` mode rules 1 and 2 apply and `decide_by` is not used.
+
+Both functions refuse an argument of the wrong kind with `ValueError`.
 
 ## workspace.py (the one folder tools write in; rule R12) **(v5)**
 
@@ -617,7 +672,7 @@ The payload of each kind has exactly these keys:
 Writers in several processes at once lose no line and leave a valid file. A refused call adds nothing.
 
 - `declare` adds a `declare` line. When the ledger already declares this digest it adds nothing and returns the line that is there.
-- **(v9)** `evidence_of` says what a look is taken on. `run_id` is `record.run_id`, and predictions with another run id are refused. `clusters`, `predictions_digest` and `truth_digest` are as before. `record_digest` is `record.digest()`. `reruns_digest` is `sha256_hex(canonical_json(pairs))`, where `pairs` is the sorted list of `[record.digest(), predictions.digest()]` of the reruns. `policy_digest` is `sha256_hex(canonical_json(sorted(licences_allowed)))`. So a changed seed, code digest, input digest, rerun or licence list is other evidence. `Evidence` is refused when a digest is not 64 lower-case hex characters, the run id is empty, or the clusters are not sorted, each once and not empty.
+- **(v9)** `evidence_of` says what a look is taken on. `run_id` is `record.run_id`, and predictions with another run id are refused. `clusters`, `predictions_digest` and `truth_digest` are as before. `record_digest` is `record.digest()`. `reruns_digest` is `sha256_hex(canonical_json(pairs))`, where `pairs` is the sorted list of `[record.digest(), predictions.digest()]` of the reruns. `policy_digest` is `sha256_hex(canonical_json(sorted(licences_allowed)))`. So a changed seed, code digest, input digest, rerun or licence list is other evidence. **(v10)** As built: nothing is removed from the two lists before they are sorted, so a rerun or a licence given twice is other evidence than the same given once. `Evidence` is refused when a digest is not 64 lower-case hex characters, the run id is empty, or the clusters are not sorted, each once and not empty.
 - **(v9)** `record_look` adds a `look` line whose payload is `evidence.model_dump(mode="json")`. It refuses with `LedgerError` when the ledger does not declare `contract.digest()`. It adds a line on every call, also when an equal look is already there: every look is recorded.
 - **(v9)** `record_result` adds a `result` line for `claim.contract_digest` and `claim.run_id` that names `look.hash`. It refuses with `LedgerError` when the ledger holds no look line with that hash, contract digest and run id.
 - `record_prior` enters clusters that were examined before this tool existed. `clusters` is a list or a tuple of non-empty texts, not empty; it is stored sorted with each id once.
@@ -745,11 +800,11 @@ class Outcome(BaseModel):
 
 def declare(session: Session, contract: str, *, at: datetime) -> Outcome                                       # step 1
 def check_fit(session: Session, contract: str, plan: str) -> Outcome                                           # step 2
-def check_run(session: Session, contract: str, record: str, predictions: str) -> Outcome                       # step 3
+def check_run(session: Session, contract: str, record: str, predictions: str, *, enrolment: str) -> Outcome    # step 3   (v10) enrolment
 def canary(session: Session, record: str, truth: str, out: str) -> Outcome                                     # step 3
-def evaluate(session: Session, contract: str, record: str, predictions: str, *, truth: str | None,
+def evaluate(session: Session, contract: str, record: str, predictions: str, *, enrolment: str, truth: str | None,
              reruns: Sequence[tuple[str, str]] = (), at: datetime) -> Outcome                                  # step 4
-def bundle(session: Session, contract: str, record: str, predictions: str, *, truth: str | None,
+def bundle(session: Session, contract: str, record: str, predictions: str, *, enrolment: str, truth: str | None,
            reruns: Sequence[tuple[str, str]] = (), out: str, include_truth: bool = True) -> Outcome            # step 5
 def replay(session: Session, bundle: str) -> Outcome                                                           # step 5
 def report(session: Session, bundle: str, out: str) -> Outcome                                                 # step 6
@@ -766,7 +821,7 @@ What a caller can and cannot do:
 - The time is the caller's `at`, passed on to the ledger. No function reads the clock.
 - A refusal of a function called here passes through unchanged (`LedgerError`, `BundleError`, `FormatError`, `PolicyError`, a validation error, an `OSError` for a file that is not there). Refusals of this module's own raise `StepError`. Every function refuses a `session` that is not a `Session`.
 
-Files are read with `load_contract`, `load_run_plan`, `load_run_record`, `read_predictions` and `read_truth`. `reruns` is a list or a tuple of pairs (record, predictions) of such places.
+Files are read with `load_contract`, `load_run_plan`, `load_run_record`, `read_predictions`, `read_truth` and **(v10)** `read_enrolment`. `enrolment` is a place like the others and has no default. `reruns` is a list or a tuple of pairs (record, predictions) of such places.
 The truth file of a study holds the units that are scored and no others: `compare` refuses any other set, and the label test changes only labels of scored units. Labels a producer was fitted on are the producer's business and are not handed to this package.
 
 **The checks of a run.** `check_run`, `evaluate` and `bundle` work out the checks of a run in the same way, with `cards`, `sources` and `session.policy.licences_allowed`:
@@ -778,6 +833,8 @@ The truth file of a study holds the units that are scored and no others: `compar
 | `split.clusters_disjoint` | `check_clusters_disjoint(contract, record, predictions)` |
 | `split.label_canary` | with truth: `check_label_canary(record, predictions, truth, reruns)`. Without truth: `NOT_APPLICABLE` with the reason `the run fitted nothing` when `record.fitted` is false, otherwise `NOT_RUN` with the reason `no truth was given`; the reruns are then read and not used |
 | `inputs.present` | `check_inputs_present(record, predictions)` |
+| `time.per_unit` **(v10)** | `check_unit_times(contract, enrolment, predictions)` |
+| `population.complete` **(v10)** | `check_population(contract, enrolment, predictions, truth)`, with `None` for the truth where no truth is given |
 
 All three refuse with `StepError` when `predictions.run_id` differs from `record.run_id`.
 
@@ -785,18 +842,18 @@ All three refuse with `StepError` when `predictions.run_id` differs from `record
 
 - `declare` reads the contract and calls `ledger.declare`. It returns `contract_digest`.
 - `check_fit` reads the contract and the plan and returns the two checks of `fit.check_fit(contract, plan, cards, sources, licences_allowed)`, with `contract_digest`. It writes nothing and needs no ledger.
-- `check_run` returns the five checks of the table that need no truth, in the order of `REQUIRED_CHECKS`, with `contract_digest`. It writes nothing and needs no ledger: no outcome is looked at.
+- `check_run` returns the seven checks of the table that need no truth (**(v10)** `population.complete` with no truth), in the order of `REQUIRED_CHECKS`, with `contract_digest`. It writes nothing and needs no ledger: no outcome is looked at.
 - `canary` writes the changed truths of the label test. It calls `canary_tasks(record, truth)` and writes each task's truth with `write_truth` to `<out>/fold<NNN>_<kind>.parquet`, where `NNN` is the task's fold with three digits. `out` must not exist and its parent must be an existing folder; `canary` creates `out`, also when there are no tasks. `written` lists the files in the order of the tasks. It compares nothing with the truth and adds no line to the ledger.
 - `evaluate`, in this order:
   1. reads every file; any refusal ends the call before the ledger is touched;
-  2. works out the six checks of the table;
+  2. works out the eight checks of the table;
   3. **(v9)** `look = record_look(workspace, contract, evidence_of(predictions, truth, record, reruns, licences_allowed), at=at)`, which refuses a contract the ledger does not declare. From here on the look is recorded, whatever happens next;
   4. `build_evidence(contract, predictions, truth, checks, read_ledger(ledger_path), look)`;
   5. `record_result(workspace, claim, look, at=at)`.
 
   It returns `contract_digest`, the claim, and the claim's checks as `checks`. It writes no file but the ledger. Called twice on the same files it records two looks and two results and returns equal claims. **(v9)** Called again after any of the files, a rerun or the policy changed, it records other evidence: where the earlier look had truth, the new claim is `EXPLORATORY` and names the clusters seen before.
   When step 4 refuses, for instance because `compare` will not score clusters the contract did not freeze, the refusal passes through: the look stays in the ledger and no result follows it.
-- **(v9)** `bundle` works out the same six checks and the same `Evidence` as `evaluate`, and takes the first `look` line of the ledger that has the digest of the contract and that evidence as its payload. With no such line it refuses with `StepError`: this run, with this record, these reruns and this policy, was never evaluated. It then calls `write_bundle(place of out, contract=..., predictions=..., truth=..., run_record=record, checks=checks, entries=read_ledger(ledger_path), look=look, include_truth=include_truth)`. It adds no line to the ledger. It returns `contract_digest` and `written`.
+- **(v9)** `bundle` works out the same eight checks and the same `Evidence` as `evaluate`, and takes the first `look` line of the ledger that has the digest of the contract and that evidence as its payload. With no such line it refuses with `StepError`: this run, with this record, these reruns and this policy, was never evaluated. It then calls `write_bundle(place of out, contract=..., predictions=..., truth=..., run_record=record, checks=checks, entries=read_ledger(ledger_path), look=look, include_truth=include_truth)`. It adds no line to the ledger. It returns `contract_digest` and `written`.
 - `replay` returns the receipt of `replay_bundle`, `contract_digest` from the receipt, and `in_ledger`: whether `contains_head(read_ledger(ledger_path), receipt.ledger_head)`, and `None` when the receipt has no ledger head. A bundle from another workspace replays with `in_ledger` false; that is information, not a refusal.
 - `report` reads the bytes of the bundle once, calls `replay_bundle`, takes the claim with `bundle_claim(bytes, receipt)` and writes `render_report(claim, receipt)` as UTF-8 to `out`. `out` must end in `.md`, must not exist, and its parent must be an existing folder; the file is created exclusively. It returns the receipt, the claim, `contract_digest` and `written`. A bundle whose receipt has a problem gets no report.
 - `check_report` reads the text file as UTF-8, takes the claim of each bundle as `report` does, and returns `check_numbers(text, claims)` as `findings`. A bundle whose receipt has a problem is refused. With no bundle every number of the text is a finding.
@@ -832,7 +889,7 @@ def check_numbers(text: str, claims: Sequence[Claim]) -> tuple[Finding, ...]
 2. **A number** is a match of
    `(?<![\w.])(?<![A-Za-z]-)[+\-−]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+\-]?\d+)?(?:\s?%|x)?(?!\w|\.\d)`.
    Its text, for everything below, is the match without white space and with `−` written as `-`. Whole numbers count: "39 fires" is a number.
-3. **Backed word for word.** A number is backed when its text is the text of a number found, by steps 1 and 2, in one of these fields of one of the claims: `question`, `wording`, `units`, `candidate`, `baseline`, `contract_id`, `study_id`, `run_id`, an entry of `reasons` or of `does_not_show`, the `reason` of a check.
+3. **Backed word for word.** A number is backed when its text is the text of a number found, by steps 1 and 2, in one of these fields of one of the claims: `question`, `wording`, `units`, `candidate`, `baseline`, `contract_id`, `study_id`, `run_id`, an entry of `reasons` or of `does_not_show`, the `reason` of a check, **(v10)** `worst_cluster`.
 4. **Not a result.** A number whose text is digits only is passed over when it numbers a list or a heading (before it on the line stands only white space, or white space, `#` signs and white space; after it comes `.` or `)` and then white space or the end of the line), and when the run of ASCII letters that ends right before the white space in front of it is one of `IGNORED_AFTER`, in any case. A number with a sign, a decimal point, a comma, an exponent, `%` or `x` is never passed over.
 5. **Backed by a value.** The values of a claim are `effect`, `interval_low`, `interval_high`, `bar`, `level`, `1 - level`, `worst_difference`, `n_clusters`, `min_clusters`, `wins`, `losses` and `ties`, those that are not `None`. Take the commas out of the text, then an ending `%` or `x`; what is left is read as a `float`, `printed`. With `d` its number of decimals and `e` its exponent, 0 when it has none, `half = 0.5 * 10 ** (e - d)`. A value `v` backs the number when the gap between `printed` and `v` is at most `half * (1 + 1e-9)`: that is the value to the precision printed. For a number ending in `%` the value `100 * v` backs it as well. A number printed without a sign is compared by size: the gap is between `abs(printed)` and `abs(v)`. A number that is not finite as a `float`, or whose `half` is not finite, is backed by no value.
 6. Every number that is not backed and not passed over is a `Finding`, in the order of the text.
@@ -1140,3 +1197,23 @@ steps.py: `evaluate` and `bundle` follow from the above. report.py: the report s
 Line ceilings, the total unchanged at 8,000: ledger.py 450 to 520, bundle.py 800 to 850, claims.py 350 to 370, steps.py 420 to 450; netguard.py 500 to 400, policy.py 400 to 250.
 
 docs/SPEC.md: rule R7, rule R13 and section 7 item 4 say what the above means.
+
+## Changes in version 10
+
+Stage 5d, the second answer to the outside review of stage 5a. One new module, enrolment.py.
+
+contract.py: schema `honua.fire.contract.v3`; `Split.enrolment_digest`.
+
+enrolment.py: `Enrolment` and its file, `check_population` (the check `population.complete`) and `check_unit_times` (the check `time.per_unit`).
+
+claims.py: the two checks join `REQUIRED_CHECKS`. Nothing else in claims.py changes.
+
+asof.py: rule 5 of the forecast mode.
+
+steps.py: `check_run`, `evaluate` and `bundle` take `enrolment` and work out the two checks.
+
+report.py: `worst_cluster` backs a number word for word. ledger.py: one sentence states what was built. No code of ledger.py or bundle.py changes.
+
+Line ceilings, the total unchanged at 8,000: enrolment.py new at 220; asof.py 120 to 140, contract.py 450 to 470, steps.py 450 to 470, claims.py 370 to 380; physics/ 800 to 600, policy.py 250 to 200, modelcards.py 250 to 220, report.py 350 to 320.
+
+docs/SPEC.md: rules R1 and R3, sections 6.1, 6.2, 6.4 and 6.5, and section 11.

@@ -45,8 +45,8 @@ A changed contract is a new contract with `supersedes` set.
 ## 4. Rules
 
 ### R1 Frozen question
-- **Requirement.** A contract is immutable. Its digest is the SHA-256 of its canonical JSON. Evaluation MUST refuse a digest that has no `declare` line. Two results are compared only when their contract digests are equal; otherwise the field-level differences are shown.
-- **Prevents.** Choosing the metric, the split or the bar after seeing results.
+- **Requirement.** A contract is immutable. Its digest is the SHA-256 of its canonical JSON. Evaluation MUST refuse a digest that has no `declare` line. The contract names the digest of an enrolment: the units that will be scored. Predictions and truth MUST cover exactly those units. Two results are compared only when their contract digests are equal; otherwise the field-level differences are shown.
+- **Prevents.** Choosing the metric, the split, the bar or the scored rows after seeing results. A review of this project turned a worse result into a better one by leaving out half of the station-hours under one unchanged contract.
 - **Tested by.** Changing any field changes the digest. Evaluating an undeclared contract fails.
 - **Cannot catch.** A question frozen after a look taken outside this tool.
 
@@ -57,7 +57,7 @@ A changed contract is a new contract with `supersedes` set.
 - **Cannot catch.** An error in the model's own documentation. Cards are dated so stale ones are visible.
 
 ### R3 Time honesty
-- **Requirement.** In `forecast` mode every prediction has an `issued_at` time, and every input declares the latest data time it used relative to issue. Each source card states its delivery delay. The check fails when data time plus delay is later than issue time. A fold that was fitted on labels states the time of the newest label it used, and the check fails when that is later than the fold's first forecast. In `hindcast` mode the check is `NOT_APPLICABLE` and the verdict carries `HINDCAST`.
+- **Requirement.** In `forecast` mode every prediction has an `issued_at` time, and every input declares the latest data time it used relative to issue. Each source card states its delivery delay. The check fails when data time plus delay is later than issue time. A fold that was fitted on labels states the time of the newest label it used, and the check fails when that is later than the fold's first forecast. In `hindcast` mode the check is `NOT_APPLICABLE` and the verdict carries `HINDCAST`. The enrolment gives each unit the time its prediction is for and the time by which its forecast must be issued. A second check, `time.per_unit`, fails when a prediction is for another time or, in `forecast` mode, was issued later than that.
 - **Prevents.** Scoring a "forecast" that used data which only arrived later, such as next-day gridded weather. In this project, made-up timing records were labelled as checked against the archive.
 - **Tested by.** A planted late input fails. A fold fitted on labels newer than its first forecast fails. The same run declared as a hindcast passes with the stamp.
 - **Cannot catch.** A producer that mis-declares what it used. A label that was observed before the forecast and published after it: the record gives the time of the label, not the day it became available.
@@ -144,7 +144,7 @@ An interval that merely crosses zero does not show equivalence; only an interval
 
 All JSON is canonical: sorted keys, no extra spaces, ASCII, no NaN. Digests are SHA-256 hex.
 
-### 6.1 Contract (`honua.fire.contract.v2`)
+### 6.1 Contract (`honua.fire.contract.v3`)
 
 | Field | Content |
 |---|---|
@@ -155,7 +155,7 @@ All JSON is canonical: sorted keys, no extra spaces, ASCII, no NaN. Digests are 
 | `decision` | `rule` and its threshold: `minimum_meaningful_effect` for `directional` (zero allowed), `equivalence_margin` for `equivalence` (above zero). Exactly one is given |
 | `inference` | `alpha` (default 0.05), `family_size` (how many comparisons share this alpha), `min_clusters` (never below the floor of section 7), `undefined_clusters_allowed` (default 0) |
 | `timing` | `mode`: `forecast` or `hindcast` |
-| `split` | `kind`: `holdout`, `leave_one_cluster_out` or `cluster_folds`, and the digest of the sorted scored cluster ids |
+| `split` | `kind`: `holdout`, `leave_one_cluster_out` or `cluster_folds`, the digest of the sorted scored cluster ids, and the digest of the enrolment: the units that will be scored, each with the time its prediction is for and the time by which its forecast must be issued |
 | `exempt` | Checks not required, each with a reason. Only `split.label_canary` may be exempted, and the verdict then carries `NO_LEAK_TEST` |
 | `status` | `exploratory` or `confirmatory` requested |
 | `synthetic`, `in_sample_ok`, `supersedes` | Optional |
@@ -166,7 +166,7 @@ Free-text policy fields are gone. Every field is used by a rule or printed in th
 
 PredictionSet columns: `unit_id`, `cluster_id`, `arm`, `valid_at` (UTC, the time the prediction is for), `prediction` (float), and `issued_at` (UTC) in forecast mode.
 TruthSet columns: `unit_id`, `cluster_id`, `truth` (float). File metadata: schema name, units, `synthetic`, and `run_id` or `label_version`.
-Every arm MUST cover exactly the same units as the truth. Duplicates, non-finite values and unknown columns are errors.
+Every arm MUST cover exactly the same units as the truth, and both MUST cover exactly the units of the enrolment the contract names. An enrolment is a Parquet file with the columns `unit_id`, `cluster_id`, `valid_at` and `decide_by`. Duplicates, non-finite values and unknown columns are errors.
 The digest is taken over rows sorted by arm and unit, each written as a canonical JSON array, so it does not depend on how the file was encoded.
 
 ### 6.3 RunPlan and RunRecord (`honua.fire.run.v2`)
@@ -176,13 +176,13 @@ RunRecord: the plan that was run, `run_id`, times, code version and digest, weig
 
 ### 6.4 Checks
 
-`fit.model`, `fit.licence`, `time.asof`, `split.clusters_disjoint`, `split.label_canary`, `inputs.present`,
-`ledger.recorded`. All are required unless exempted in the contract. A check may add a stamp to the verdict.
+`fit.model`, `fit.licence`, `time.asof`, `time.per_unit`, `split.clusters_disjoint`, `split.label_canary`, `inputs.present`,
+`population.complete`, `ledger.recorded`. All are required unless exempted in the contract. A check may add a stamp to the verdict.
 
 ### 6.5 Ledger line
 
 `seq`, `ts`, `kind` (`declare`, `look`, `result`, `prior`), `contract_digest`, `payload`, `prev` (hash of the previous line, 64 zeros for the first), `hash`.
-A `look` payload holds the scored cluster ids and the digests of predictions and truth. A `prior` payload holds cluster ids and where they were examined.
+A `look` payload holds the scored cluster ids and the digests of the predictions, the truth, the run record, the reruns and the licence list. A `result` payload names the look it was built on. A `prior` payload holds cluster ids and where they were examined.
 
 ### 6.6 Bundle (`.firebundle`, a zip)
 
@@ -242,6 +242,8 @@ A claim whose verdict comes from rows 1 to 3 of section 5 carries no effect, no 
 5. Model cards repeat the publisher's documentation.
 6. Truth data is checked for finite values and declared units, not for sensor faults.
 7. Equal weight per cluster is a choice. A result can differ from one where large fires count for more.
+8. One run record describes both arms. The tool cannot show that the two arms used the same information, only that neither forecast was issued after its unit's cutoff and that every declared input was out in time.
+9. An enrolment has no allowance for a label that never arrives. Such a study has to be declared again, and the new contract is exploratory.
 
 ## 12. Change control
 
