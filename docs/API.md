@@ -1,7 +1,7 @@
-# honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b and 4c
+# honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b, 4c and 5a
 
 Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build.
-Version 7. Text marked **(v7)** is new or changed since version 6; **(v6)** to **(v2)** mark what those versions brought. The last six sections list every change.
+Version 8. Text marked **(v8)** is new or changed since version 7; **(v7)** to **(v2)** mark what those versions brought. The last seven sections list every change.
 
 It lists every public name of the modules built so far. Each module sets `__all__` to exactly the names listed for it.
 `tests/standard/test_api.py` checks this, and the values of the public constants. Everything else starts with an underscore.
@@ -11,7 +11,7 @@ Common rules:
 - Every refusal raises `ValueError` or a subclass. Nothing returns a default in place of a refusal.
 - **(v2)** A value of the wrong kind is refused like any other bad value: text or a boolean where a number is expected, a number or text where a boolean is expected, one string where a sequence is expected.
 - Models are pydantic models that are frozen, reject unknown fields and use strict mode, so text is never read as a number or as true or false. Build one from text with `Model.model_validate_json(text)`.
-- No function reads the clock, the environment or the network, **(v7)** except `fetch` of netguard.py, which is the one place the network is used. No function writes a file except the two `write_` functions, **(v5)** the four functions of ledger.py that add a line and **(v6)** `write_bundle`.
+- No function reads the clock, the environment or the network, **(v7)** except `fetch` of netguard.py, which is the one place the network is used. No function writes a file except the two `write_` functions, **(v5)** the four functions of ledger.py that add a line, **(v6)** `write_bundle` and **(v8)** the functions of steps.py, which write only at places `Workspace.resolve` returned.
 - `__init__.py` exports `__version__` and nothing else.
 
 ## contract.py (rule R1)
@@ -711,6 +711,120 @@ A problem at step 1 ends the check, and so does one at step 2. With no problem t
 
 The two tolerances are constants of the package. Nothing in a bundle can change them: a manifest with a further key does not validate.
 
+## steps.py (the six steps an agent takes; rule R12) **(v8)**
+
+```python
+class StepError(ValueError)
+
+@dataclass(frozen=True)
+class Session:
+    workspace: Workspace
+    policy: Policy
+
+class Outcome(BaseModel):
+    step: str                               # the name of the function that returned it
+    contract_digest: str | None = None
+    checks: tuple[CheckResult, ...] = ()
+    claim: Claim | None = None
+    receipt: Receipt | None = None
+    written: tuple[str, ...] = ()           # places written, relative to the workspace, as text with "/"
+    findings: tuple[Finding, ...] = ()      # of check_report
+    in_ledger: bool | None = None           # of replay
+
+def declare(session: Session, contract: str, *, at: datetime) -> Outcome                                       # step 1
+def check_fit(session: Session, contract: str, plan: str) -> Outcome                                           # step 2
+def check_run(session: Session, contract: str, record: str, predictions: str) -> Outcome                       # step 3
+def canary(session: Session, record: str, truth: str, out: str) -> Outcome                                     # step 3
+def evaluate(session: Session, contract: str, record: str, predictions: str, *, truth: str | None,
+             reruns: Sequence[tuple[str, str]] = (), at: datetime) -> Outcome                                  # step 4
+def bundle(session: Session, contract: str, record: str, predictions: str, *, truth: str | None,
+           reruns: Sequence[tuple[str, str]] = (), out: str, include_truth: bool = True) -> Outcome            # step 5
+def replay(session: Session, bundle: str) -> Outcome                                                           # step 5
+def report(session: Session, bundle: str, out: str) -> Outcome                                                 # step 6
+def check_report(session: Session, text: str, bundles: Sequence[str]) -> Outcome                               # step 6
+```
+
+These nine functions are everything an agent can ask of the package. The command line and the MCP server of the next stage call them and nothing else, and add nothing of their own.
+
+What a caller can and cannot do:
+
+- Every argument that names a file or a folder is text, relative to the workspace, and is turned into a place by `session.workspace.resolve` before any file is opened. A place for reading is resolved like a place for writing, so nothing outside the workspace is read either. A `Path`, and anything `resolve` refuses, is refused.
+- The policy is in the session. No function takes a licence list, a tolerance, a bar, a level or a limit as an argument, and none reads one from a file an argument names. The model cards and source cards are those the package ships: `load_model_cards()` and `load_source_cards()`.
+- The ledger is `session.workspace.ledger_path`. `declare` and `evaluate` are the only functions that add lines to it; the others add none.
+- The time is the caller's `at`, passed on to the ledger. No function reads the clock.
+- A refusal of a function called here passes through unchanged (`LedgerError`, `BundleError`, `FormatError`, `PolicyError`, a validation error, an `OSError` for a file that is not there). Refusals of this module's own raise `StepError`. Every function refuses a `session` that is not a `Session`.
+
+Files are read with `load_contract`, `load_run_plan`, `load_run_record`, `read_predictions` and `read_truth`. `reruns` is a list or a tuple of pairs (record, predictions) of such places.
+The truth file of a study holds the units that are scored and no others: `compare` refuses any other set, and the label test changes only labels of scored units. Labels a producer was fitted on are the producer's business and are not handed to this package.
+
+**The checks of a run.** `check_run`, `evaluate` and `bundle` work out the checks of a run in the same way, with `cards`, `sources` and `session.policy.licences_allowed`:
+
+| Check | From |
+|---|---|
+| `fit.model`, `fit.licence` | `check_fit_record(contract, record, predictions, cards, sources, licences_allowed)` |
+| `time.asof` | `check_asof(contract, predictions, record, sources)` |
+| `split.clusters_disjoint` | `check_clusters_disjoint(contract, record, predictions)` |
+| `split.label_canary` | with truth: `check_label_canary(record, predictions, truth, reruns)`. Without truth: `NOT_APPLICABLE` with the reason `the run fitted nothing` when `record.fitted` is false, otherwise `NOT_RUN` with the reason `no truth was given`; the reruns are then read and not used |
+| `inputs.present` | `check_inputs_present(record, predictions)` |
+
+All three refuse with `StepError` when `predictions.run_id` differs from `record.run_id`.
+
+**The functions.**
+
+- `declare` reads the contract and calls `ledger.declare`. It returns `contract_digest`.
+- `check_fit` reads the contract and the plan and returns the two checks of `fit.check_fit(contract, plan, cards, sources, licences_allowed)`, with `contract_digest`. It writes nothing and needs no ledger.
+- `check_run` returns the five checks of the table that need no truth, in the order of `REQUIRED_CHECKS`, with `contract_digest`. It writes nothing and needs no ledger: no outcome is looked at.
+- `canary` writes the changed truths of the label test. It calls `canary_tasks(record, truth)` and writes each task's truth with `write_truth` to `<out>/fold<NNN>_<kind>.parquet`, where `NNN` is the task's fold with three digits. `out` must not exist and its parent must be an existing folder; `canary` creates `out`, also when there are no tasks. `written` lists the files in the order of the tasks. It compares nothing with the truth and adds no line to the ledger.
+- `evaluate`, in this order:
+  1. reads every file; any refusal ends the call before the ledger is touched;
+  2. works out the six checks of the table;
+  3. `record_look(workspace, contract, predictions, truth, at=at)`, which refuses a contract the ledger does not declare. From here on the look is recorded, whatever happens next;
+  4. `build_evidence(contract, predictions, truth, checks, read_ledger(ledger_path))`;
+  5. `record_result(workspace, claim, at=at)`.
+
+  It returns `contract_digest`, the claim, and the claim's checks as `checks`. It writes no file but the ledger. Called twice on the same files it records two looks and two results and returns equal claims.
+  When step 4 refuses, for instance because `compare` will not score clusters the contract did not freeze, the refusal passes through: the look stays in the ledger and no result follows it.
+- `bundle` works out the same six checks and calls `write_bundle(place of out, contract=..., predictions=..., truth=..., run_record=record, checks=checks, entries=read_ledger(ledger_path), include_truth=include_truth)`. So it refuses, as `write_bundle` and `build_evidence` do, a run that `evaluate` has not seen with the same files and reruns: with a `LedgerError` when the ledger holds no such look, with a `BundleError` when it holds no result for this claim. It adds no line to the ledger. It returns `contract_digest` and `written`.
+- `replay` returns the receipt of `replay_bundle`, `contract_digest` from the receipt, and `in_ledger`: whether `contains_head(read_ledger(ledger_path), receipt.ledger_head)`, and `None` when the receipt has no ledger head. A bundle from another workspace replays with `in_ledger` false; that is information, not a refusal.
+- `report` reads the bytes of the bundle once, calls `replay_bundle`, takes the claim with `bundle_claim(bytes, receipt)` and writes `render_report(claim, receipt)` as UTF-8 to `out`. `out` must end in `.md`, must not exist, and its parent must be an existing folder; the file is created exclusively. It returns the receipt, the claim, `contract_digest` and `written`. A bundle whose receipt has a problem gets no report.
+- `check_report` reads the text file as UTF-8, takes the claim of each bundle as `report` does, and returns `check_numbers(text, claims)` as `findings`. A bundle whose receipt has a problem is refused. With no bundle every number of the text is a finding.
+
+## report.py (reports say only what the evidence says; rule R13) **(v8)**
+
+```python
+IGNORED_AFTER = ("figure", "rule", "section", "stage", "step", "table", "version")
+
+class Finding(BaseModel):   line: int; text: str        # line counted from 1; the number as printed, without spaces
+
+def bundle_claim(data: bytes, receipt: Receipt) -> Claim
+def render_report(claim: Claim, receipt: Receipt) -> str
+def check_numbers(text: str, claims: Sequence[Claim]) -> tuple[Finding, ...]
+```
+
+`bundle_claim` returns the claim stored in the bytes of a bundle. It refuses when `sha256_hex(data)` is not `receipt.bundle_sha256`, when the receipt has a problem, and when its level is `None`. So the claim comes from the very bytes the receipt is about.
+
+`render_report` refuses when the receipt has a problem or no level, and when its `contract_digest`, `run_id` or `verdict` differs from the claim's. Tests check these properties, not exact sentences:
+
+1. The first line is `# <study_id>: <contract_id>`. The text ends with one newline.
+2. It contains the question; the claim's `wording`, unchanged; the text `Verdict: <verdict>`; every check's name and status, and its reason when it has one; every entry of the claim's and of the receipt's `does_not_show`; every note of the receipt; the name of the receipt's level; the full contract digest, `bundle_sha256` and `ledger_head`.
+3. At level `L1_INTACT` it contains "The results in this bundle were not recomputed."
+4. `check_numbers(render_report(claim, receipt), [claim])` is empty: a generated report holds no number that is not in its claim.
+5. The same claim and receipt always give the same text.
+
+`check_numbers` finds every number in a text that the claims do not back. It is the checker for prose a person or an agent wrote. Line by line, lines split at `"\n"`:
+
+1. **Dates are taken out.** Each match of
+   `(?<![\w.])\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+\-]\d{2}:\d{2})?)?(?!\w)` is replaced by spaces. Steps 2 to 4 read the line as it stands after this.
+2. **A number** is a match of
+   `(?<![\w.])(?<![A-Za-z]-)[+\-−]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+\-]?\d+)?(?:\s?%|x)?(?!\w|\.\d)`.
+   Its text, for everything below, is the match without white space and with `−` written as `-`. Whole numbers count: "39 fires" is a number.
+3. **Backed word for word.** A number is backed when its text is the text of a number found, by steps 1 and 2, in one of these fields of one of the claims: `question`, `wording`, `units`, `candidate`, `baseline`, `contract_id`, `study_id`, `run_id`, an entry of `reasons` or of `does_not_show`, the `reason` of a check.
+4. **Not a result.** A number whose text is digits only is passed over when it numbers a list or a heading (before it on the line stands only white space, or white space, `#` signs and white space; after it comes `.` or `)` and then white space or the end of the line), and when the run of ASCII letters that ends right before the white space in front of it is one of `IGNORED_AFTER`, in any case. A number with a sign, a decimal point, a comma, an exponent, `%` or `x` is never passed over.
+5. **Backed by a value.** The values of a claim are `effect`, `interval_low`, `interval_high`, `bar`, `level`, `1 - level`, `worst_difference`, `n_clusters`, `min_clusters`, `wins`, `losses` and `ties`, those that are not `None`. Take the commas out of the text, then an ending `%` or `x`; what is left is read as a `float`, `printed`. With `d` its number of decimals and `e` its exponent, 0 when it has none, `half = 0.5 * 10 ** (e - d)`. A value `v` backs the number when the gap between `printed` and `v` is at most `half * (1 + 1e-9)`: that is the value to the precision printed. For a number ending in `%` the value `100 * v` backs it as well. A number printed without a sign is compared by size: the gap is between `abs(printed)` and `abs(v)`. A number that is not finite as a `float`, or whose `half` is not finite, is backed by no value.
+6. Every number that is not backed and not passed over is a `Finding`, in the order of the text.
+
+A derived number, such as a ratio of two values or a percentage change, is not in a claim and is a finding. So is a number from a source outside the bundles. `check_numbers` refuses `text` that is not text and `claims` that is not a list or a tuple of `Claim`.
+
 ## policy.py (licence, spend and weights; rule R11) **(v7)**
 
 ```python
@@ -776,6 +890,8 @@ Only this module imports a network library, and `fetch` is the only function of 
 7. with `expected_sha256`, a body with another hash is refused.
 
 It returns the body. With `transport=None` it uses the module's own transport: `socket.getaddrinfo` for the addresses, a TCP connection to the checked address on port 443, TLS with the default context and the host name for the certificate, one `GET` with `Host` and `Connection: close`, no proxy from the environment, no redirect. That transport cannot run without a network; it is read by the checker and run for the first time in the validation stage. Everything else in this module is tested with a transport given by the test.
+
+**(v8)** Stated after stage 4c, as built: the two lists of a `Policy` keep the order they were given in; the only port text accepted is none or `:443`, so `host:` and `host:0443` are refused; a name such as `0x7f.0x0.0x0.0x1` is a plain host name by the grammar, is refused unless a person listed it, and its addresses are checked like any other after resolving; `check_address` judges an address with a zone (`%eth0`) by the address; `check_weights` refuses a card without a hash before it opens the file; the headers are read through `.items()`, so a transport may return a mapping whose `items()` gives one header twice, and that is refused for `Content-Length`; a body longer than a given `Content-Length` is refused as soon as it is longer.
 
 ## physics/ (reference formulas; rule R10) **(v4)**
 
@@ -986,3 +1102,11 @@ New modules: policy.py and netguard.py, stage 4c.
 bundle.py: the receipt of a replay that ends at step 3 has no verdict. The text now says so, as built. The answers to the questions of stage 4b are part of the text; no change to the code follows.
 
 Line ceilings: unchanged.
+
+## Changes in version 8
+
+New modules: steps.py and report.py, stage 5a. The command line and the MCP server follow in stage 5b and call only steps.py.
+
+Line ceilings: steps.py is new at 420. stats.py goes from 500 to 400 and modelcards.py from 300 to 250; both are built and stay well under the new figure. The ceilings together stay at the total of 8,000.
+
+docs/SPEC.md, rule R12: "the same six functions" now reads "the functions of steps.py and nothing else".

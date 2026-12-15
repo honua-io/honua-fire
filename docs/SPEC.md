@@ -111,7 +111,7 @@ A changed contract is a new contract with `supersedes` set.
 - **Cannot catch.** Licence terms that changed after the card was read.
 
 ### R12 The agent cannot go around
-- **Requirement.** Agent-facing tools write only inside one workspace folder, cannot set tolerances or bars outside the contract, and cannot evaluate without the ledger. The command line and the MCP server call the same six functions.
+- **Requirement.** Agent-facing tools write only inside one workspace folder, cannot set tolerances or bars outside the contract, and cannot evaluate without the ledger. The command line and the MCP server call the functions of `steps.py` and nothing else: one function for each of the six steps, and a second where a step has two actions.
 - **Prevents.** In the earlier code one tool wrote its receipt to any path the caller named.
 - **Tested by.** A tool asked to write outside the workspace refuses. Skill scenario tests include traces that break one rule each and must be rejected.
 - **Cannot catch.** An agent with a shell can run its own code beside the tools. Then no claim record exists, and nothing this tool reports will contain that work.

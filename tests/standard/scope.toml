@@ -1,6 +1,6 @@
 # Standard file, owned by the outside checker. Commit unchanged.
 # A new version arrives with each stage block.
-stage = 4
+stage = 5
 package_root = "src/honua_fire"
 total_ceiling = 8000
 
@@ -11,12 +11,12 @@ total_ceiling = 8000
 "contract.py" = 450
 "predictions.py" = 400
 "run.py" = 350
-"modelcards.py" = 300
+"modelcards.py" = 250
 "sources.py" = 200
 "fit.py" = 240
 "asof.py" = 120
 "leakage.py" = 400
-"stats.py" = 500
+"stats.py" = 400
 "claims.py" = 350
 "ledger.py" = 450
 "bundle.py" = 800
@@ -27,13 +27,14 @@ total_ceiling = 8000
 "cli.py" = 400
 "mcp.py" = 500
 "report.py" = 350
+"steps.py" = 420
 
 # Modules that may exist at this stage. A Python file under package_root outside these fails.
 [active]
 modules = [
   "__init__.py", "contract.py", "predictions.py", "stats.py", "claims.py",
   "run.py", "sources.py", "modelcards.py", "fit.py", "asof.py", "leakage.py", "physics/",
-  "workspace.py", "ledger.py", "bundle.py", "policy.py", "netguard.py",
+  "workspace.py", "ledger.py", "bundle.py", "policy.py", "netguard.py", "steps.py", "report.py",
 ]
 
 # The complete public interface of each module, described in docs/API.md.
@@ -91,6 +92,11 @@ modules = [
   "default_policy", "load_policy", "parse_spend_cap", "check_spend", "file_sha256", "check_weights",
 ]
 "netguard.py" = ["NetworkRefused", "Transport", "check_url", "check_address", "fetch"]
+"steps.py" = [
+  "StepError", "Session", "Outcome",
+  "declare", "check_fit", "check_run", "canary", "evaluate", "bundle", "replay", "report", "check_report",
+]
+"report.py" = ["IGNORED_AFTER", "Finding", "bundle_claim", "render_report", "check_numbers"]
 "physics/__init__.py" = []
 "physics/_args.py" = []
 "physics/humidity.py" = [
@@ -157,6 +163,9 @@ NOT_SHOWN = [
   "The checks other than ledger.recorded are taken as stored. They are not run again.",
   "The predictions were not produced again from the recorded inputs.",
 ]
+
+[constants."report.py"]
+IGNORED_AFTER = ["figure", "rule", "section", "stage", "step", "table", "version"]
 
 [constants."policy.py"]
 DEFAULT_LICENCES = [
