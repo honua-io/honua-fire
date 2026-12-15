@@ -1535,3 +1535,161 @@ def test_replay_bundle_tolerances_within_and_beyond(tmp_path: Path) -> None:
     rcpt_abs_out = replay_bundle(p_abs_out)
     assert rcpt_abs_out.level == Level.L1_INTACT
     assert any("results.json" in msg and "effect" in msg for msg in rcpt_abs_out.problems)
+
+
+def _set_central_dir_flag_bit(
+    raw: bytearray, bit: int, *, target_name: bytes | None = None
+) -> bytearray:
+    pos_cd = raw.find(b"PK\x01\x02")
+    while pos_cd != -1:
+        nlen = struct.unpack_from("<H", raw, pos_cd + 28)[0]
+        name = bytes(raw[pos_cd + 46 : pos_cd + 46 + nlen])
+        if target_name is None or name == target_name:
+            flags = struct.unpack_from("<H", raw, pos_cd + 8)[0]
+            raw[pos_cd + 8 : pos_cd + 10] = struct.pack("<H", flags | bit)
+        pos_cd = raw.find(b"PK\x01\x02", pos_cd + 4)
+    return raw
+
+
+def test_verify_bundle_refuses_central_directory_encrypted_bit_before_reading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R8: verify_bundle refuses zips with central-dir encrypted bit before opening entries."""
+    fix = _build_fixture(tmp_path, subdir="enc_cd")
+    orig_bytes = fix.bundle_path.read_bytes()
+
+    # Non-encryption flag bit (bit 1, deflate hint) in central directory is still accepted
+    p_non_enc = tmp_path / "non_enc_flag.firebundle"
+    p_non_enc.write_bytes(
+        _set_central_dir_flag_bit(bytearray(orig_bytes), 0x2, target_name=b"claims.json")
+    )
+    r_non_enc = verify_bundle(p_non_enc)
+    assert r_non_enc.level == Level.L1_INTACT
+    assert r_non_enc.problems == ()
+
+    # Encrypted bit (bit 0) in central directory must be refused before ZipFile.open is ever called
+    def _forbid_open(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("verify_bundle must refuse encrypted entries before opening members")
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", _forbid_open)
+
+    p_enc_all = tmp_path / "enc_all_cd.firebundle"
+    p_enc_all.write_bytes(_set_central_dir_flag_bit(bytearray(orig_bytes), 0x1))
+    r_all = verify_bundle(p_enc_all)
+    assert r_all.level is None
+    for member in MEMBERS:
+        assert any(member in msg and "encrypted" in msg.lower() for msg in r_all.problems)
+
+    p_enc_one = tmp_path / "enc_one_cd.firebundle"
+    p_enc_one.write_bytes(
+        _set_central_dir_flag_bit(bytearray(orig_bytes), 0x1, target_name=b"claims.json")
+    )
+    r_one = verify_bundle(p_enc_one)
+    assert r_one.level is None
+    assert any("claims.json" in msg and "encrypted" in msg.lower() for msg in r_one.problems)
+
+
+def _build_fixture_with_exact_effect(
+    tmp_path: Path, subdir: str, target_effect: float
+) -> _BundleFixture:
+    ws_dir = tmp_path / subdir
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    ws = open_workspace(ws_dir)
+    contract = _make_contract()
+    offsets = (-0.1, -0.05, -0.02, 0.02, 0.05, 0.1)
+    uids: list[str] = []
+    cids: list[str] = []
+    arms: list[str] = []
+    valids: list[datetime] = []
+    vals: list[float] = []
+    for i, (cid, off) in enumerate(zip(_CLUSTERS, offsets, strict=True)):
+        true_v = 10.0 + i * 0.5
+        for arm, val in (("cand", true_v), ("base", true_v + target_effect + off)):
+            uids.append(f"station:u{i}")
+            cids.append(cid)
+            arms.append(arm)
+            valids.append(_T0)
+            vals.append(val)
+    preds = make_predictions(
+        {"unit_id": uids, "cluster_id": cids, "arm": arms, "valid_at": valids, "prediction": vals},
+        units="degC",
+        synthetic=False,
+        run_id="run-intfloat",
+    )
+    truth = _make_truth()
+    run_record = _make_run_record(run_id=preds.run_id)
+    checks = _pass_checks()
+    declare(ws, contract, at=_T0)
+    record_look(ws, contract, preds, truth, at=_T0 + timedelta(minutes=1))
+    entries_pre = read_ledger(ws.ledger_path)
+    comparison, claim = build_evidence(contract, preds, truth, checks, entries_pre)
+    record_result(ws, claim, at=_T0 + timedelta(minutes=2))
+    entries = read_ledger(ws.ledger_path)
+    b_dir = tmp_path / f"out_{subdir}"
+    b_dir.mkdir(parents=True, exist_ok=True)
+    b_path = b_dir / "evidence.firebundle"
+    write_bundle(
+        b_path,
+        contract=contract,
+        predictions=preds,
+        truth=truth,
+        run_record=run_record,
+        checks=checks,
+        entries=entries,
+    )
+    return _BundleFixture(
+        contract=contract,
+        preds=preds,
+        truth=truth,
+        run_record=run_record,
+        checks=checks,
+        entries=entries,
+        comparison=comparison,
+        claim=claim,
+        bundle_path=b_path,
+    )
+
+
+def test_replay_bundle_compares_stored_whole_number_against_recomputed_float(
+    tmp_path: Path,
+) -> None:
+    """R8: step 5 accepts stored int 2 near recomputed float 2 and refuses it against 2.1."""
+    # Stored int 2 against recomputed float within REPLAY_REL_TOL of 2 -> L2_RECOMPUTED
+    fix_close = _build_fixture_with_exact_effect(tmp_path, "int_close", 2.0 + 1e-10)
+    base_close = _read_zip_members(fix_close.bundle_path)
+    r_close_doc = json.loads(base_close["results.json"].decode("utf-8"))
+    assert type(r_close_doc["effect"]) is float
+    assert r_close_doc["effect"] != 2.0
+    assert abs(r_close_doc["effect"] - 2.0) < REPLAY_REL_TOL * 2.0
+
+    r_close_int_bytes = _indep_json({**r_close_doc, "effect": 2}).encode("utf-8")
+    assert b'"effect":2,' in r_close_int_bytes
+    assert type(json.loads(r_close_int_bytes.decode("utf-8"))["effect"]) is int
+
+    p_close = _write_rehashed_bundle(
+        base_close,
+        tmp_path / "stored_int_2_close.firebundle",
+        replacements={"results.json": r_close_int_bytes},
+    )
+    rcpt_close = replay_bundle(p_close)
+    assert rcpt_close.level == Level.L2_RECOMPUTED
+    assert rcpt_close.problems == ()
+
+    # Stored int 2 against recomputed float 2.1 -> L1_INTACT with a problem on results.json effect
+    fix_far = _build_fixture_with_exact_effect(tmp_path, "int_far", 2.1)
+    base_far = _read_zip_members(fix_far.bundle_path)
+    r_far_doc = json.loads(base_far["results.json"].decode("utf-8"))
+    assert r_far_doc["effect"] == pytest.approx(2.1)
+
+    r_far_int_bytes = _indep_json({**r_far_doc, "effect": 2}).encode("utf-8")
+    assert b'"effect":2,' in r_far_int_bytes
+    assert type(json.loads(r_far_int_bytes.decode("utf-8"))["effect"]) is int
+
+    p_far = _write_rehashed_bundle(
+        base_far,
+        tmp_path / "stored_int_2_far.firebundle",
+        replacements={"results.json": r_far_int_bytes},
+    )
+    rcpt_far = replay_bundle(p_far)
+    assert rcpt_far.level == Level.L1_INTACT
+    assert any("results.json" in msg and "effect" in msg for msg in rcpt_far.problems)
