@@ -1,6 +1,6 @@
 # Standard file, owned by the outside checker. Commit unchanged.
 # A new version arrives with each stage block.
-stage = 3
+stage = 4
 package_root = "src/honua_fire"
 total_ceiling = 8000
 
@@ -33,6 +33,7 @@ total_ceiling = 8000
 modules = [
   "__init__.py", "contract.py", "predictions.py", "stats.py", "claims.py",
   "run.py", "sources.py", "modelcards.py", "fit.py", "asof.py", "leakage.py", "physics/",
+  "workspace.py", "ledger.py",
 ]
 
 # The complete public interface of each module, described in docs/API.md.
@@ -73,6 +74,12 @@ modules = [
 "asof.py" = ["check_asof"]
 "leakage.py" = [
   "CANARY_KINDS", "CanaryTask", "canary_tasks", "check_clusters_disjoint", "check_label_canary",
+]
+"workspace.py" = ["LEDGER_NAME", "Workspace", "open_workspace"]
+"ledger.py" = [
+  "GENESIS", "KINDS", "LedgerError", "Entry",
+  "read_ledger", "declare", "record_look", "record_result", "record_prior",
+  "claim_digest", "contains_head", "check_recorded", "exposure",
 ]
 "physics/__init__.py" = []
 "physics/_args.py" = []
@@ -117,6 +124,13 @@ RUN_SCHEMA = "honua.fire.run.v2"
 
 [constants."leakage.py"]
 CANARY_KINDS = ["mirror", "draw"]
+
+[constants."workspace.py"]
+LEDGER_NAME = "ledger.jsonl"
+
+[constants."ledger.py"]
+GENESIS = "0000000000000000000000000000000000000000000000000000000000000000"
+KINDS = ["declare", "look", "result", "prior"]
 
 [constants."physics/fwi.py"]
 DMC_DAY_LENGTH = [6.5, 7.5, 9.0, 12.8, 13.9, 13.9, 12.4, 10.9, 9.4, 8.0, 7.0, 6.0]

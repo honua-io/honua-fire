@@ -1,7 +1,7 @@
-# honua-fire interface, stages 2, 3a, 3b and 3c
+# honua-fire interface, stages 2, 3a, 3b, 3c and 4a
 
 Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build.
-Version 4. Text marked **(v4)** is new or changed since version 3; **(v3)** and **(v2)** mark what those versions brought. The last three sections list every change.
+Version 5. Text marked **(v5)** is new or changed since version 4; **(v4)**, **(v3)** and **(v2)** mark what those versions brought. The last four sections list every change.
 
 It lists every public name of the modules built so far. Each module sets `__all__` to exactly the names listed for it.
 `tests/standard/test_api.py` checks this, and the values of the public constants. Everything else starts with an underscore.
@@ -11,7 +11,7 @@ Common rules:
 - Every refusal raises `ValueError` or a subclass. Nothing returns a default in place of a refusal.
 - **(v2)** A value of the wrong kind is refused like any other bad value: text or a boolean where a number is expected, a number or text where a boolean is expected, one string where a sequence is expected.
 - Models are pydantic models that are frozen, reject unknown fields and use strict mode, so text is never read as a number or as true or false. Build one from text with `Model.model_validate_json(text)`.
-- No function reads the clock, the environment or the network. No function writes a file except the two `write_` functions.
+- No function reads the clock, the environment or the network. No function writes a file except the two `write_` functions and, **(v5)**, the four functions of ledger.py that add a line.
 - `__init__.py` exports `__version__` and nothing else.
 
 ## contract.py (rule R1)
@@ -526,6 +526,97 @@ The reason lists every finding of the status reported. For an answer that fails 
 For a task without an answer it names the label version of the task's truth. For a fold without a control, or whose control differs, it names the fold's scored clusters.
 For a scored cluster without a label or without a prediction it names the cluster, and for label versions that differ it names both.
 
+## workspace.py (the one folder tools write in; rule R12) **(v5)**
+
+```python
+LEDGER_NAME = "ledger.jsonl"
+
+@dataclass(frozen=True)
+class Workspace:
+    root: Path                              # absolute, links resolved
+    @property
+    def ledger_path(self) -> Path           # root / LEDGER_NAME
+    def resolve(self, relative: str | Path) -> Path
+
+def open_workspace(root: Path) -> Workspace
+```
+
+- `open_workspace` refuses a `root` that is not a `Path` or is not an existing folder. It creates nothing. `Workspace.root` is `root.resolve()`.
+- `resolve` returns the absolute path of a place inside the workspace, with links resolved. It creates nothing and the place need not exist. It refuses:
+  1. a value that is neither text nor a `Path`, and text that is empty, only spaces, or holds a backslash or a NUL character;
+  2. an absolute path, a path that starts with `~`, and a path with a `..` part, wherever the part stands;
+  3. a path that, with links resolved, lies outside `root`;
+  4. a path that names `root` itself, such as `"."`.
+- Every function of a later stage that writes a file on behalf of an agent takes its place from `resolve`.
+
+## ledger.py (every look recorded; rule R7) **(v5)**
+
+```python
+GENESIS = "0000000000000000000000000000000000000000000000000000000000000000"
+KINDS = ("declare", "look", "result", "prior")
+
+class LedgerError(ValueError)
+
+class Entry(BaseModel):
+    seq: int; ts: str; kind: str; contract_digest: str | None
+    payload: dict[str, Any]; prev: str; hash: str
+    def line(self) -> str                   # the line as stored, without the newline
+
+def read_ledger(path: Path) -> tuple[Entry, ...]
+def declare(workspace: Workspace, contract: Contract, *, at: datetime) -> Entry
+def record_look(workspace: Workspace, contract: Contract, predictions: PredictionSet, truth: TruthSet | None, *, at: datetime) -> Entry
+def record_result(workspace: Workspace, claim: Claim, *, at: datetime) -> Entry
+def record_prior(workspace: Workspace, namespace: str, clusters: Sequence[str], where: str, *, at: datetime) -> Entry
+def claim_digest(claim: Claim) -> str       # sha256_hex(canonical_json(claim.model_dump(mode="json")))
+def contains_head(entries: Sequence[Entry], head: str) -> bool
+def check_recorded(entries: Sequence[Entry], contract: Contract, predictions: PredictionSet, truth: TruthSet | None) -> CheckResult
+def exposure(entries: Sequence[Entry], contract: Contract, predictions: PredictionSet, truth: TruthSet | None) -> Exposure
+```
+
+The ledger of a workspace is the file `workspace.ledger_path`. Nothing else is a ledger.
+
+**The file.** UTF-8. Each line is `canonical_json(document)` followed by one `"\n"`, where `document` has exactly the keys
+`seq`, `ts`, `kind`, `contract_digest`, `payload`, `prev` and `hash`:
+
+- `seq` counts the lines from 0.
+- `ts` is text of the form `YYYY-MM-DDTHH:MM:SS.ffffffZ`, the time the caller gave, in UTC. Times need not increase: the clock is the caller's and proves nothing.
+- `prev` is the `hash` of the line before, and `GENESIS` on the first line.
+- `hash` is `sha256_hex(canonical_json(document without "hash"))`.
+- `contract_digest` is `None` on a `prior` line and 64 lower-case hex characters on the others.
+
+The payload of each kind has exactly these keys:
+
+| Kind | Payload | Further rules |
+|---|---|---|
+| `declare` | `contract`: the contract as `model_dump(mode="json")` | It validates as a `Contract`, its digest is `contract_digest`, and no earlier line declares that digest |
+| `look` | `run_id`; `clusters`: the cluster ids of the predictions, sorted, each once; `predictions_digest`; `truth_digest`, `None` when there is no truth | An earlier line declares `contract_digest` |
+| `result` | `run_id`; `verdict`: the verdict's name; `claim_digest` | An earlier `look` line has the same `contract_digest` and `run_id` |
+| `prior` | `namespace`: matches `[a-z][a-z0-9_]*`; `clusters`: sorted, each once, not empty; `where`: text, not empty | |
+
+`read_ledger` returns the lines of a whole, valid file, in order. A file that does not exist reads as `()`: that is a ledger nobody has written to. It raises `LedgerError` for anything else that is not exactly as described above: a last line without its newline, an empty line, a line that is not in canonical form, a key given twice, a wrong `seq`, `prev` or `hash`, an unknown kind, a payload with a missing or an extra key, a value of the wrong kind, a broken rule of the table. One changed, removed, added or moved line therefore makes the whole file unreadable, with one exception: the newest lines can be cut off, or written again with fresh hashes, and the file still reads. `contains_head` is for that.
+
+**Adding a line.** The four writers add one line and return it. Each:
+
+1. refuses an `at` that is not a `datetime` with a time zone, and any argument of the wrong kind, before it touches the file;
+2. refuses when `workspace.ledger_path` is a symbolic link;
+3. takes an exclusive lock on the file, reads and checks the whole file as `read_ledger` does, adds its line, forces it to disk and releases the lock. A file that fails the check is left as it is and the `LedgerError` is raised;
+4. creates the file when it does not exist.
+
+Writers in several processes at once lose no line and leave a valid file. A refused call adds nothing.
+
+- `declare` adds a `declare` line. When the ledger already declares this digest it adds nothing and returns the line that is there.
+- `record_look` adds a `look` line with `predictions.run_id`, the distinct values of the `cluster_id` column of the predictions, `predictions.digest()` and `truth.digest()`. It refuses with `LedgerError` when the ledger does not declare `contract.digest()`. It adds a line on every call, also when an equal look is already there: every look is recorded.
+- `record_result` adds a `result` line for `claim.contract_digest` and `claim.run_id`. It refuses with `LedgerError` when no `look` line has that digest and run id.
+- `record_prior` enters clusters that were examined before this tool existed. `clusters` is a list or a tuple of non-empty texts, not empty; it is stored sorted with each id once.
+
+**Reading.** These three take the entries `read_ledger` returned and read no file.
+
+- `contains_head(entries, head)` is true when `head` is `GENESIS` or the `hash` of one of the entries. A bundle carries the head of its ledger; a ledger that no longer contains that head has lost lines or is another ledger. A `head` that is not 64 lower-case hex characters is refused.
+- `check_recorded` returns the check `ledger.recorded`. A look *matches* when its `contract_digest`, `run_id`, `predictions_digest` and `truth_digest` equal those of the arguments. `PASS` when a look matches; otherwise `FAIL`, with a reason. It never returns another status and carries no stamp.
+- `exposure` describes the first matching look, and refuses with `LedgerError` when none matches. With `namespace` the cluster namespace of `contract`:
+  - `clusters_seen_before` holds, sorted, each cluster of that look that an earlier line also holds under the same namespace, where an earlier line is a `prior` line with this namespace, or a `look` line that has a truth digest, whose contract has this cluster namespace, and which is not an equal look (same contract digest, predictions digest and truth digest). A look without truth has seen no outcome and counts for nothing. The run id plays no part beyond the digests.
+  - `declared_before_look` is true unless the question was changed after a look. Follow `supersedes` from `contract` through the contracts the ledger declares. It is false when a contract on that path is not declared in the ledger, or has a `look` line with a truth digest that stands before the `declare` line of `contract`. A contract that supersedes nothing gives true.
+
 ## physics/ (reference formulas; rule R10) **(v4)**
 
 A folder with exactly five files: `__init__.py` and `_args.py`, which have no public name, and the three modules below.
@@ -537,7 +628,7 @@ Rules for every function:
 - Each argument has a closed range, given below and in `tests/standard/physics_reference.py`. A value outside it is refused. Nothing is limited to the range in silence. The limits that a source prescribes inside a formula are part of the formula and are listed with it.
 - `month` is an `int` from 1 to 12; `7.0` is refused.
 - Each coefficient listed under `ONCE` in `tests/standard/physics_reference.py` is written once in the whole package. Where two formulas share a term, they share the code.
-- The docstring of each public function names its source by author, year and equation number.
+- The docstring of each public function names its source by author, year and equation number, **(v5)** or table number where the source gives the formula in a table.
 
 ### physics/humidity.py
 
@@ -547,10 +638,10 @@ def relative_humidity_pct(temp_c: float, dewpoint_c: float) -> float
 def vapour_pressure_deficit_hpa(temp_c: float, rh_pct: float) -> float
 ```
 
-Source: Alduchov and Eskridge 1996, the form they call AEKR, over water. `temp_c` and `dewpoint_c` from -40 to 50, the range for which the source states its error; `rh_pct` from 0 to 100.
+Source: Alduchov and Eskridge 1996 (report DOE/ER/61011-T6, "Improved Magnus' form approximation of saturation vapor pressure"), Table II, the form they call AEKR, over water. **(v5)** The three docstrings cite Table II of that report and no equation number. `temp_c` and `dewpoint_c` from -40 to 50, the range for which the source states its error; `rh_pct` from 0 to 100.
 
 - `saturation_vapour_pressure_hpa`: `6.1094 * exp(17.625 * t / (243.04 + t))`.
-- `relative_humidity_pct`: 100 times the saturation pressure at the dewpoint over that at the air temperature. A dewpoint above the air temperature is refused.
+- `relative_humidity_pct`: 100 times the saturation pressure at the dewpoint over that at the air temperature. A dewpoint above the air temperature is refused. **(v5)** The message of a refused `dewpoint_c` names `dewpoint_c`.
 - `vapour_pressure_deficit_hpa`: the saturation pressure times `(1 - rh_pct / 100)`.
 
 ### physics/moisture.py
@@ -704,3 +795,16 @@ leakage.py, behaviour the builder chose and version 4 now states. No change to t
 4. `weights_licence` of a rerun may differ from the baseline's.
 
 Line ceilings: unchanged. physics/ has 800 lines for the folder.
+
+## Changes in version 5
+
+New modules: workspace.py and ledger.py. Both are stage 4a.
+
+physics/humidity.py, two small changes:
+
+1. The three docstrings cite Table II of the report of Alduchov and Eskridge and no equation number. Version 4 asked for an equation number and gave none; the report gives this formula in a table.
+2. A `dewpoint_c` outside its range is refused with a message that names `dewpoint_c`, not `temp_c`.
+
+leakage.py: no change. For the record, version 4 meant what the builder did: each rerun is a 2-tuple, and the whole of `reruns` is checked before the other arguments.
+
+Line ceilings: unchanged.
