@@ -33,6 +33,7 @@ from honua_fire.contract import (
     cluster_digest,
     load_contract,
     min_clusters_floor,
+    read_document,
     sha256_hex,
 )
 
@@ -473,3 +474,75 @@ def test_load_contract_refuses_non_json_yaml_types(tmp_path: Path) -> None:
     date_yaml.write_text(yaml_text, encoding="utf-8")
     with pytest.raises(ValueError):
         load_contract(date_yaml)
+
+
+def test_read_document_known_canonical_answers_and_case_insensitive_suffix(tmp_path: Path) -> None:
+    """SEAM: read_document returns identical canonical JSON for json, yaml, yml, and uppercase."""
+    expected = '{"a":[1,true,null,"caf\\u00e9"],"b":{"x":2,"y":"2024-07-01"}}'
+    json_text = '{\n  "b": {"y": "2024-07-01", "x": 2},\n  "a": [1, true, null, "caf\u00e9"]\n}\n'
+    yaml_text = 'b:\n  y: "2024-07-01"\n  x: 2\na:\n  - 1\n  - true\n  - null\n  - "caf\u00e9"\n'
+    for name, text in (
+        ("doc.json", json_text),
+        ("doc.yaml", yaml_text),
+        ("doc.yml", yaml_text),
+        ("doc.JSON", json_text),
+        ("doc.YAML", yaml_text),
+        ("doc.YML", yaml_text),
+    ):
+        path = tmp_path / name
+        path.write_text(text, encoding="utf-8")
+        assert read_document(path) == expected
+
+
+def test_read_document_refusals_and_load_contract_duplicate_keys(tmp_path: Path) -> None:
+    """SEAM: read_document refuses bad suffixes, duplicates, multi-doc, non-text keys, and dates."""
+    cases: list[tuple[str, str]] = [
+        ("other.txt", '{"a": 1}'),
+        ("dup_top.json", '{"a": 1, "a": 2}'),
+        ("dup_nested.json", '{"outer": {"k": 1, "k": 2}}'),
+        ("dup_list.json", '{"items": [{"k": 1, "k": 2}]}'),
+        ("nan.json", '{"x": NaN}'),
+        ("inf.json", '{"x": Infinity}'),
+        ("dup_top.yaml", "a: 1\na: 2\n"),
+        ("dup_nested.yaml", 'outer:\n  k: 1\n  "k": 2\n'),
+        ("dup_list.yaml", "items:\n  - k: 1\n    k: 2\n"),
+        ("two_docs.yaml", "a: 1\n---\nb: 2\n"),
+        ("int_key.yaml", "1: value\n"),
+        ("bool_key.yaml", "true: value\n"),
+        ("null_key.yaml", "null: value\n"),
+        ("seq_key.yaml", "[1, 2]: value\n"),
+        ("unquoted_date.yaml", "day: 2024-07-01\n"),
+        ("unquoted_timestamp.yaml", "ts: 2024-07-01T00:00:00Z\n"),
+        ("nan.yaml", "x: .nan\n"),
+        ("inf.yaml", "x: .inf\n"),
+        ("cyclic.yaml", "a: &loop [*loop]\n"),
+    ]
+    for name, content in cases:
+        path = tmp_path / name
+        path.write_text(content, encoding="utf-8")
+        with pytest.raises(ValueError):
+            read_document(path)
+
+    with pytest.raises(OSError):
+        read_document(tmp_path / "does_not_exist.json")
+    with pytest.raises(ValueError):
+        read_document(123)  # type: ignore[arg-type]
+
+    # load_contract refuses duplicate keys in both JSON and YAML
+    raw = _base_contract_dict()
+    dup_json = json.dumps(raw)[:-1] + ',"study_id":"duplicate"}'
+    p_json = tmp_path / "dup_contract.json"
+    p_json.write_text(dup_json, encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_contract(p_json)
+
+    dup_yaml = yaml.safe_dump(raw) + "\nstudy_id: duplicate\n"
+    p_yaml = tmp_path / "dup_contract.yaml"
+    p_yaml.write_text(dup_yaml, encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_contract(p_yaml)
+
+    # Non-cyclic YAML alias reuse succeeds
+    alias_yaml = tmp_path / "alias.yaml"
+    alias_yaml.write_text("a: &shared\n  k: 1\nb: *shared\n", encoding="utf-8")
+    assert read_document(alias_yaml) == '{"a":{"k":1},"b":{"k":1}}'

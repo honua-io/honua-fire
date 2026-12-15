@@ -457,3 +457,27 @@ def test_decide_refuses_non_bool_truth_available() -> None:
     for bad_flag in ("true", "false", 1, 0):
         with pytest.raises(ValueError):
             decide(contract, _all_pass(), comp, truth_available=bad_flag)  # type: ignore[arg-type]
+
+
+def test_claim_checks_ordered_by_required_checks() -> None:
+    """R6: Claim.checks stores results in REQUIRED_CHECKS order for full and partial subsets."""
+    contract = _make_contract()
+    comp = _make_comparison(contract)
+    exp = Exposure(declared_before_look=True)
+
+    reversed_all = list(reversed(_all_pass()))
+    assert tuple(c.check for c in reversed_all) != REQUIRED_CHECKS
+    claim_full = build_claim(contract, reversed_all, comp, exp, run_id="run-ord-1")
+    assert tuple(c.check for c in claim_full.checks) == REQUIRED_CHECKS
+
+    partial_shuffled = [
+        CheckResult(check="ledger.recorded", status=CheckStatus.PASS),
+        CheckResult(check="time.asof", status=CheckStatus.PASS),
+        CheckResult(check="fit.model", status=CheckStatus.PASS),
+    ]
+    claim_partial = build_claim(contract, partial_shuffled, comp, exp, run_id="run-ord-2")
+    assert tuple(c.check for c in claim_partial.checks) == (
+        "fit.model",
+        "time.asof",
+        "ledger.recorded",
+    )

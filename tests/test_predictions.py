@@ -541,3 +541,38 @@ def test_align_refuses_empty_duplicate_arms_and_extra_prediction_unit() -> None:
     )
     with pytest.raises(FormatError):
         align(preds, truth_fewer, ("cand", "base"))
+
+
+def test_make_predictions_refuses_equal_char_string_arm_and_null_id_in_parquet(
+    tmp_path: Path,
+) -> None:
+    """SEAM: arm given as one string of equal characters and null id column in Parquet fail."""
+    t3 = datetime(2024, 7, 2, 0, 0, 0, tzinfo=UTC)
+    base_cols: dict[str, Any] = {
+        "unit_id": ["raws:u1", "raws:u2", "raws:u3"],
+        "cluster_id": ["fire:c1", "fire:c1", "fire:c2"],
+        "arm": ["a", "a", "a"],
+        "valid_at": [T1, T2, t3],
+        "prediction": [1.0, 2.0, 3.0],
+    }
+    accepted = make_predictions(base_cols, units="u", synthetic=False, run_id="r1")
+    assert accepted.arms == ("a",)
+
+    bad_str_arm = dict(base_cols)
+    bad_str_arm["arm"] = "aaa"
+    with pytest.raises(FormatError):
+        make_predictions(bad_str_arm, units="u", synthetic=False, run_id="r1")
+
+    # Null inside an id column in Parquet
+    truth = make_truth(_truth_cols(), units="pct", synthetic=False, label_version="v1")
+    null_id_tbl = pa.table(
+        {
+            "unit_id": pa.array(["raws:u1", None], type=pa.string()),
+            "cluster_id": pa.array(["fire:c1", "fire:c2"], type=pa.string()),
+            "truth": pa.array([1.0, 2.0], type=pa.float64()),
+        }
+    ).replace_schema_metadata(truth.table.schema.metadata)
+    p_null_id = tmp_path / "null_id.parquet"
+    pq.write_table(null_id_tbl, p_null_id)
+    with pytest.raises(FormatError):
+        read_truth(p_null_id)
