@@ -998,3 +998,107 @@ def test_check_label_canary_control_edge_cases_columns_and_precedence() -> None:
     ):
         with pytest.raises(ValueError):
             bad_call()
+
+
+def test_canary_tasks_draw_uses_attempt_zero_when_it_changes_label() -> None:
+    """R4: canary_tasks uses draw attempt 0 directly when attempt 0 changes a fold label."""
+    truth = _truth(
+        [
+            ("raws:u0", "fire:a", 0.0),
+            ("raws:u1", "fire:a", 1.0),
+            ("raws:u2", "fire:b", 2.0),
+            ("raws:u3", "fire:b", 3.0),
+            ("raws:u4", "fire:c", 4.0),
+            ("raws:u5", "fire:c", 5.0),
+        ],
+        units="k",
+        label_version="lv-a0",
+    )
+    base_digest = truth.digest()
+    orig_units = [f"raws:u{i}" for i in range(6)]
+    orig_labels = [float(i) for i in range(6)]
+
+    # Independently work out attempt 0 and attempt 1 for fold 0 (fire:a -> indices 0, 1)
+    def _draw_at(attempt: int) -> list[float]:
+        out = list(orig_labels)
+        for idx in (0, 1):
+            digest = hashlib.sha256(
+                f"{base_digest}:{attempt}:{orig_units[idx]}".encode()
+            ).hexdigest()
+            out[idx] = orig_labels[int(digest[:16], 16) % len(orig_units)]
+        return out
+
+    attempt0_labels = _draw_at(0)
+    attempt1_labels = _draw_at(1)
+    assert attempt0_labels != orig_labels  # attempt 0 already changes at least one label
+    assert attempt0_labels != attempt1_labels  # distinguishes attempt 0 from attempt 1
+
+    folds = (
+        Fold(scored=("fire:a",), fitted_on=("fire:b", "fire:c"), labels_until=None),
+        Fold(scored=("fire:b", "fire:c"), fitted_on=("fire:a",), labels_until=None),
+    )
+    tasks = canary_tasks(_record("base-a0", folds, label_version="lv-a0"), truth)
+    draw_f0 = [t for t in tasks if t.fold == 0 and t.kind == "draw"][0]
+    assert draw_f0.truth.table.column("truth").to_pylist() == attempt0_labels
+
+
+def test_check_label_canary_v4_units_unusable_and_reruns_checked_first() -> None:
+    """R4: rerun with other units is unusable without FAIL and bad reruns are refused first."""
+    base_rec, base_preds, truth, tasks, clean_reruns = _make_clean_canary_setup()
+
+    # Tuple of valid pairs is accepted just like a list
+    assert (
+        check_label_canary(base_rec, base_preds, truth, tuple(clean_reruns)).status
+        == CheckStatus.PASS
+    )
+
+    # Condition 7: rerun whose predictions have other units is unusable, named, and does not FAIL
+    diff_rows_f0 = [("raws:u1", "fire:a", "cand", T0, 99.0), ("raws:u2", "fire:a", "cand", T0, 0.8)]
+    wrong_units_ans = (
+        _record("bad-units-ans", (base_rec.folds[0],), label_version=tasks[0].truth.label_version),
+        _preds("bad-units-ans", diff_rows_f0, units="c"),
+    )
+    res_units = check_label_canary(base_rec, base_preds, truth, [*clean_reruns, wrong_units_ans])
+    assert res_units.status == CheckStatus.NOT_RUN
+    assert "bad-units-ans" in res_units.reason
+
+    # Also when replacing the only answer for task 0 with a differing wrong-units rerun -> NOT_RUN
+    res_units_only = check_label_canary(
+        base_rec, base_preds, truth, [clean_reruns[0], wrong_units_ans, *clean_reruns[2:]]
+    )
+    assert res_units_only.status == CheckStatus.NOT_RUN
+    assert "bad-units-ans" in res_units_only.reason
+
+    # PredictionSet holds a pyarrow.Table so valid pairs are unhashable; use sets of other values
+    with pytest.raises(TypeError):
+        hash(clean_reruns[0])
+
+    bad_containers: tuple[object, ...] = (
+        set(),
+        {("a", "b")},
+        {},
+        {"a": "b"},
+        "not-a-list",
+    )
+    # Unfitted record (would otherwise return NOT_APPLICABLE) and wrong label_version (NOT_RUN)
+    unfit_rec = _record(
+        "unfit", (Fold(scored=("fire:a", "fire:b"), fitted_on=(), labels_until=None),), fitted=False
+    )
+    other_truth = _truth(
+        [
+            ("raws:u1", "fire:a", 0.0),
+            ("raws:u2", "fire:a", 1.0),
+            ("raws:u3", "fire:b", 1.0),
+            ("raws:u4", "fire:b", 0.0),
+        ],
+        label_version="labels-other",
+    )
+    for bad_reruns in bad_containers:
+        with pytest.raises(ValueError, match="reruns"):
+            check_label_canary(base_rec, base_preds, truth, bad_reruns)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="reruns"):
+            check_label_canary(unfit_rec, base_preds, truth, bad_reruns)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="reruns"):
+            check_label_canary(base_rec, base_preds, other_truth, bad_reruns)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="reruns"):
+            check_label_canary("wrong", "wrong", "wrong", bad_reruns)  # type: ignore[arg-type]
