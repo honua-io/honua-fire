@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
 
 from honua_fire.claims import (
@@ -9,6 +11,7 @@ from honua_fire.claims import (
     REQUIRED_CHECKS,
     CheckResult,
     CheckStatus,
+    Claim,
     Exposure,
     Stamp,
     Verdict,
@@ -27,13 +30,16 @@ from honua_fire.contract import (
     Metric,
     MetricSpec,
     Rule,
+    Shape,
     Split,
     SplitKind,
     Status,
     Timing,
     TimingMode,
+    cluster_digest,
 )
-from honua_fire.stats import Comparison, Interval
+from honua_fire.predictions import make_predictions, make_truth
+from honua_fire.stats import Comparison, Interval, compare
 
 DIGEST_A = "a" * 64
 
@@ -48,6 +54,7 @@ def _make_contract(
     synthetic: bool = False,
     min_clusters: int = 6,
     undefined_allowed: int = 0,
+    null_shape: Shape = Shape.NORMAL,
 ) -> Contract:
     decision = (
         Decision(rule=Rule.DIRECTIONAL, minimum_meaningful_effect=bar)
@@ -69,6 +76,7 @@ def _make_contract(
             family_size=1,
             min_clusters=min_clusters,
             undefined_clusters_allowed=undefined_allowed,
+            null_shape=null_shape,
         ),
         timing=Timing(mode=timing),
         split=Split(
@@ -545,3 +553,180 @@ def test_stage5d_missing_or_failed_new_required_checks(new_check: str) -> None:
     assert claim_failed.verdict == Verdict.INVALID_EVALUATION
     assert any(new_check in r for r in claim_failed.reasons)
     assert claim_failed.effect is None and claim_failed.interval_low is None
+
+
+def test_stage5e_missing_or_failed_design_check() -> None:
+    """R6: omitting design.error_rate gives INSUFFICIENT_EVIDENCE and failing gives INVALID."""
+    contract = _make_contract(status=Status.CONFIRMATORY)
+    comp = _make_comparison(contract)
+    exp = Exposure(declared_before_look=True)
+
+    without_design = [c for c in _all_pass() if c.check != "design.error_rate"]
+    claim_missing = build_claim(contract, without_design, comp, exp, run_id="run-5e-miss")
+    assert claim_missing.verdict == Verdict.INSUFFICIENT_EVIDENCE
+    assert any("design.error_rate" in r for r in claim_missing.reasons)
+    assert claim_missing.effect is None and claim_missing.interval_low is None
+
+    failed_design = _all_pass(
+        **{
+            "design.error_rate": CheckResult(
+                check="design.error_rate",
+                status=CheckStatus.FAIL,
+                reason="design failed",
+            )
+        }
+    )
+    claim_failed = build_claim(contract, failed_design, comp, exp, run_id="run-5e-fail")
+    assert claim_failed.verdict == Verdict.INVALID_EVALUATION
+    assert any("design.error_rate" in r for r in claim_failed.reasons)
+    assert claim_failed.effect is None and claim_failed.interval_low is None
+
+
+@pytest.mark.parametrize(
+    ("rule", "bar", "equal_diff", "tweaked_first", "expected_after"),
+    [
+        (Rule.DIRECTIONAL, 0.1, 0.5, 0.55, Verdict.SUPERIOR),
+        (Rule.DIRECTIONAL, 0.1, -0.5, -0.55, Verdict.INFERIOR),
+        (Rule.EQUIVALENCE, 0.5, 0.0, 0.02, Verdict.PRACTICALLY_EQUIVALENT),
+    ],
+)
+def test_stage5e_zero_width_interval_is_insufficient_evidence(
+    rule: Rule,
+    bar: float,
+    equal_diff: float,
+    tweaked_first: float,
+    expected_after: Verdict,
+) -> None:
+    """R6: six equal cluster differences yield INSUFFICIENT_EVIDENCE until one difference varies."""
+    clusters = [f"fire:c{i}" for i in range(6)]
+    units = [f"raws:u{i}" for i in range(6)]
+    decision = (
+        Decision(rule=Rule.DIRECTIONAL, minimum_meaningful_effect=bar)
+        if rule == Rule.DIRECTIONAL
+        else Decision(rule=Rule.EQUIVALENCE, equivalence_margin=bar)
+    )
+    contract = Contract(
+        schema_version=SCHEMA_VERSION,
+        contract_id="ctr-zero-width",
+        study_id="study-zero-width",
+        question="Does cand beat base?",
+        unit=Entity(namespace="raws", description="station-hour"),
+        cluster=Entity(namespace="fire", description="fire"),
+        arms=Arms(candidate="cand", baseline="base"),
+        metric=MetricSpec(name=Metric.MAE, units="pct"),
+        decision=decision,
+        inference=Inference(alpha=0.05, family_size=1, min_clusters=6, null_shape=Shape.NORMAL),
+        timing=Timing(mode=TimingMode.FORECAST),
+        split=Split(
+            kind=SplitKind.HOLDOUT,
+            scored_clusters_digest=cluster_digest(clusters),
+            enrolment_digest=DIGEST_A,
+        ),
+        status=Status.CONFIRMATORY,
+    )
+    t_valid = datetime(2026, 7, 1, 12, 0, tzinfo=UTC)
+    truth = make_truth(
+        {"unit_id": units, "cluster_id": clusters, "truth": [10.0] * 6},
+        units="pct",
+        synthetic=False,
+        label_version="lbl-zw",
+    )
+
+    def _preds_with_diffs(diffs: list[float]) -> Claim:
+        # MAE orientation: diff = base_err - cand_err. Set cand_err = 1.0, base_err = 1.0 + d.
+        cand_p = [10.0 + 1.0 for _ in diffs]
+        base_p = [10.0 + 1.0 + d for d in diffs]
+        preds = make_predictions(
+            {
+                "unit_id": units + units,
+                "cluster_id": clusters + clusters,
+                "arm": ["cand"] * 6 + ["base"] * 6,
+                "valid_at": [t_valid] * 12,
+                "prediction": cand_p + base_p,
+            },
+            units="pct",
+            synthetic=False,
+            run_id="run-zw",
+        )
+        comp = compare(contract, preds, truth)
+        return build_claim(
+            contract, _all_pass(), comp, Exposure(declared_before_look=True), run_id="run-zw"
+        )
+
+    claim_equal = _preds_with_diffs([equal_diff] * 6)
+    assert claim_equal.verdict == Verdict.INSUFFICIENT_EVIDENCE
+    assert claim_equal.effect is None
+    assert claim_equal.interval_low is None
+    assert claim_equal.interval_high is None
+    assert claim_equal.wins is None and claim_equal.losses is None and claim_equal.ties is None
+    assert claim_equal.worst_cluster is None and claim_equal.worst_difference is None
+    assert any("zero width" in r.lower() or "spread" in r.lower() for r in claim_equal.reasons)
+
+    claim_varied = _preds_with_diffs([tweaked_first] + [equal_diff] * 5)
+    assert claim_varied.verdict == expected_after
+    assert claim_varied.effect is not None
+    assert claim_varied.interval_low is not None and claim_varied.interval_high is not None
+    assert claim_varied.interval_low < claim_varied.interval_high
+
+
+def test_stage5e_null_shape_in_claim_wording_does_not_show_and_v1_refused() -> None:
+    """R6: deciding wordings and every does_not_show state null_shape; v1 claim JSON is refused."""
+    exp = Exposure(declared_before_look=True)
+    deciding_cases = (
+        (Rule.DIRECTIONAL, 0.1, 0.2, 0.4, 0.3, Verdict.SUPERIOR, Shape.NORMAL),
+        (Rule.DIRECTIONAL, 0.1, -0.4, -0.2, -0.3, Verdict.INFERIOR, Shape.HEAVY_TAILED),
+        (Rule.EQUIVALENCE, 0.5, -0.1, 0.1, 0.0, Verdict.PRACTICALLY_EQUIVALENT, Shape.NORMAL),
+        (Rule.DIRECTIONAL, 0.1, -0.05, 0.2, 0.075, Verdict.INCONCLUSIVE, Shape.HEAVY_TAILED),
+    )
+    for rule, bar, low, high, effect, expected_verdict, shape in deciding_cases:
+        ctr = _make_contract(rule=rule, bar=bar, null_shape=shape)
+        comp = _make_comparison(ctr, low=low, high=high, effect=effect)
+        claim = build_claim(ctr, _all_pass(), comp, exp, run_id="run-shape")
+        phrase = f"assumed shape of cluster differences: {shape.value}"
+        assert claim.verdict == expected_verdict
+        assert claim.schema_version == "honua.fire.claim.v2"
+        assert claim.null_shape == shape
+        assert phrase in claim.wording
+        assert any(
+            phrase in entry and "assumption" in entry.lower() and "not tested" in entry.lower()
+            for entry in claim.does_not_show
+        )
+
+    # All three non-deciding verdicts also carry null_shape and state it in does_not_show
+    ctr_skew = _make_contract(null_shape=Shape.LEFT_SKEWED)
+    phrase_skew = "assumed shape of cluster differences: left_skewed"
+    claim_invalid = build_claim(
+        ctr_skew,
+        _all_pass(
+            **{
+                "design.error_rate": CheckResult(
+                    check="design.error_rate", status=CheckStatus.FAIL, reason="left_skewed failed"
+                )
+            }
+        ),
+        _make_comparison(ctr_skew),
+        exp,
+        run_id="run-inv",
+    )
+    claim_no_truth = build_claim(
+        ctr_skew, _all_pass(), None, exp, run_id="run-nt", truth_available=False
+    )
+    claim_insuff = build_claim(
+        ctr_skew,
+        _all_pass(),
+        _make_comparison(ctr_skew, low=0.3, high=0.3, effect=0.3),
+        exp,
+        run_id="run-ins",
+    )
+    for claim in (claim_invalid, claim_no_truth, claim_insuff):
+        assert claim.null_shape == Shape.LEFT_SKEWED
+        assert any(
+            phrase_skew in entry and "assumption" in entry.lower() and "not tested" in entry.lower()
+            for entry in claim.does_not_show
+        )
+
+    # Claim v1 JSON is refused
+    dumped = claim_invalid.model_dump(mode="json")
+    dumped["schema_version"] = "honua.fire.claim.v1"
+    with pytest.raises(ValueError):
+        Claim.model_validate(dumped)

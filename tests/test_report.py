@@ -32,6 +32,7 @@ from honua_fire.contract import (
     Metric,
     MetricSpec,
     Rule,
+    Shape,
     Split,
     SplitKind,
     Status,
@@ -115,7 +116,7 @@ def _write_study_inputs(
     write_enrolment(enrolment, ws_dir / "enrolment.parquet")
 
     contract = Contract(
-        schema_version="honua.fire.contract.v3",
+        schema_version="honua.fire.contract.v4",
         contract_id=f"c_{verdict_kind}",
         study_id="study_report",
         question=f"Does cand beat base on 10-hour fuel moisture ({verdict_kind})?",
@@ -124,7 +125,9 @@ def _write_study_inputs(
         arms=Arms(candidate="cand", baseline="base"),
         metric=MetricSpec(name=Metric.MAE, units="pct"),
         decision=decision,
-        inference=Inference(alpha=0.05, family_size=1, min_clusters=min_clusters),
+        inference=Inference(
+            alpha=0.05, family_size=1, min_clusters=min_clusters, null_shape=Shape.NORMAL
+        ),
         timing=Timing(mode=TimingMode.FORECAST),
         split=Split(
             kind=SplitKind.HOLDOUT,
@@ -323,7 +326,7 @@ def _make_sample_claim(
     """Build a valid Claim with controlled numeric fields for check_numbers tests."""
     clusters = [f"fire:c{i:02d}" for i in range(n_clusters)]
     contract = Contract(
-        schema_version="honua.fire.contract.v3",
+        schema_version="honua.fire.contract.v4",
         contract_id=contract_id,
         study_id=study_id,
         question=question,
@@ -332,7 +335,7 @@ def _make_sample_claim(
         arms=Arms(candidate=candidate, baseline=baseline),
         metric=MetricSpec(name=Metric.MAE, units=units),
         decision=Decision(rule=Rule.DIRECTIONAL, minimum_meaningful_effect=bar),
-        inference=Inference(alpha=alpha, family_size=1, min_clusters=6),
+        inference=Inference(alpha=alpha, family_size=1, min_clusters=6, null_shape=Shape.NORMAL),
         timing=Timing(mode=TimingMode.FORECAST),
         split=Split(
             kind=SplitKind.HOLDOUT,
@@ -343,9 +346,9 @@ def _make_sample_claim(
     )
     unit_ids = [f"u:{i}" for i in range(n_clusters)]
     truth_vals = [10.0] * n_clusters
-    # Construct cluster differences with known values, then override Claim fields if needed
+    # Construct cluster differences with varying values so the interval has width
     cand_preds = [10.0] * n_clusters
-    base_preds = [10.5] * n_clusters
+    base_preds = [10.5 + 0.05 * i for i in range(n_clusters)]
     preds = make_predictions(
         {
             "unit_id": unit_ids + unit_ids,
@@ -375,6 +378,7 @@ def _make_sample_claim(
         CheckResult(check="split.label_canary", status=CheckStatus.PASS),
         CheckResult(check="inputs.present", status=CheckStatus.PASS),
         CheckResult(check="population.complete", status=CheckStatus.PASS),
+        CheckResult(check="design.error_rate", status=CheckStatus.PASS),
         CheckResult(check="ledger.recorded", status=CheckStatus.PASS),
     )
     base_claim = build_claim(

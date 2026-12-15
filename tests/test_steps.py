@@ -25,6 +25,7 @@ from honua_fire.contract import (
     Metric,
     MetricSpec,
     Rule,
+    Shape,
     Split,
     SplitKind,
     Status,
@@ -33,6 +34,7 @@ from honua_fire.contract import (
     canonical_json,
     cluster_digest,
 )
+from honua_fire.design import check_design
 from honua_fire.enrolment import (
     check_population,
     check_unit_times,
@@ -118,6 +120,7 @@ def _build_study_files(
     pred_run_id: str | None = None,
     truth_units: str = "pct",
     contract_id: str = "c_main",
+    null_shape: Shape = Shape.NORMAL,
 ) -> dict[str, Any]:
     """Write a complete, consistent study into ws_dir and return its Python objects and paths."""
     ws_dir.mkdir(parents=True, exist_ok=True)
@@ -145,7 +148,7 @@ def _build_study_files(
         }
     )
     contract = Contract(
-        schema_version="honua.fire.contract.v3",
+        schema_version="honua.fire.contract.v4",
         contract_id=contract_id,
         study_id="study_ca",
         question="Does cand reduce MAE compared with base on 10-hour fuel moisture?",
@@ -154,7 +157,7 @@ def _build_study_files(
         arms=Arms(candidate="cand", baseline="base"),
         metric=MetricSpec(name=Metric.MAE, units="pct"),
         decision=Decision(rule=Rule.DIRECTIONAL, minimum_meaningful_effect=0.2),
-        inference=Inference(alpha=0.05, family_size=1, min_clusters=6),
+        inference=Inference(alpha=0.05, family_size=1, min_clusters=6, null_shape=null_shape),
         timing=Timing(mode=TimingMode.FORECAST),
         split=Split(
             kind=SplitKind.HOLDOUT,
@@ -320,6 +323,7 @@ def _direct_compose_study(
         check_label_canary(study["record"], study["preds"], study["truth"], reruns_obj),
         check_inputs_present(study["record"], study["preds"]),
         check_population(study["contract"], study["enrolment"], study["preds"], study["truth"]),
+        check_design(study["contract"]),
     )
     ledger_declare(ref_ws, study["contract"], at=_AT_DECLARE)
     ev = evidence_of(
@@ -376,6 +380,7 @@ def test_whole_study_end_to_end_and_byte_exact_ledger(tmp_path: Path) -> None:
         "split.clusters_disjoint",
         "inputs.present",
         "population.complete",
+        "design.error_rate",
     ]
     assert ledger_path.read_bytes() == ledger_after_declare
 
@@ -1934,3 +1939,90 @@ def test_stage5d_late_arm_or_wrong_valid_time_is_invalid_evaluation(tmp_path: Pa
     assert out_day.claim.effect is None
     chk_day = next(c for c in out_day.checks if c.check == "time.per_unit")
     assert chk_day.status == CheckStatus.FAIL
+
+
+def test_stage5e_normal_decides_while_left_skewed_same_files_is_invalid(tmp_path: Path) -> None:
+    """R5: same files decide under normal shape and give INVALID_EVALUATION under left-skewed."""
+    ws_dir = tmp_path / "ws_design"
+    study = _build_study_files(ws_dir, fitted=False, null_shape=Shape.NORMAL)
+    session = Session(workspace=open_workspace(ws_dir), policy=default_policy())
+
+    # 1. Under normal null_shape, study passes design.error_rate and decides SUPERIOR
+    declare(session, "contract.json", at=_AT_DECLARE)
+    run_norm = check_run(
+        session, "contract.json", "record.json", "preds.parquet", enrolment="enrolment.parquet"
+    )
+    des_norm = next(c for c in run_norm.checks if c.check == "design.error_rate")
+    assert des_norm.status == CheckStatus.PASS and des_norm.reason == ""
+
+    eval_norm = evaluate(
+        session,
+        "contract.json",
+        "record.json",
+        "preds.parquet",
+        enrolment="enrolment.parquet",
+        truth="truth.parquet",
+        at=_AT_EVAL,
+    )
+    assert eval_norm.claim is not None
+    assert eval_norm.claim.verdict == Verdict.SUPERIOR
+    assert eval_norm.claim.null_shape == Shape.NORMAL
+    assert eval_norm.claim.effect is not None
+    assert "assumed shape of cluster differences: normal" in eval_norm.claim.wording
+
+    # 2. Same files under a contract declaring left_skewed -> INVALID_EVALUATION, no effect
+    skew_contract = study["contract"].model_copy(
+        update={
+            "contract_id": "c_skew",
+            "inference": study["contract"].inference.model_copy(
+                update={"null_shape": Shape.LEFT_SKEWED}
+            ),
+        }
+    )
+    _write_json(ws_dir / "contract_skew.json", skew_contract.model_dump(mode="json"))
+    declare(session, "contract_skew.json", at=_AT_DECLARE)
+
+    run_skew = check_run(
+        session,
+        "contract_skew.json",
+        "record.json",
+        "preds.parquet",
+        enrolment="enrolment.parquet",
+    )
+    des_skew = next(c for c in run_skew.checks if c.check == "design.error_rate")
+    assert des_skew.status == CheckStatus.FAIL and "left_skewed" in des_skew.reason
+
+    eval_skew = evaluate(
+        session,
+        "contract_skew.json",
+        "record.json",
+        "preds.parquet",
+        enrolment="enrolment.parquet",
+        truth="truth.parquet",
+        at=_AT_EVAL_2,
+    )
+    assert eval_skew.claim is not None
+    assert eval_skew.claim.verdict == Verdict.INVALID_EVALUATION
+    assert eval_skew.claim.null_shape == Shape.LEFT_SKEWED
+    assert eval_skew.claim.effect is None
+    assert eval_skew.claim.interval_low is None
+    assert eval_skew.claim.interval_high is None
+    assert eval_skew.claim.wins is None
+    assert any("design.error_rate" in r for r in eval_skew.claim.reasons)
+
+    # Bundling, replaying, reporting, and checking report all succeed for the refused design claim
+    bundle(
+        session,
+        "contract_skew.json",
+        "record.json",
+        "preds.parquet",
+        enrolment="enrolment.parquet",
+        truth="truth.parquet",
+        out="skew.firebundle",
+    )
+    rep = replay(session, "skew.firebundle")
+    assert rep.receipt is not None and rep.receipt.level == Level.L2_RECOMPUTED
+    assert rep.receipt.verdict == Verdict.INVALID_EVALUATION
+    report(session, "skew.firebundle", "skew_report.md")
+    chk_rep = check_report(session, "skew_report.md", ["skew.firebundle"])
+    assert chk_rep.findings == ()

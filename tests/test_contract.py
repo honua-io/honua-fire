@@ -24,6 +24,7 @@ from honua_fire.contract import (
     Metric,
     MetricSpec,
     Rule,
+    Shape,
     Split,
     SplitKind,
     Status,
@@ -57,6 +58,7 @@ def _base_contract_dict() -> dict[str, Any]:
             "family_size": 1,
             "min_clusters": 6,
             "undefined_clusters_allowed": 0,
+            "null_shape": "normal",
         },
         "timing": {"mode": "forecast"},
         "split": {
@@ -145,6 +147,7 @@ def test_contract_properties_and_known_digest() -> None:
             "family_size": 4,
             "min_clusters": 8,
             "undefined_clusters_allowed": 1,
+            "null_shape": "normal",
         }
     )
     assert contract.bar == pytest.approx(0.1)
@@ -218,6 +221,7 @@ def test_changing_any_field_changes_digest_and_appears_in_diff() -> None:
                     "family_size": 1,
                     "min_clusters": 6,
                     "undefined_clusters_allowed": 0,
+                    "null_shape": "normal",
                 }
             },
         ),
@@ -229,6 +233,7 @@ def test_changing_any_field_changes_digest_and_appears_in_diff() -> None:
                     "family_size": 2,
                     "min_clusters": 7,
                     "undefined_clusters_allowed": 0,
+                    "null_shape": "normal",
                 }
             },
         ),
@@ -240,6 +245,7 @@ def test_changing_any_field_changes_digest_and_appears_in_diff() -> None:
                     "family_size": 1,
                     "min_clusters": 10,
                     "undefined_clusters_allowed": 0,
+                    "null_shape": "normal",
                 }
             },
         ),
@@ -251,6 +257,19 @@ def test_changing_any_field_changes_digest_and_appears_in_diff() -> None:
                     "family_size": 1,
                     "min_clusters": 6,
                     "undefined_clusters_allowed": 2,
+                    "null_shape": "normal",
+                }
+            },
+        ),
+        (
+            "inference.null_shape",
+            {
+                "inference": {
+                    "alpha": 0.05,
+                    "family_size": 1,
+                    "min_clusters": 6,
+                    "undefined_clusters_allowed": 0,
+                    "null_shape": "heavy_tailed",
                 }
             },
         ),
@@ -336,19 +355,25 @@ def test_refusal_rules_1_to_4() -> None:
 
     # Rule 3: invalid alpha, family_size, undefined_clusters_allowed
     for bad_inf in (
-        {"alpha": 0.0, "family_size": 1, "min_clusters": 6},
-        {"alpha": 1.0, "family_size": 1, "min_clusters": 6},
-        {"alpha": 0.05, "family_size": 0, "min_clusters": 6},
-        {"alpha": 0.05, "family_size": 1, "min_clusters": 6, "undefined_clusters_allowed": -1},
+        {"alpha": 0.0, "family_size": 1, "min_clusters": 6, "null_shape": Shape.NORMAL},
+        {"alpha": 1.0, "family_size": 1, "min_clusters": 6, "null_shape": Shape.NORMAL},
+        {"alpha": 0.05, "family_size": 0, "min_clusters": 6, "null_shape": Shape.NORMAL},
+        {
+            "alpha": 0.05,
+            "family_size": 1,
+            "min_clusters": 6,
+            "undefined_clusters_allowed": -1,
+            "null_shape": Shape.NORMAL,
+        },
     ):
         with pytest.raises(ValueError):
             Inference(**bad_inf)  # type: ignore[arg-type]
 
     # Rule 4: min_clusters below floor
     with pytest.raises(ValueError):
-        Inference(alpha=0.05, family_size=1, min_clusters=5)
+        Inference(alpha=0.05, family_size=1, min_clusters=5, null_shape=Shape.NORMAL)
     with pytest.raises(ValueError):
-        Inference(alpha=0.05, family_size=4, min_clusters=7)
+        Inference(alpha=0.05, family_size=4, min_clusters=7, null_shape=Shape.NORMAL)
 
 
 def test_refusal_rules_5_to_9() -> None:
@@ -463,7 +488,9 @@ def test_load_contract_json_yaml_and_refusals(tmp_path: Path) -> None:
         arms=Arms(candidate="earth2_cand", baseline="hrrr_base"),
         metric=MetricSpec(name=Metric.RMSE, units="pct_moisture"),
         decision=Decision(rule=Rule.DIRECTIONAL, minimum_meaningful_effect=0.1),
-        inference=Inference(alpha=DEFAULT_ALPHA, family_size=1, min_clusters=6),
+        inference=Inference(
+            alpha=DEFAULT_ALPHA, family_size=1, min_clusters=6, null_shape=Shape.NORMAL
+        ),
         timing=Timing(mode=TimingMode.FORECAST),
         split=Split(
             kind=SplitKind.HOLDOUT, scored_clusters_digest=DIGEST_A, enrolment_digest=DIGEST_A
@@ -475,7 +502,7 @@ def test_load_contract_json_yaml_and_refusals(tmp_path: Path) -> None:
 
 def test_inference_defaults_match_literal_api_values() -> None:
     """R1: Inference defaults equal literal alpha 0.05, family_size 1, and undefined 0."""
-    inf = Inference(min_clusters=6)
+    inf = Inference(min_clusters=6, null_shape=Shape.NORMAL)
     assert inf.alpha == 0.05
     assert inf.family_size == 1
     assert inf.undefined_clusters_allowed == 0
@@ -617,3 +644,52 @@ def test_contract_v2_refused_and_enrolment_digest_frozen(tmp_path: Path) -> None
     )
     assert c1.digest() != c2.digest()
     assert c1.diff(c2) == {"split.enrolment_digest": (DIGEST_A, DIGEST_B)}
+
+
+def test_contract_v3_missing_and_unknown_null_shape_refused_and_digest(tmp_path: Path) -> None:
+    """R1: v3 contracts, missing or unknown null_shape are refused and null_shape affects digest."""
+    # v3 contract without null_shape is refused
+    v3_no_shape = _base_contract_dict()
+    v3_no_shape["schema_version"] = "honua.fire.contract.v3"
+    del v3_no_shape["inference"]["null_shape"]
+    p_v3 = tmp_path / "v3.json"
+    p_v3.write_text(json.dumps(v3_no_shape), encoding="utf-8")
+    with pytest.raises(ValidationError):
+        load_contract(p_v3)
+
+    # v3 contract even with null_shape is refused
+    v3_with_shape = _base_contract_dict()
+    v3_with_shape["schema_version"] = "honua.fire.contract.v3"
+    p_v3b = tmp_path / "v3_with_shape.json"
+    p_v3b.write_text(json.dumps(v3_with_shape), encoding="utf-8")
+    with pytest.raises(ValidationError):
+        load_contract(p_v3b)
+
+    # v4 contract without null_shape is refused (both via JSON and direct Inference)
+    v4_missing = _base_contract_dict()
+    del v4_missing["inference"]["null_shape"]
+    with pytest.raises(ValidationError):
+        Contract.model_validate_json(json.dumps(v4_missing))
+    with pytest.raises(ValidationError):
+        Inference(min_clusters=6)  # type: ignore[call-arg]
+
+    # Unknown or non-string null_shape is refused
+    for bad_shape in ("uniform", "skewed", "", "NORMAL", 1, None, True):
+        bad = _base_contract_dict()
+        bad["inference"]["null_shape"] = bad_shape
+        with pytest.raises(ValidationError):
+            Contract.model_validate_json(json.dumps(bad))
+
+    # All three valid shapes parse and produce distinct digests and diffs
+    digests = {}
+    contracts = {}
+    for shape in (Shape.NORMAL, Shape.HEAVY_TAILED, Shape.LEFT_SKEWED):
+        inf = dict(_base_contract_dict()["inference"], null_shape=shape.value)
+        ctr = _make_contract(inference=inf)
+        assert ctr.inference.null_shape == shape
+        contracts[shape] = ctr
+        digests[shape] = ctr.digest()
+    assert len(set(digests.values())) == 3
+    assert contracts[Shape.NORMAL].diff(contracts[Shape.LEFT_SKEWED]) == {
+        "inference.null_shape": ("normal", "left_skewed")
+    }

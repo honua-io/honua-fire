@@ -24,6 +24,7 @@ from honua_fire.contract import (
     Metric,
     MetricSpec,
     Rule,
+    Shape,
     Split,
     SplitKind,
     Timing,
@@ -70,7 +71,9 @@ def _contract_for(
         arms=Arms(candidate="cand", baseline="base"),
         metric=MetricSpec(name=metric, units=units),
         decision=Decision(rule=Rule.DIRECTIONAL, minimum_meaningful_effect=0.0),
-        inference=Inference(alpha=0.05, family_size=1, min_clusters=min_clusters),
+        inference=Inference(
+            alpha=0.05, family_size=1, min_clusters=min_clusters, null_shape=Shape.NORMAL
+        ),
         timing=Timing(mode=TimingMode.HINDCAST),
         split=Split(
             kind=SplitKind.HOLDOUT,
@@ -450,7 +453,7 @@ def test_compare_zero_and_one_defined_clusters() -> None:
 
 def test_public_constants_and_default_bootstrap_replay() -> None:
     """R5: all stage 2 public constants and default bootstrap match literal docs/API.md values."""
-    assert SCHEMA_VERSION == "honua.fire.contract.v3"
+    assert SCHEMA_VERSION == "honua.fire.contract.v4"
     assert DEFAULT_ALPHA == 0.05
     assert EXEMPTABLE_CHECKS == ("split.label_canary",)
     assert PREDICTIONS_SCHEMA == "honua.fire.predictions.v1"
@@ -460,7 +463,7 @@ def test_public_constants_and_default_bootstrap_replay() -> None:
     assert SIGN_FLIP_SEED == 20261214
     assert BOOTSTRAP_RESAMPLES == 10_000
     assert BOOTSTRAP_SEED == 20261214
-    assert CLAIM_SCHEMA == "honua.fire.claim.v1"
+    assert CLAIM_SCHEMA == "honua.fire.claim.v2"
     assert REQUIRED_CHECKS == (
         "fit.model",
         "fit.licence",
@@ -470,6 +473,7 @@ def test_public_constants_and_default_bootstrap_replay() -> None:
         "split.label_canary",
         "inputs.present",
         "population.complete",
+        "design.error_rate",
         "ledger.recorded",
     )
 

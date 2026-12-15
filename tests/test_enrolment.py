@@ -24,6 +24,7 @@ from honua_fire.contract import (
     Metric,
     MetricSpec,
     Rule,
+    Shape,
     Split,
     SplitKind,
     Status,
@@ -87,7 +88,7 @@ def _make_contract(
         arms=Arms(candidate="cand", baseline="base"),
         metric=MetricSpec(name=Metric.MAE, units="pct"),
         decision=Decision(rule=Rule.DIRECTIONAL, minimum_meaningful_effect=0.1),
-        inference=Inference(alpha=0.05, family_size=1, min_clusters=6),
+        inference=Inference(alpha=0.05, family_size=1, min_clusters=6, null_shape=Shape.NORMAL),
         timing=Timing(mode=mode),
         split=Split(
             kind=SplitKind.HOLDOUT,
@@ -676,3 +677,30 @@ def test_check_unit_times_all_four_findings_extra_arm_hindcast_and_microsecond_e
         check_unit_times(ctr_fc, "enr", preds_ok)  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         check_unit_times(ctr_fc, enr, "preds")  # type: ignore[arg-type]
+
+
+def test_read_enrolment_refuses_non_string_unit_id_arrow_types(tmp_path: Path) -> None:
+    """R1: read_enrolment refuses Parquet files whose unit_id is large_string or integer."""
+    meta = {b"honua.fire.schema": ENROLMENT_SCHEMA.encode("utf-8")}
+    cases = (
+        ("large_string", pa.array(["raws:u0"], type=pa.large_string())),
+        ("int64", pa.array([1001], type=pa.int64())),
+    )
+    for name, unit_col in cases:
+        table = pa.table(
+            {
+                "unit_id": unit_col,
+                "cluster_id": pa.array(["fire:c0"], type=pa.string()),
+                "valid_at": pa.array([_VALID], type=pa.timestamp("us", tz="UTC")),
+                "decide_by": pa.array([_DECIDE], type=pa.timestamp("us", tz="UTC")),
+            }
+        ).replace_schema_metadata(meta)
+        path = tmp_path / f"bad_unit_id_{name}.parquet"
+        pq.write_table(table, path)
+        with pytest.raises(FormatError):
+            read_enrolment(path)
+        buf = io.BytesIO()
+        pq.write_table(table, buf)
+        buf.seek(0)
+        with pytest.raises(FormatError):
+            read_enrolment(buf)

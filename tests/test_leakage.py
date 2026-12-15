@@ -21,6 +21,7 @@ from honua_fire.contract import (
     Metric,
     MetricSpec,
     Rule,
+    Shape,
     Split,
     SplitKind,
     Status,
@@ -56,7 +57,7 @@ def _contract(split_kind: SplitKind, clusters: list[str]) -> Contract:
         arms=Arms(candidate="cand", baseline="base"),
         metric=MetricSpec(name=Metric.RMSE, units="k"),
         decision=Decision(rule=Rule.DIRECTIONAL, minimum_meaningful_effect=0.1),
-        inference=Inference(alpha=0.05, family_size=1, min_clusters=6),
+        inference=Inference(alpha=0.05, family_size=1, min_clusters=6, null_shape=Shape.NORMAL),
         timing=Timing(mode=TimingMode.HINDCAST),
         split=Split(
             kind=split_kind,

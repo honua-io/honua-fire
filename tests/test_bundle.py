@@ -43,6 +43,7 @@ from honua_fire.contract import (
     Metric,
     MetricSpec,
     Rule,
+    Shape,
     Split,
     SplitKind,
     Status,
@@ -82,6 +83,7 @@ _NON_LEDGER_CHECKS = (
     "split.label_canary",
     "inputs.present",
     "population.complete",
+    "design.error_rate",
 )
 
 
@@ -123,7 +125,7 @@ def _make_contract(
 ) -> Contract:
     c_digest = _indep_sha256(_indep_json(sorted(set(_CLUSTERS))).encode("utf-8"))
     return Contract(
-        schema_version="honua.fire.contract.v3",
+        schema_version="honua.fire.contract.v4",
         contract_id=contract_id,
         study_id="study-bundle",
         question=question,
@@ -132,7 +134,7 @@ def _make_contract(
         arms=Arms(candidate="cand", baseline="base"),
         metric=MetricSpec(name=Metric.RMSE, units="degC"),
         decision=Decision(rule=Rule.DIRECTIONAL, minimum_meaningful_effect=0.0),
-        inference=Inference(alpha=0.05, family_size=1, min_clusters=6),
+        inference=Inference(alpha=0.05, family_size=1, min_clusters=6, null_shape=Shape.NORMAL),
         timing=Timing(mode=timing),
         split=Split(
             kind=SplitKind.HOLDOUT,
