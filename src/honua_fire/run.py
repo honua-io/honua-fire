@@ -23,7 +23,7 @@ __all__ = [
     "load_run_record",
 ]
 
-RUN_SCHEMA: Literal["honua.fire.run.v1"] = "honua.fire.run.v1"
+RUN_SCHEMA: Literal["honua.fire.run.v2"] = "honua.fire.run.v2"
 
 _CARD_ID_RE = re.compile(r"[a-z][a-z0-9_]*")
 _VAR_RE = re.compile(r"[a-z][a-z0-9_]*")
@@ -114,19 +114,12 @@ class RunPlan(_StrictModel):
     @field_validator("model_card")
     @classmethod
     def _check_model_card(cls, value: str | None) -> str | None:
-        if value is not None:
-            return _require_pattern(value, _CARD_ID_RE, "model_card")
-        return None
+        return _require_pattern(value, _CARD_ID_RE, "model_card") if value is not None else None
 
-    @field_validator("model_inputs")
+    @field_validator("model_inputs", "input_sources")
     @classmethod
-    def _check_model_inputs(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-        return _sorted_unique_str(value, _CARD_ID_RE, "model_inputs")
-
-    @field_validator("input_sources")
-    @classmethod
-    def _check_input_sources(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-        return _sorted_unique_str(value, _CARD_ID_RE, "input_sources")
+    def _check_sources(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        return _sorted_unique_str(value, _CARD_ID_RE, "source id")
 
     @field_validator("variables")
     @classmethod
@@ -168,6 +161,7 @@ class Fold(_StrictModel):
 
     scored: tuple[str, ...]
     fitted_on: tuple[str, ...]
+    labels_until: datetime | None
 
     @field_validator("scored")
     @classmethod
@@ -180,6 +174,17 @@ class Fold(_StrictModel):
     @classmethod
     def _check_fitted_on(cls, value: tuple[str, ...]) -> tuple[str, ...]:
         return _sorted_unique_str(value, _CLUSTER_ID_RE, "fitted_on")
+
+    @field_validator("labels_until")
+    @classmethod
+    def _check_labels_until(cls, value: datetime | None) -> datetime | None:
+        return _require_utc(value) if value is not None else None
+
+    @model_validator(mode="after")
+    def _check_fold(self) -> Fold:
+        if self.labels_until is not None and not self.fitted_on:
+            raise ValueError("labels_until must be None when fitted_on is empty")
+        return self
 
 
 class InputUse(_StrictModel):
@@ -227,9 +232,9 @@ class Cost(_StrictModel):
 
 
 class RunRecord(_StrictModel):
-    """Immutable record of an executed run (honua.fire.run.v1)."""
+    """Immutable record of an executed run (honua.fire.run.v2)."""
 
-    schema_version: Literal["honua.fire.run.v1"]
+    schema_version: Literal["honua.fire.run.v2"]
     run_id: str
     plan: RunPlan
     started_at: datetime
@@ -255,9 +260,7 @@ class RunRecord(_StrictModel):
     @field_validator("label_version")
     @classmethod
     def _check_label_version(cls, value: str | None) -> str | None:
-        if value is not None:
-            return _require_non_blank(value, "label_version")
-        return None
+        return _require_non_blank(value, "label_version") if value is not None else None
 
     @field_validator("started_at", "finished_at")
     @classmethod
@@ -272,16 +275,14 @@ class RunRecord(_StrictModel):
     @field_validator("weights_sha256")
     @classmethod
     def _check_weights_sha256(cls, value: str | None) -> str | None:
-        if value is not None:
-            return _require_pattern(value, _HEX64_RE, "weights_sha256")
-        return None
+        return _require_pattern(value, _HEX64_RE, "weights_sha256") if value is not None else None
 
     @field_validator("weights_licence")
     @classmethod
     def _check_weights_licence(cls, value: str | None) -> str | None:
-        if value is not None:
-            return _require_pattern(value, _LICENCE_RE, "weights_licence")
-        return None
+        if value is None:
+            return None
+        return _require_pattern(value, _LICENCE_RE, "weights_licence")
 
     @field_validator("seed")
     @classmethod
