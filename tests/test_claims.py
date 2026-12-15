@@ -1,0 +1,431 @@
+"""Tests for the verdict table, stamps, claim builder, and wording rules (rule R6)."""
+
+from __future__ import annotations
+
+import pytest
+
+from honua_fire.claims import (
+    CLAIM_SCHEMA,
+    REQUIRED_CHECKS,
+    CheckResult,
+    CheckStatus,
+    Exposure,
+    Stamp,
+    Verdict,
+    build_claim,
+    decide,
+    format_number,
+)
+from honua_fire.contract import (
+    SCHEMA_VERSION,
+    Arms,
+    Contract,
+    Decision,
+    Entity,
+    Exemption,
+    Inference,
+    Metric,
+    MetricSpec,
+    Rule,
+    Split,
+    SplitKind,
+    Status,
+    Timing,
+    TimingMode,
+)
+from honua_fire.stats import Comparison, Interval
+
+DIGEST_A = "a" * 64
+
+
+def _make_contract(
+    *,
+    rule: Rule = Rule.DIRECTIONAL,
+    bar: float = 0.1,
+    timing: TimingMode = TimingMode.FORECAST,
+    status: Status = Status.CONFIRMATORY,
+    exempt: tuple[Exemption, ...] = (),
+    synthetic: bool = False,
+    min_clusters: int = 6,
+    undefined_allowed: int = 0,
+) -> Contract:
+    decision = (
+        Decision(rule=Rule.DIRECTIONAL, minimum_meaningful_effect=bar)
+        if rule == Rule.DIRECTIONAL
+        else Decision(rule=Rule.EQUIVALENCE, equivalence_margin=bar)
+    )
+    return Contract(
+        schema_version=SCHEMA_VERSION,
+        contract_id="ctr-r6",
+        study_id="study-r6",
+        question="Does candidate improve moisture error?",
+        unit=Entity(namespace="raws", description="station-hour"),
+        cluster=Entity(namespace="fire", description="fire"),
+        arms=Arms(candidate="cand_arm", baseline="base_arm"),
+        metric=MetricSpec(name=Metric.RMSE, units="pct_moisture"),
+        decision=decision,
+        inference=Inference(
+            alpha=0.05,
+            family_size=1,
+            min_clusters=min_clusters,
+            undefined_clusters_allowed=undefined_allowed,
+        ),
+        timing=Timing(mode=timing),
+        split=Split(kind=SplitKind.HOLDOUT, scored_clusters_digest=DIGEST_A),
+        exempt=exempt,
+        status=status,
+        synthetic=synthetic,
+    )
+
+
+def _all_pass(**overrides: CheckResult) -> list[CheckResult]:
+    out = [CheckResult(check=name, status=CheckStatus.PASS) for name in REQUIRED_CHECKS]
+    by_name = {c.check: c for c in out}
+    by_name.update(overrides)
+    return list(by_name.values())
+
+
+def _make_comparison(
+    contract: Contract,
+    *,
+    low: float | None = 0.2,
+    high: float | None = 0.4,
+    effect: float | None = 0.3,
+    n_clusters: int = 8,
+    undefined: tuple[str, ...] = (),
+    synthetic: bool = False,
+) -> Comparison:
+    interval = (
+        None
+        if low is None or high is None
+        else Interval(low=low, high=high, level=contract.level, method="paired_t")
+    )
+    return Comparison(
+        contract_digest=contract.digest(),
+        metric=contract.metric.name,
+        units=contract.metric.units,
+        candidate=contract.arms.candidate,
+        baseline=contract.arms.baseline,
+        clusters=(),
+        undefined_clusters=undefined,
+        n_clusters=n_clusters,
+        effect=effect,
+        interval=interval,
+        wins=6,
+        losses=2,
+        ties=0,
+        worst_cluster="fire:1",
+        worst_difference=-0.05,
+        leave_one_out_low=0.25,
+        leave_one_out_high=0.35,
+        sign_flip_p=0.03125,
+        sign_flip_exact=True,
+        synthetic=synthetic,
+    )
+
+
+def test_verdict_table_all_rows_and_boundaries() -> None:
+    """R6: decide implements every row of SPEC section 5 with strict boundary inequalities."""
+    c_dir = _make_contract(rule=Rule.DIRECTIONAL, bar=0.1)
+    c_eq = _make_contract(rule=Rule.EQUIVALENCE, bar=0.1)
+
+    # Row 1: FAIL check, even when exempted
+    c_exempt = _make_contract(
+        status=Status.EXPLORATORY,
+        exempt=(Exemption(check="split.label_canary", reason="unfitted"),),
+    )
+    checks_fail = _all_pass(
+        **{
+            "split.label_canary": CheckResult(
+                check="split.label_canary", status=CheckStatus.FAIL, reason="canary leaked"
+            ),
+            "fit.model": CheckResult(
+                check="fit.model", status=CheckStatus.FAIL, reason="missing humidity"
+            ),
+        }
+    )
+    v, reasons = decide(c_exempt, checks_fail, _make_comparison(c_exempt))
+    assert v == Verdict.INVALID_EVALUATION
+    assert any("fit.model" in r for r in reasons)
+    assert any("split.label_canary" in r for r in reasons)
+
+    # Row 2: FORECAST_NO_TRUTH
+    v, _ = decide(c_dir, _all_pass(), None, truth_available=False)
+    assert v == Verdict.FORECAST_NO_TRUTH
+
+    # Row 3: INSUFFICIENT_EVIDENCE (absent check, NOT_RUN, low clusters, undefined, no interval)
+    missing_checks = [c for c in _all_pass() if c.check != "inputs.present"]
+    v, reasons = decide(
+        c_dir,
+        missing_checks,
+        _make_comparison(c_dir, n_clusters=4, undefined=("fire:u",), low=None, high=None),
+    )
+    assert v == Verdict.INSUFFICIENT_EVIDENCE
+    assert any("inputs.present" in r for r in reasons)
+    assert any("4" in r for r in reasons)
+    assert any("undefined" in r.lower() for r in reasons)
+    assert any("interval" in r.lower() for r in reasons)
+
+    # NOT_APPLICABLE and exempted absent check do NOT trigger INSUFFICIENT_EVIDENCE
+    checks_na = [
+        c
+        for c in _all_pass(
+            **{
+                "time.asof": CheckResult(
+                    check="time.asof", status=CheckStatus.NOT_APPLICABLE, reason="hindcast"
+                )
+            }
+        )
+        if c.check != "split.label_canary"
+    ]
+    v, _ = decide(c_exempt, checks_na, _make_comparison(c_exempt, low=0.2, high=0.4))
+    assert v == Verdict.SUPERIOR
+
+    # Row 4: PRACTICALLY_EQUIVALENT and exact boundaries
+    v, _ = decide(c_eq, _all_pass(), _make_comparison(c_eq, low=-0.09, high=0.09, effect=0.0))
+    assert v == Verdict.PRACTICALLY_EQUIVALENT
+    v, _ = decide(c_eq, _all_pass(), _make_comparison(c_eq, low=-0.1, high=0.05, effect=-0.02))
+    assert v == Verdict.INCONCLUSIVE  # boundary low == -bar is NOT inside
+    v, _ = decide(c_eq, _all_pass(), _make_comparison(c_eq, low=-0.05, high=0.1, effect=0.02))
+    assert v == Verdict.INCONCLUSIVE  # boundary high == +bar is NOT inside
+    v, _ = decide(c_dir, _all_pass(), _make_comparison(c_dir, low=-0.05, high=0.05, effect=0.0))
+    assert v == Verdict.INCONCLUSIVE  # directional rule never gives PRACTICALLY_EQUIVALENT
+
+    # Row 5: SUPERIOR, INFERIOR, and exact boundaries
+    v, _ = decide(c_dir, _all_pass(), _make_comparison(c_dir, low=0.1001, high=0.3, effect=0.2))
+    assert v == Verdict.SUPERIOR
+    v, _ = decide(c_dir, _all_pass(), _make_comparison(c_dir, low=0.1, high=0.3, effect=0.2))
+    assert v == Verdict.INCONCLUSIVE  # boundary low == bar
+    v, _ = decide(c_dir, _all_pass(), _make_comparison(c_dir, low=-0.3, high=-0.1001, effect=-0.2))
+    assert v == Verdict.INFERIOR
+    v, _ = decide(c_dir, _all_pass(), _make_comparison(c_dir, low=-0.3, high=-0.1, effect=-0.2))
+    assert v == Verdict.INCONCLUSIVE  # boundary high == -bar
+
+    # Row 6: INCONCLUSIVE (crossing zero or straddling bar)
+    v, _ = decide(c_dir, _all_pass(), _make_comparison(c_dir, low=-0.05, high=0.25, effect=0.1))
+    assert v == Verdict.INCONCLUSIVE
+
+
+def test_verdict_row_precedence_order() -> None:
+    """R6: earlier verdict rows take precedence over later ones."""
+    c_dir = _make_contract()
+    fail_checks = _all_pass(
+        **{"fit.model": CheckResult(check="fit.model", status=CheckStatus.FAIL, reason="bad card")}
+    )
+    # Row 1 beats Row 2
+    v, _ = decide(c_dir, fail_checks, None, truth_available=False)
+    assert v == Verdict.INVALID_EVALUATION
+
+    # Row 2 beats Row 3 (missing check + truth_available=False -> FORECAST_NO_TRUTH)
+    v, _ = decide(c_dir, [], None, truth_available=False)
+    assert v == Verdict.FORECAST_NO_TRUTH
+
+    # Row 3 beats Row 5 (superior interval with NOT_RUN check -> INSUFFICIENT_EVIDENCE)
+    not_run = _all_pass(
+        **{
+            "inputs.present": CheckResult(
+                check="inputs.present", status=CheckStatus.NOT_RUN, reason="skipped"
+            )
+        }
+    )
+    v, _ = decide(c_dir, not_run, _make_comparison(c_dir, low=0.5, high=0.9, effect=0.7))
+    assert v == Verdict.INSUFFICIENT_EVIDENCE
+
+
+def test_decide_build_claim_and_check_result_refusals() -> None:
+    """R6: invalid checks, duplicate checks, mismatched contracts, and bad flags are refused."""
+    with pytest.raises(ValueError):
+        CheckResult(check="not.a.real.check", status=CheckStatus.PASS)
+    for status in (CheckStatus.FAIL, CheckStatus.NOT_RUN, CheckStatus.NOT_APPLICABLE):
+        with pytest.raises(ValueError):
+            CheckResult(check="fit.model", status=status, reason="  ")
+
+    c_forecast = _make_contract(timing=TimingMode.FORECAST)
+    c_hindcast = _make_contract(timing=TimingMode.HINDCAST)
+    comp = _make_comparison(c_forecast)
+    exp = Exposure(declared_before_look=True)
+
+    # Duplicate check
+    with pytest.raises(ValueError):
+        decide(
+            c_forecast,
+            _all_pass() + [CheckResult(check="fit.model", status=CheckStatus.PASS)],
+            comp,
+        )
+    # truth_available=True with comparison=None
+    with pytest.raises(ValueError):
+        decide(c_forecast, _all_pass(), None, truth_available=True)
+    # truth_available=False with comparison given
+    with pytest.raises(ValueError):
+        decide(c_forecast, _all_pass(), comp, truth_available=False)
+    # truth_available=False under hindcast
+    with pytest.raises(ValueError):
+        decide(c_hindcast, _all_pass(), None, truth_available=False)
+    # Mismatched contract_digest
+    with pytest.raises(ValueError):
+        decide(c_hindcast, _all_pass(), comp, truth_available=True)
+    # Empty run_id in build_claim
+    with pytest.raises(ValueError):
+        build_claim(c_forecast, _all_pass(), comp, exp, run_id="   ")
+
+
+def test_stamps_order_conditions_and_does_not_show() -> None:
+    """R6: stamps follow the exact order and each exploratory trigger is recorded in reasons."""
+    # Pure CONFIRMATORY claim
+    c_conf = _make_contract(status=Status.CONFIRMATORY, timing=TimingMode.FORECAST, synthetic=False)
+    claim_conf = build_claim(
+        c_conf,
+        _all_pass(),
+        _make_comparison(c_conf, low=0.2, high=0.4, effect=0.3),
+        Exposure(declared_before_look=True, clusters_seen_before=()),
+        run_id="run-conf",
+    )
+    assert claim_conf.schema_version == CLAIM_SCHEMA
+    assert claim_conf.stamps == (Stamp.CONFIRMATORY,)
+    assert len(claim_conf.does_not_show) >= 1
+
+    # All 5 non-CONFIRMATORY stamps in exact order
+    c_all = _make_contract(
+        status=Status.EXPLORATORY,
+        timing=TimingMode.HINDCAST,
+        synthetic=False,
+        exempt=(Exemption(check="split.label_canary", reason="unfitted"),),
+    )
+    checks_in_sample = _all_pass(
+        **{
+            "fit.model": CheckResult(
+                check="fit.model", status=CheckStatus.PASS, stamp=Stamp.IN_SAMPLE
+            )
+        }
+    )
+    claim_all = build_claim(
+        c_all,
+        checks_in_sample,
+        _make_comparison(c_all, low=0.2, high=0.4, effect=0.3, synthetic=True),
+        Exposure(declared_before_look=False, clusters_seen_before=("fire:prior",)),
+        run_id="run-all",
+    )
+    assert claim_all.stamps == (
+        Stamp.EXPLORATORY,
+        Stamp.SYNTHETIC,
+        Stamp.HINDCAST,
+        Stamp.IN_SAMPLE,
+        Stamp.NO_LEAK_TEST,
+    )
+    assert any("exploratory" in r.lower() for r in claim_all.reasons)
+    assert any("declared before" in r.lower() for r in claim_all.reasons)
+    assert any("fire:prior" in r for r in claim_all.reasons)
+    assert any("split.label_canary" in r for r in claim_all.reasons)
+    for stamp in claim_all.stamps:
+        assert any(stamp.value in entry for entry in claim_all.does_not_show)
+
+
+def test_refused_verdicts_null_numeric_results_and_wording_properties() -> None:
+    """R6: refused verdicts drop numbers while all eight wording properties hold across verdicts."""
+    c_dir = _make_contract(status=Status.CONFIRMATORY, synthetic=True)
+    exp = Exposure(declared_before_look=True)
+    comp = _make_comparison(
+        c_dir, low=0.2345, high=0.4567, effect=0.3456, n_clusters=8, undefined=("fire:u",)
+    )
+
+    # Refused verdicts (rows 1 to 3) carry no effect, interval, wins/losses/ties, or worst cluster
+    refused_cases = [
+        (
+            Verdict.INVALID_EVALUATION,
+            _all_pass(
+                **{
+                    "fit.model": CheckResult(
+                        check="fit.model", status=CheckStatus.FAIL, reason="bad"
+                    )
+                }
+            ),
+            comp,
+            True,
+        ),
+        (Verdict.FORECAST_NO_TRUTH, _all_pass(), None, False),
+        (
+            Verdict.INSUFFICIENT_EVIDENCE,
+            _all_pass(
+                **{
+                    "inputs.present": CheckResult(
+                        check="inputs.present", status=CheckStatus.NOT_RUN, reason="missing"
+                    )
+                }
+            ),
+            comp,
+            True,
+        ),
+    ]
+    for expected_verdict, checks, case_comp, truth_avail in refused_cases:
+        claim = build_claim(
+            c_dir, checks, case_comp, exp, run_id="run-ref", truth_available=truth_avail
+        )
+        assert claim.verdict == expected_verdict
+        assert claim.effect is None
+        assert claim.interval_low is None
+        assert claim.interval_high is None
+        assert claim.wins is None and claim.losses is None and claim.ties is None
+        assert claim.worst_cluster is None and claim.worst_difference is None
+        if case_comp is not None:
+            assert claim.n_clusters == 8
+            assert claim.undefined_clusters == ("fire:u",)
+        else:
+            assert claim.n_clusters is None
+            assert claim.undefined_clusters == ()
+        # Wording properties 1, 2, 4, 6, 7, 8
+        assert claim.wording.startswith(f"{expected_verdict.value}:")
+        assert "cand_arm" in claim.wording and "base_arm" in claim.wording
+        assert "rmse" in claim.wording and "pct_moisture" in claim.wording
+        for stamp in claim.stamps:
+            assert stamp.value in claim.wording
+        for reason in claim.reasons:
+            assert reason in claim.wording
+        for forbidden_num in (format_number(0.3456), format_number(0.2345), format_number(0.4567)):
+            assert forbidden_num not in claim.wording
+        assert "demonstration on synthetic data" in claim.wording
+        assert claim.wording.endswith(f"[contract {c_dir.digest()[:12]} | run run-ref]")
+
+    # Non-refused INCONCLUSIVE checks wording properties 1, 2, 3, 5, 6, 7, 8
+    inc_comp = _make_comparison(c_dir, low=-0.05, high=0.15, effect=0.05, n_clusters=8)
+    claim_inc_1 = build_claim(c_dir, _all_pass(), inc_comp, exp, run_id="run-inc")
+    claim_inc_2 = build_claim(c_dir, _all_pass(), inc_comp, exp, run_id="run-inc")
+    assert claim_inc_1.verdict == Verdict.INCONCLUSIVE
+    assert claim_inc_1.wording == claim_inc_2.wording
+    assert claim_inc_1.wording.startswith("INCONCLUSIVE:")
+    assert format_number(0.05) in claim_inc_1.wording
+    assert format_number(-0.05) in claim_inc_1.wording
+    assert format_number(0.15) in claim_inc_1.wording
+    assert f"{100 * c_dir.level:.4g}%" in claim_inc_1.wording
+    assert "8 clusters" in claim_inc_1.wording
+    assert "This does not show that the two are equivalent." in claim_inc_1.wording
+    assert "demonstration on synthetic data" in claim_inc_1.wording
+    assert claim_inc_1.wording.endswith(f"[contract {c_dir.digest()[:12]} | run run-inc]")
+
+    # Check wording properties for PRACTICALLY_EQUIVALENT, SUPERIOR, and INFERIOR too
+    c_eq = _make_contract(rule=Rule.EQUIVALENCE, bar=0.1, status=Status.CONFIRMATORY)
+    for contract, low, high, eff, expected_v in (
+        (c_eq, -0.04, 0.04, 0.0, Verdict.PRACTICALLY_EQUIVALENT),
+        (c_dir, 0.2, 0.4, 0.3, Verdict.SUPERIOR),
+        (c_dir, -0.4, -0.2, -0.3, Verdict.INFERIOR),
+    ):
+        cl = build_claim(
+            contract,
+            _all_pass(),
+            _make_comparison(contract, low=low, high=high, effect=eff, n_clusters=8),
+            exp,
+            run_id="run-v",
+        )
+        assert cl.verdict == expected_v
+        assert cl.wording.startswith(f"{expected_v.value}:")
+        assert format_number(eff) in cl.wording
+        assert format_number(low) in cl.wording
+        assert format_number(high) in cl.wording
+        assert f"{100 * contract.level:.4g}%" in cl.wording
+        assert "8 clusters" in cl.wording
+        assert cl.wording.endswith(f"[contract {contract.digest()[:12]} | run run-v]")
+
+    # format_number checks
+    assert format_number(0.12345) == "+0.1235"
+    assert format_number(-0.005) == "-0.005"
+    with pytest.raises(ValueError):
+        format_number(float("nan"))

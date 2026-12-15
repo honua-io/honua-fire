@@ -1,0 +1,437 @@
+"""Tests for frozen evaluation contracts and canonical digests (rule R1)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from pydantic import ValidationError
+
+from honua_fire.contract import (
+    DEFAULT_ALPHA,
+    EXEMPTABLE_CHECKS,
+    SCHEMA_VERSION,
+    Arms,
+    Contract,
+    Decision,
+    Entity,
+    Exemption,
+    Inference,
+    Metric,
+    MetricSpec,
+    Rule,
+    Split,
+    SplitKind,
+    Status,
+    Timing,
+    TimingMode,
+    canonical_json,
+    cluster_digest,
+    load_contract,
+    min_clusters_floor,
+    sha256_hex,
+)
+
+DIGEST_A = "a" * 64
+DIGEST_B = "b" * 64
+
+
+def _base_contract_dict() -> dict[str, Any]:
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "contract_id": "ctr-001",
+        "study_id": "study-dfmc",
+        "question": "Does candidate reduce dead fuel moisture error across fires?",
+        "unit": {"namespace": "raws", "description": "station-hour observation"},
+        "cluster": {"namespace": "fire", "description": "distinct wildfire episode"},
+        "arms": {"candidate": "earth2_cand", "baseline": "hrrr_base"},
+        "metric": {"name": "rmse", "units": "pct_moisture"},
+        "decision": {"rule": "directional", "minimum_meaningful_effect": 0.1},
+        "inference": {
+            "alpha": DEFAULT_ALPHA,
+            "family_size": 1,
+            "min_clusters": 6,
+            "undefined_clusters_allowed": 0,
+        },
+        "timing": {"mode": "forecast"},
+        "split": {"kind": "holdout", "scored_clusters_digest": DIGEST_A},
+        "exempt": [],
+        "status": "exploratory",
+        "synthetic": False,
+        "in_sample_ok": False,
+        "supersedes": None,
+    }
+
+
+def _make_contract(**overrides: Any) -> Contract:
+    data = _base_contract_dict()
+    data.update(overrides)
+    return Contract.model_validate_json(json.dumps(data))
+
+
+def test_canonical_json_and_sha256_known_answers() -> None:
+    """R1: canonical JSON and sha256_hex match hand-computed standard encodings."""
+    assert canonical_json({"b": 1, "a": [2, "caf\u00e9"]}) == '{"a":[2,"caf\\u00e9"],"b":1}'
+    assert sha256_hex("") == ("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert sha256_hex("abc") == ("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert sha256_hex(b"abc") == sha256_hex("abc")
+    with pytest.raises(ValueError):
+        canonical_json({"x": float("nan")})
+    with pytest.raises(ValueError):
+        canonical_json({"x": float("inf")})
+
+
+def test_cluster_digest_is_order_and_duplicate_invariant() -> None:
+    """R1: cluster_digest hashes unique sorted ids canonically regardless of input order."""
+    expected = hashlib.sha256(b'["fire:a","fire:b","fire:c"]').hexdigest()
+    assert cluster_digest(["fire:c", "fire:a", "fire:b", "fire:a"]) == expected
+    assert cluster_digest(["fire:a", "fire:b", "fire:c"]) == expected
+
+
+@pytest.mark.parametrize(
+    ("alpha", "family_size", "expected"),
+    [
+        (0.05, 1, 6),
+        (0.05, 4, 8),
+        (0.5, 1, 2),
+        (0.0625, 1, 5),
+        (0.01, 1, 8),
+        (0.05, 10, 9),
+        (0.9, 1, 2),
+    ],
+)
+def test_min_clusters_floor_known_answers(alpha: float, family_size: int, expected: int) -> None:
+    """R1: min_clusters_floor returns the exact smallest n satisfying the power-of-two bound."""
+    n = min_clusters_floor(alpha, family_size)
+    assert n == expected
+    assert 2 ** (1 - n) <= alpha / family_size
+    assert 2 ** (1 - (n - 1)) > alpha / family_size
+
+
+@pytest.mark.parametrize(
+    ("alpha", "family_size"),
+    [
+        (0.0, 1),
+        (-0.1, 1),
+        (1.0, 1),
+        (1.5, 1),
+        (float("nan"), 1),
+        (0.05, 0),
+        (0.05, -2),
+        (True, 1),
+        (0.05, True),
+    ],
+)
+def test_min_clusters_floor_refusals(alpha: Any, family_size: Any) -> None:
+    """R1: min_clusters_floor refuses invalid alpha or family_size values."""
+    with pytest.raises(ValueError):
+        min_clusters_floor(alpha, family_size)
+
+
+def test_contract_properties_and_known_digest() -> None:
+    """R1: contract properties bar, level, canonical_json and digest match direct SHA-256."""
+    contract = _make_contract(
+        inference={
+            "alpha": 0.05,
+            "family_size": 4,
+            "min_clusters": 8,
+            "undefined_clusters_allowed": 1,
+        }
+    )
+    assert contract.bar == pytest.approx(0.1)
+    assert contract.level == pytest.approx(1.0 - 0.05 / 4)
+    expected_json = json.dumps(
+        contract.model_dump(mode="json"),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    )
+    assert contract.canonical_json() == expected_json
+    assert contract.digest() == hashlib.sha256(expected_json.encode("utf-8")).hexdigest()
+
+
+def test_contract_is_frozen_and_strict() -> None:
+    """R1: contracts are immutable, forbid extra fields, and reject coerced text values."""
+    contract = _make_contract()
+    with pytest.raises(ValidationError):
+        contract.contract_id = "other"  # type: ignore[misc]
+    extra = _base_contract_dict()
+    extra["unknown_key"] = 1
+    with pytest.raises(ValidationError):
+        Contract.model_validate_json(json.dumps(extra))
+    bad_str_float = _base_contract_dict()
+    bad_str_float["inference"]["alpha"] = "0.05"
+    with pytest.raises(ValidationError):
+        Contract.model_validate_json(json.dumps(bad_str_float))
+    bad_str_bool = _base_contract_dict()
+    bad_str_bool["synthetic"] = "false"
+    with pytest.raises(ValidationError):
+        Contract.model_validate_json(json.dumps(bad_str_bool))
+    bad_float_int = _base_contract_dict()
+    bad_float_int["inference"]["min_clusters"] = 6.0
+    with pytest.raises(ValidationError):
+        Contract.model_validate_json(json.dumps(bad_float_int))
+
+
+def test_changing_any_field_changes_digest_and_appears_in_diff() -> None:
+    """R1: mutating any contract field changes digest and reports the exact leaf path in diff."""
+    base = _make_contract()
+    assert base.diff(base) == {}
+
+    mutations: list[tuple[str, dict[str, Any]]] = [
+        ("contract_id", {"contract_id": "ctr-002"}),
+        ("study_id", {"study_id": "study-other"}),
+        ("question", {"question": "Different question?"}),
+        (
+            "unit.namespace",
+            {"unit": {"namespace": "asos", "description": "station-hour observation"}},
+        ),
+        ("unit.description", {"unit": {"namespace": "raws", "description": "hourly structure"}}),
+        (
+            "cluster.namespace",
+            {"cluster": {"namespace": "basin", "description": "distinct wildfire episode"}},
+        ),
+        ("cluster.description", {"cluster": {"namespace": "fire", "description": "episode group"}}),
+        ("arms.candidate", {"arms": {"candidate": "cand_v2", "baseline": "hrrr_base"}}),
+        ("arms.baseline", {"arms": {"candidate": "earth2_cand", "baseline": "gfs_base"}}),
+        ("metric.name", {"metric": {"name": "mae", "units": "pct_moisture"}}),
+        ("metric.units", {"metric": {"name": "rmse", "units": "kelvin"}}),
+        (
+            "decision.minimum_meaningful_effect",
+            {"decision": {"rule": "directional", "minimum_meaningful_effect": 0.0}},
+        ),
+        (
+            "inference.alpha",
+            {
+                "inference": {
+                    "alpha": 0.04,
+                    "family_size": 1,
+                    "min_clusters": 6,
+                    "undefined_clusters_allowed": 0,
+                }
+            },
+        ),
+        (
+            "inference.family_size",
+            {
+                "inference": {
+                    "alpha": 0.05,
+                    "family_size": 2,
+                    "min_clusters": 7,
+                    "undefined_clusters_allowed": 0,
+                }
+            },
+        ),
+        (
+            "inference.min_clusters",
+            {
+                "inference": {
+                    "alpha": 0.05,
+                    "family_size": 1,
+                    "min_clusters": 10,
+                    "undefined_clusters_allowed": 0,
+                }
+            },
+        ),
+        (
+            "inference.undefined_clusters_allowed",
+            {
+                "inference": {
+                    "alpha": 0.05,
+                    "family_size": 1,
+                    "min_clusters": 6,
+                    "undefined_clusters_allowed": 2,
+                }
+            },
+        ),
+        ("timing.mode", {"timing": {"mode": "hindcast"}}),
+        ("split.kind", {"split": {"kind": "cluster_folds", "scored_clusters_digest": DIGEST_A}}),
+        (
+            "split.scored_clusters_digest",
+            {"split": {"kind": "holdout", "scored_clusters_digest": DIGEST_B}},
+        ),
+        ("exempt", {"exempt": [{"check": EXEMPTABLE_CHECKS[0], "reason": "unfitted run"}]}),
+        ("status", {"status": "confirmatory"}),
+        ("synthetic", {"synthetic": True}),
+        ("in_sample_ok", {"in_sample_ok": True}),
+        ("supersedes", {"supersedes": DIGEST_B}),
+    ]
+    for expected_path, patch in mutations:
+        other = _make_contract(**patch)
+        assert other.digest() != base.digest(), f"digest unchanged for {expected_path}"
+        delta = base.diff(other)
+        assert expected_path in delta, f"{expected_path} missing from diff: {delta}"
+        assert delta[expected_path][0] != delta[expected_path][1]
+
+
+def test_diff_between_directional_and_equivalence_and_list_as_leaf() -> None:
+    """R1: diff reports rule change leaves and treats exempt list as a single leaf."""
+    a = _make_contract(exempt=[{"check": "split.label_canary", "reason": "no fit"}])
+    b = _make_contract(
+        decision={"rule": "equivalence", "equivalence_margin": 0.2},
+        exempt=[],
+    )
+    delta = a.diff(b)
+    assert set(delta) == {
+        "decision.rule",
+        "decision.minimum_meaningful_effect",
+        "decision.equivalence_margin",
+        "exempt",
+    }
+    assert delta["exempt"] == ([{"check": "split.label_canary", "reason": "no fit"}], [])
+
+
+def test_refusal_rules_1_to_4() -> None:
+    """R1: contract refuses blank text, bad namespace, equal arms, bad inference, low clusters."""
+    # Rule 1: blank text and bad namespace
+    for key in ("contract_id", "study_id", "question"):
+        with pytest.raises(ValueError):
+            _make_contract(**{key: "   "})
+    for bad_ns in ("", "Fire", "1fire", "fire-id", "fire id", "fire\n"):
+        with pytest.raises(ValueError):
+            Entity(namespace=bad_ns, description="valid")
+    with pytest.raises(ValueError):
+        Entity(namespace="fire", description="  ")
+    with pytest.raises(ValueError):
+        MetricSpec(name=Metric.RMSE, units="")
+
+    # Rule 2: equal arm names
+    with pytest.raises(ValueError):
+        Arms(candidate="same", baseline="same")
+
+    # Rule 3: invalid alpha, family_size, undefined_clusters_allowed
+    for bad_inf in (
+        {"alpha": 0.0, "family_size": 1, "min_clusters": 6},
+        {"alpha": 1.0, "family_size": 1, "min_clusters": 6},
+        {"alpha": 0.05, "family_size": 0, "min_clusters": 6},
+        {"alpha": 0.05, "family_size": 1, "min_clusters": 6, "undefined_clusters_allowed": -1},
+    ):
+        with pytest.raises(ValueError):
+            Inference(**bad_inf)  # type: ignore[arg-type]
+
+    # Rule 4: min_clusters below floor
+    with pytest.raises(ValueError):
+        Inference(alpha=0.05, family_size=1, min_clusters=5)
+    with pytest.raises(ValueError):
+        Inference(alpha=0.05, family_size=4, min_clusters=7)
+
+
+def test_refusal_rules_5_to_9() -> None:
+    """R1: contract refuses invalid decision bars, exemptions, confirmatory exempts, bad hex."""
+    # Rule 5: directional rule
+    assert (
+        Decision(rule=Rule.DIRECTIONAL, minimum_meaningful_effect=0.0).minimum_meaningful_effect
+        == 0.0
+    )
+    for kwargs in (
+        {"rule": Rule.DIRECTIONAL},
+        {"rule": Rule.DIRECTIONAL, "minimum_meaningful_effect": -0.01},
+        {"rule": Rule.DIRECTIONAL, "minimum_meaningful_effect": float("nan")},
+        {"rule": Rule.DIRECTIONAL, "minimum_meaningful_effect": 0.1, "equivalence_margin": 0.1},
+    ):
+        with pytest.raises(ValueError):
+            Decision(**kwargs)  # type: ignore[arg-type]
+
+    # Rule 6: equivalence rule
+    assert Decision(rule=Rule.EQUIVALENCE, equivalence_margin=0.05).equivalence_margin == 0.05
+    for kwargs in (
+        {"rule": Rule.EQUIVALENCE},
+        {"rule": Rule.EQUIVALENCE, "equivalence_margin": 0.0},
+        {"rule": Rule.EQUIVALENCE, "equivalence_margin": -0.2},
+        {"rule": Rule.EQUIVALENCE, "equivalence_margin": float("inf")},
+        {"rule": Rule.EQUIVALENCE, "equivalence_margin": 0.1, "minimum_meaningful_effect": 0.1},
+    ):
+        with pytest.raises(ValueError):
+            Decision(**kwargs)  # type: ignore[arg-type]
+
+    # Rule 7: exemption outside EXEMPTABLE_CHECKS, empty reason, duplicate check
+    with pytest.raises(ValueError):
+        Exemption(check="fit.model", reason="not exemptable")
+    with pytest.raises(ValueError):
+        Exemption(check="split.label_canary", reason="   ")
+    with pytest.raises(ValueError):
+        _make_contract(
+            exempt=[
+                {"check": "split.label_canary", "reason": "first"},
+                {"check": "split.label_canary", "reason": "second"},
+            ]
+        )
+
+    # Rule 8: confirmatory with exemption
+    with pytest.raises(ValueError):
+        _make_contract(
+            status="confirmatory",
+            exempt=[{"check": "split.label_canary", "reason": "not allowed"}],
+        )
+
+    # Rule 9: scored_clusters_digest or supersedes not 64 lower-case hex
+    for bad_hex in ("A" * 64, "a" * 63, "a" * 65, "g" * 64, "a" * 64 + "\n", ""):
+        with pytest.raises(ValueError):
+            Split(kind=SplitKind.HOLDOUT, scored_clusters_digest=bad_hex)
+        with pytest.raises(ValueError):
+            _make_contract(supersedes=bad_hex)
+
+
+def test_load_contract_json_yaml_and_refusals(tmp_path: Path) -> None:
+    """R1: load_contract loads JSON and YAML identically and refuses bad files or suffixes."""
+    expected = _make_contract()
+    raw = _base_contract_dict()
+
+    json_path = tmp_path / "contract.json"
+    json_path.write_text(json.dumps(raw), encoding="utf-8")
+    assert load_contract(json_path) == expected
+
+    yaml_path = tmp_path / "contract.yaml"
+    yaml_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    assert load_contract(yaml_path) == expected
+
+    yml_path = tmp_path / "contract.yml"
+    yml_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    assert load_contract(yml_path) == expected
+
+    # Unsupported extension
+    txt_path = tmp_path / "contract.txt"
+    txt_path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_contract(txt_path)
+
+    # Missing file raises OSError
+    with pytest.raises(OSError):
+        load_contract(tmp_path / "missing.json")
+
+    # YAML strict type rejection (string for float, string for bool)
+    bad_yaml = tmp_path / "bad_strict.yaml"
+    bad_data = _base_contract_dict()
+    bad_data["inference"]["alpha"] = "0.05"
+    bad_yaml.write_text(yaml.safe_dump(bad_data), encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_contract(bad_yaml)
+
+    # Broken YAML syntax
+    broken_yaml = tmp_path / "broken.yaml"
+    broken_yaml.write_text("a: [1, 2\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_contract(broken_yaml)
+
+    # Confirm direct Python construction also matches
+    direct = Contract(
+        schema_version=SCHEMA_VERSION,
+        contract_id="ctr-001",
+        study_id="study-dfmc",
+        question="Does candidate reduce dead fuel moisture error across fires?",
+        unit=Entity(namespace="raws", description="station-hour observation"),
+        cluster=Entity(namespace="fire", description="distinct wildfire episode"),
+        arms=Arms(candidate="earth2_cand", baseline="hrrr_base"),
+        metric=MetricSpec(name=Metric.RMSE, units="pct_moisture"),
+        decision=Decision(rule=Rule.DIRECTIONAL, minimum_meaningful_effect=0.1),
+        inference=Inference(alpha=DEFAULT_ALPHA, family_size=1, min_clusters=6),
+        timing=Timing(mode=TimingMode.FORECAST),
+        split=Split(kind=SplitKind.HOLDOUT, scored_clusters_digest=DIGEST_A),
+        status=Status.EXPLORATORY,
+    )
+    assert direct == expected
