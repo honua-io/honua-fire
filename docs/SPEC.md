@@ -101,7 +101,7 @@ A changed contract is a new contract with `supersedes` set.
 ### R10 Reference physics
 - **Requirement.** Each formula exists once, cites its source, states its range of validity and is tested against published values. A formula with a failing reference value is removed or the suite fails.
 - **Prevents.** Two copies of one index with different limits. In this project a physics suite passed while one fuel model missed its tolerance.
-- **Tested by.** Published tables as test data. A changed constant fails.
+- **Tested by.** Published tables as test data. A changed constant fails. Each coefficient is written once in the package, and a test counts. The outside checker compares every formula with independent libraries that the package does not import, and records each library's version and licence.
 - **Cannot catch.** An error in the published values. Use of a formula outside its stated range by code outside this package.
 
 ### R11 Licence, network, cost

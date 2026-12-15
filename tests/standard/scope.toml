@@ -32,7 +32,7 @@ total_ceiling = 8000
 [active]
 modules = [
   "__init__.py", "contract.py", "predictions.py", "stats.py", "claims.py",
-  "run.py", "sources.py", "modelcards.py", "fit.py", "asof.py", "leakage.py",
+  "run.py", "sources.py", "modelcards.py", "fit.py", "asof.py", "leakage.py", "physics/",
 ]
 
 # The complete public interface of each module, described in docs/API.md.
@@ -74,6 +74,19 @@ modules = [
 "leakage.py" = [
   "CANARY_KINDS", "CanaryTask", "canary_tasks", "check_clusters_disjoint", "check_label_canary",
 ]
+"physics/__init__.py" = []
+"physics/_args.py" = []
+"physics/humidity.py" = [
+  "saturation_vapour_pressure_hpa", "relative_humidity_pct", "vapour_pressure_deficit_hpa",
+]
+"physics/moisture.py" = [
+  "emc_simard_pct", "emc_drying_pct", "emc_wetting_pct", "moisture_after_pct",
+]
+"physics/fwi.py" = [
+  "DMC_DAY_LENGTH", "DC_DAY_LENGTH_FACTOR",
+  "fine_fuel_moisture_code", "duff_moisture_code", "drought_code",
+  "initial_spread_index", "buildup_index", "fire_weather_index", "daily_severity_rating",
+]
 
 # Public constants and the value each must have, written as a literal in its module.
 [constants."contract.py"]
@@ -104,6 +117,10 @@ RUN_SCHEMA = "honua.fire.run.v2"
 
 [constants."leakage.py"]
 CANARY_KINDS = ["mirror", "draw"]
+
+[constants."physics/fwi.py"]
+DMC_DAY_LENGTH = [6.5, 7.5, 9.0, 12.8, 13.9, 13.9, 12.4, 10.9, 9.4, 8.0, 7.0, 6.0]
+DC_DAY_LENGTH_FACTOR = [-1.6, -1.6, -1.6, 0.9, 3.8, 5.8, 6.4, 5.0, 2.4, 0.4, -1.6, -1.6]
 
 # Data files of the package, each with its SHA-256. They are standard files: commit unchanged.
 # Any other file under package_root that is not a Python file fails test_data.py.

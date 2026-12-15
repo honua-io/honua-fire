@@ -1,7 +1,7 @@
-# honua-fire interface, stages 2, 3a and 3b
+# honua-fire interface, stages 2, 3a, 3b and 3c
 
 Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build.
-Version 3. Text marked **(v3)** is new or changed since version 2, and **(v2)** marks what version 2 brought. The last two sections list every change.
+Version 4. Text marked **(v4)** is new or changed since version 3; **(v3)** and **(v2)** mark what those versions brought. The last three sections list every change.
 
 It lists every public name of the modules built so far. Each module sets `__all__` to exactly the names listed for it.
 `tests/standard/test_api.py` checks this, and the values of the public constants. Everything else starts with an underscore.
@@ -499,17 +499,18 @@ The changed truth is built with `make_truth`: the same units and clusters, the s
 
 `canary_tasks` refuses when `record.fitted` is false; when `record.label_version` differs from `truth.label_version`; when all labels of the truth are equal; and when a cluster scored by the record has no unit in the truth.
 
-A rerun is given as its RunRecord and its PredictionSet. It may score every fold or only some. A rerun scores a fold of `record` when one of its own folds has the same `scored` clusters.
+A rerun is given as its RunRecord and its PredictionSet. It may score every fold or only some. **(v4)** `reruns` must be a list or a tuple of such pairs; anything else is refused before any other argument is looked at. A rerun scores a fold of `record` when one of its own folds has the same `scored` clusters.
 A rerun is usable when all of these hold. Otherwise it is left out of the comparison and reported:
 
 1. its predictions carry the `run_id` of its record;
-2. no other rerun has that `run_id`, and it is not the `run_id` of `record`;
+2. no other rerun has that `run_id`, and it is not the `run_id` of `record`. **(v4)** Two reruns with one `run_id` are both unusable;
 3. its record has `fitted` true;
 4. its `code_digest`, `seed`, `plan`, `weights_sha256` and `inputs` equal those of `record`;
 5. its `label_version` is that of the truth, which makes it a control, or that of a task, which makes it the answer to that task;
-6. a control scores at least one fold of `record`, and an answer scores the fold of its task.
+6. a control scores at least one fold of `record`, and an answer scores the fold of its task;
+7. **(v4)** the `units` text of its predictions equals that of `predictions`.
 
-Nothing else of a rerun's record is compared: its times, `device`, `cost`, `synthetic` flag, `code_version` and `labels_until` may differ from the baseline's. Below, a control and an answer are usable reruns.
+Nothing else of a rerun's record is compared: its times, `device`, `cost`, `synthetic` flag, `code_version`, `labels_until` and **(v4)** `weights_licence` may differ from the baseline's. Below, a control and an answer are usable reruns.
 
 A rerun repeats the baseline on a fold when its own fold with the same `scored` clusters has the same `fitted_on` clusters, and its rows for those clusters equal the rows of `predictions` for those clusters: the same units, arms, times and prediction values in every column, compared exactly. A rerun whose table has a column the baseline lacks, or lacks one it has, does not repeat it.
 
@@ -524,6 +525,89 @@ A rerun repeats the baseline on a fold when its own fold with the same `scored` 
 The reason lists every finding of the status reported. For an answer that fails it names the rerun's `run_id` and the kind of its task. For a rerun that is not usable it names the `run_id`.
 For a task without an answer it names the label version of the task's truth. For a fold without a control, or whose control differs, it names the fold's scored clusters.
 For a scored cluster without a label or without a prediction it names the cluster, and for label versions that differ it names both.
+
+## physics/ (reference formulas; rule R10) **(v4)**
+
+A folder with exactly five files: `__init__.py` and `_args.py`, which have no public name, and the three modules below.
+Every function takes plain numbers and returns a plain `float`. Nothing here reads a file, takes an array or keeps state.
+
+Rules for every function:
+
+- Each argument is an `int` or a `float`. A boolean, text, `None`, a sequence, a NaN or an infinity is refused.
+- Each argument has a closed range, given below and in `tests/standard/physics_reference.py`. A value outside it is refused. Nothing is limited to the range in silence. The limits that a source prescribes inside a formula are part of the formula and are listed with it.
+- `month` is an `int` from 1 to 12; `7.0` is refused.
+- Each coefficient listed under `ONCE` in `tests/standard/physics_reference.py` is written once in the whole package. Where two formulas share a term, they share the code.
+- The docstring of each public function names its source by author, year and equation number.
+
+### physics/humidity.py
+
+```python
+def saturation_vapour_pressure_hpa(temp_c: float) -> float
+def relative_humidity_pct(temp_c: float, dewpoint_c: float) -> float
+def vapour_pressure_deficit_hpa(temp_c: float, rh_pct: float) -> float
+```
+
+Source: Alduchov and Eskridge 1996, the form they call AEKR, over water. `temp_c` and `dewpoint_c` from -40 to 50, the range for which the source states its error; `rh_pct` from 0 to 100.
+
+- `saturation_vapour_pressure_hpa`: `6.1094 * exp(17.625 * t / (243.04 + t))`.
+- `relative_humidity_pct`: 100 times the saturation pressure at the dewpoint over that at the air temperature. A dewpoint above the air temperature is refused.
+- `vapour_pressure_deficit_hpa`: the saturation pressure times `(1 - rh_pct / 100)`.
+
+### physics/moisture.py
+
+```python
+def emc_simard_pct(temp_f: float, rh_pct: float) -> float
+def emc_drying_pct(temp_c: float, rh_pct: float) -> float
+def emc_wetting_pct(temp_c: float, rh_pct: float) -> float
+def moisture_after_pct(start_pct: float, equilibrium_pct: float, hours: float, timelag_hours: float) -> float
+```
+
+`emc_simard_pct` follows Cohen and Deeming 1985, equations 1a to 1c, with the temperature in degrees Fahrenheit as the source has it. `temp_f` from -40 to 140, `rh_pct` from 0 to 100. With `h = rh_pct` and `t = temp_f`:
+
+- `h < 10`: `0.03229 + 0.281073 * h - 0.000578 * t * h`
+- `10 <= h < 50`: `2.22749 + 0.160107 * h - 0.014784 * t`
+- `h >= 50`: `21.0606 + 0.005565 * h * h - 0.00035 * h * t - 0.483199 * h`
+
+The bands are those of this source. Bradshaw and others 1984 print other band limits and two other coefficients; they are not used.
+
+`emc_drying_pct` and `emc_wetting_pct` are equations 4 and 5 of Van Wagner and Pickett 1985. `temp_c` from -50 to 60, `rh_pct` from 0 to 100. With `H = rh_pct` and `T = temp_c`:
+
+- drying: `0.942 * H**0.679 + 11 * exp((H - 100) / 10) + 0.18 * (21.1 - T) * (1 - exp(-0.115 * H))`
+- wetting: `0.618 * H**0.753 + 10 * exp((H - 100) / 10) + 0.18 * (21.1 - T) * (1 - exp(-0.115 * H))`
+
+`moisture_after_pct` is the time-lag step in the form of Mandel and others 2014, equation 2: `E + (m0 - E) * exp(-hours / timelag_hours)`. `start_pct` and `equilibrium_pct` from 0 to 1000, `hours` from 0 to 100000, `timelag_hours` above 0 and up to 100000; a time lag of 0 is refused. The caller chooses the equilibrium.
+
+### physics/fwi.py
+
+```python
+DMC_DAY_LENGTH = (6.5, 7.5, 9.0, 12.8, 13.9, 13.9, 12.4, 10.9, 9.4, 8.0, 7.0, 6.0)
+DC_DAY_LENGTH_FACTOR = (-1.6, -1.6, -1.6, 0.9, 3.8, 5.8, 6.4, 5.0, 2.4, 0.4, -1.6, -1.6)
+
+def fine_fuel_moisture_code(previous: float, temp_c: float, rh_pct: float, wind_kmh: float, rain_mm: float) -> float
+def duff_moisture_code(previous: float, temp_c: float, rh_pct: float, rain_mm: float, month: int) -> float
+def drought_code(previous: float, temp_c: float, rain_mm: float, month: int) -> float
+def initial_spread_index(ffmc: float, wind_kmh: float) -> float
+def buildup_index(dmc: float, dc: float) -> float
+def fire_weather_index(isi: float, bui: float) -> float
+def daily_severity_rating(fwi: float) -> float
+```
+
+The Canadian Forest Fire Weather Index System as in Van Wagner and Pickett 1985: equations 1 to 31, the procedures printed under them, Table 1 (`DMC_DAY_LENGTH`) and Table 2 (`DC_DAY_LENGTH_FACTOR`), both by month from January. Each function is one day's step. The weather is the noon observation and `rain_mm` the rain of the 24 hours before it, as the source says.
+
+Ranges: `temp_c` -50 to 60; `rh_pct` 0 to 100; `wind_kmh` 0 to 300; `rain_mm` 0 to 2000; `previous` 0 to 101 for the fine fuel code and 0 to 10000 for the other two; `ffmc` 0 to 101; `dmc`, `dc`, `isi`, `bui` and `fwi` 0 to 10000. The temperature and the code ranges are limits of this package, wider than any use the source describes; the source states none.
+
+Where the report's equations and its own program differ, this package follows the program, because the sample the report prints comes out of the program. There are five such places:
+
+1. Equation 12 is `Mo = 20 + 280 / exp(0.023 * Po)`. The printed form, `20 + exp(5.6348 - Po / 43.43)`, moves the printed sample by up to a tenth.
+2. Equation 15 is `Pr = 43.43 * (5.6348 - ln(Mr - 20))`.
+3. The moisture content used by equations 24 to 26 is equation 1 applied to the day's fine fuel code, not the `m` of equation 8 or 9. Equation 1 and equation 10 are not inverses of each other.
+4. The fine fuel moisture code is limited to 0 to 101 after equation 10.
+5. `buildup_index` is 0 when both codes are 0, and a negative result of equation 27b is raised to 0.
+
+The limits that the report prescribes are part of the formulas: equation 3 is skipped when the rain is 0.5 mm or less, and a moisture content above 250 after rain becomes 250; equations 11 to 15 are skipped when the rain is 1.5 mm or less, and a negative `Pr` becomes 0; a temperature below -1.1 counts as -1.1 in equation 16; equations 18 to 21 are skipped when the rain is 2.8 mm or less, and a negative `Dr` becomes 0; a temperature below -2.8 counts as -2.8 in equation 22, and a negative `V` becomes 0.
+The fine fuel step goes as the procedure prints it: drying by equations 6 and 8 when the moisture content is above the drying equilibrium, wetting by equations 7 and 9 when it is below the wetting equilibrium, no change between the two. Its two equilibria are `emc_drying_pct` and `emc_wetting_pct` of moisture.py: the coefficients are not written a second time.
+
+`tests/standard/physics_reference.py` holds the 49 days the report prints, further points the outside checker derived from the text above, the ranges and the coefficients that may appear once. `tests/standard/test_physics_reference.py` uses them. The outside checker also compares every function with two independent libraries the package does not import.
 
 ## Data files **(v2)**
 
@@ -603,3 +687,20 @@ Stage 3a modules, behaviour the builder chose and version 3 now states. No chang
 9. A citation's `url` is checked for its start only.
 
 Line ceilings: leakage.py 400, lower than before. No ceiling was raised and the total is unchanged.
+
+## Changes in version 4
+
+New folder: physics/, with humidity.py, moisture.py and fwi.py, and `_args.py` for the argument checks they share.
+New standard files: `tests/standard/physics_reference.py` and `tests/standard/test_physics_reference.py`.
+
+leakage.py, changes to the code:
+
+1. A rerun whose predictions have another `units` text than the baseline's is unusable and is named (condition 7).
+2. `reruns` that is not a list or a tuple of pairs is refused first.
+
+leakage.py, behaviour the builder chose and version 4 now states. No change to the code is expected:
+
+3. Two reruns with one `run_id` are both unusable.
+4. `weights_licence` of a rerun may differ from the baseline's.
+
+Line ceilings: unchanged. physics/ has 800 lines for the folder.
