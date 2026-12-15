@@ -189,17 +189,26 @@ def _req_checks(checks: Sequence[CheckResult]) -> tuple[CheckResult, ...]:
     return tuple(out)
 
 
-def _has_result_entry(
-    entries: Sequence[Entry], contract_digest: str, run_id: str, verdict: Verdict, c_digest: str
-) -> bool:
-    return any(
-        entry.kind == "result"
-        and entry.contract_digest == contract_digest
-        and entry.payload["run_id"] == run_id
-        and entry.payload["verdict"] == verdict.value
-        and entry.payload["claim_digest"] == c_digest
-        for entry in entries
-    )
+def _find_result_entry(
+    entries: Sequence[Entry],
+    contract_digest: str,
+    run_id: str,
+    verdict: Verdict,
+    c_digest: str,
+    *,
+    look_hash: str | None = None,
+) -> Entry | None:
+    for entry in entries:
+        if (
+            entry.kind == "result"
+            and entry.contract_digest == contract_digest
+            and entry.payload["run_id"] == run_id
+            and entry.payload["verdict"] == verdict.value
+            and entry.payload["claim_digest"] == c_digest
+            and (look_hash is None or entry.payload["look"] == look_hash)
+        ):
+            return entry
+    return None
 
 
 def _parquet_bytes(writer: Any, value: Any) -> bytes:
@@ -588,15 +597,28 @@ def build_evidence(
     truth: TruthSet | None,
     checks: Sequence[CheckResult],
     entries: Sequence[Entry],
+    look: Entry,
 ) -> tuple[Comparison | None, Claim]:
     _req(contract, Contract, "contract")
     _req(predictions, PredictionSet, "predictions")
     if truth is not None:
         _req(truth, TruthSet, "truth")
+    _req(look, Entry, "look")
     checked = _req_checks(checks)
     comparison = None if truth is None else compare(contract, predictions, truth)
-    exp = exposure(entries, contract, predictions, truth)
+    exp = exposure(entries, contract, look)
+    truth_digest = None if truth is None else truth.digest()
+    lp = look.payload
+    if (
+        lp["run_id"] != predictions.run_id
+        or lp["predictions_digest"] != predictions.digest()
+        or lp["truth_digest"] != truth_digest
+    ):
+        raise BundleError(
+            "look entry does not match predictions run_id, predictions_digest, or truth_digest"
+        )
     recorded = CheckResult(check="ledger.recorded", status=CheckStatus.PASS)
+    is_synthetic = predictions.synthetic or (truth is not None and truth.synthetic)
     claim = build_claim(
         contract,
         [*checked, recorded],
@@ -604,6 +626,7 @@ def build_evidence(
         exp,
         run_id=predictions.run_id,
         truth_available=truth is not None,
+        synthetic=is_synthetic,
     )
     return comparison, claim
 
@@ -641,14 +664,29 @@ def write_bundle(
     run_record: RunRecord,
     checks: Sequence[CheckResult],
     entries: Sequence[Entry],
+    look: Entry,
     include_truth: bool = True,
 ) -> Manifest:
     _validate_write_args(path, predictions, run_record, include_truth)
-    comparison, claim = build_evidence(contract, predictions, truth, checks, entries)
+    comparison, claim = build_evidence(contract, predictions, truth, checks, entries, look)
+    if run_record.digest() != look.payload["record_digest"]:
+        raise BundleError("run_record.json digest does not match look record_digest")
     c_digest = contract.digest()
     cl_digest = claim_digest(claim)
-    if not _has_result_entry(entries, c_digest, predictions.run_id, claim.verdict, cl_digest):
-        raise BundleError("entries hold no matching result line for this contract, run, and claim")
+    if (
+        _find_result_entry(
+            entries,
+            c_digest,
+            predictions.run_id,
+            claim.verdict,
+            cl_digest,
+            look_hash=look.hash,
+        )
+        is None
+    ):
+        raise BundleError(
+            "entries hold no matching result line for this contract, run, claim, and look"
+        )
 
     truth_included = truth is not None and include_truth
     payloads: dict[str, bytes] = {
@@ -707,6 +745,39 @@ def verify_bundle(path: Path) -> Receipt:
     return _verify_internal(path)[0]
 
 
+def _replay_step5_look(parsed: _ParsedBundle, manifest: Manifest) -> tuple[Entry | None, list[str]]:
+    stored_cd = claim_digest(parsed.claim)
+    result_entry = _find_result_entry(
+        parsed.entries, manifest.contract_digest, manifest.run_id, parsed.claim.verdict, stored_cd
+    )
+    if result_entry is None:
+        return None, [
+            "ledger_excerpt.jsonl: no result line matches stored claim contract_digest, "
+            "run_id, verdict, and claim_digest"
+        ]
+    look_hash = result_entry.payload["look"]
+    look = next((e for e in parsed.entries if e.kind == "look" and e.hash == look_hash), None)
+    if look is None:
+        return None, ["ledger_excerpt.jsonl: result line names a missing look entry"]
+    problems: list[str] = []
+    lp = look.payload
+    truth_digest = None if parsed.truth is None else parsed.truth.digest()
+    if lp["predictions_digest"] != parsed.predictions.digest():
+        problems.append(
+            "predictions.parquet: digest does not match look predictions_digest in "
+            "ledger_excerpt.jsonl"
+        )
+    if lp["truth_digest"] != truth_digest:
+        problems.append(
+            "truth.parquet: digest does not match look truth_digest in ledger_excerpt.jsonl"
+        )
+    if lp["record_digest"] != parsed.run_record.digest():
+        problems.append(
+            "run_record.json: digest does not match look record_digest in ledger_excerpt.jsonl"
+        )
+    return (None, problems) if problems else (look, [])
+
+
 def replay_bundle(path: Path) -> Receipt:
     receipt, manifest, member_bytes = _verify_internal(path)
     if receipt.problems or manifest is None or member_bytes is None:
@@ -729,11 +800,25 @@ def replay_bundle(path: Path) -> Receipt:
             verdict=parsed.claim.verdict,
         )
 
-    step5_problems: list[str] = []
+    look, step5_problems = _replay_step5_look(parsed, manifest)
+    if step5_problems or look is None:
+        return _make_receipt(
+            bundle_sha256,
+            Level.L1_INTACT,
+            problems=step5_problems,
+            manifest=manifest,
+            verdict=parsed.claim.verdict,
+        )
+
     non_ledger_checks = tuple(c for c in parsed.checks if c.check != "ledger.recorded")
     try:
         recomp_comp, recomp_claim = build_evidence(
-            parsed.contract, parsed.predictions, parsed.truth, non_ledger_checks, parsed.entries
+            parsed.contract,
+            parsed.predictions,
+            parsed.truth,
+            non_ledger_checks,
+            parsed.entries,
+            look,
         )
     except ValueError as exc:
         step5_problems.append(f"recomputation failed: {exc}")
@@ -749,15 +834,6 @@ def replay_bundle(path: Path) -> Receipt:
             step5_problems,
         )
         _diff_json(parsed.checks_doc, recomp_checks, "checks.json", "", step5_problems)
-
-    stored_cd = claim_digest(parsed.claim)
-    if not _has_result_entry(
-        parsed.entries, manifest.contract_digest, manifest.run_id, parsed.claim.verdict, stored_cd
-    ):
-        step5_problems.append(
-            "ledger_excerpt.jsonl: no result line matches stored claim contract_digest, "
-            "run_id, verdict, and claim_digest"
-        )
 
     level = Level.L1_INTACT if step5_problems else Level.L2_RECOMPUTED
     return _make_receipt(

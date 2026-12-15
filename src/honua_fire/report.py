@@ -12,7 +12,7 @@ from collections.abc import Iterator, Sequence
 from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 
 from honua_fire.bundle import MAX_MEMBER_BYTES, Level, Receipt
-from honua_fire.claims import Claim
+from honua_fire.claims import Claim, format_number
 from honua_fire.contract import sha256_hex
 
 __all__ = [
@@ -120,10 +120,18 @@ def render_report(claim: Claim, receipt: Receipt) -> str:
         f"Verdict: {claim.verdict.value}",
         "",
         claim.wording,
-        "",
-        "## Checks",
-        "",
     ]
+    summary: list[str] = []
+    if claim.wins is not None and claim.losses is not None and claim.ties is not None:
+        summary.append(f"Clusters: {claim.wins} wins, {claim.losses} losses, {claim.ties} ties.")
+    if claim.worst_cluster is not None and claim.worst_difference is not None:
+        summary.append(
+            f"Worst cluster: {claim.worst_cluster} ({format_number(claim.worst_difference)})."
+        )
+    if summary:
+        lines.append("")
+        lines.extend(summary)
+    lines.extend(["", "## Checks", ""])
     for item in claim.checks:
         if item.reason:
             lines.append(f"- {item.check}: {item.status.value}: {item.reason}")
@@ -268,7 +276,7 @@ def _backed_by_value(token: str, values: tuple[float, ...]) -> bool:
 
 
 def check_numbers(text: str, claims: Sequence[Claim]) -> tuple[Finding, ...]:
-    """Return every number in text not backed by claims or passed over as non-result."""
+    """Lint prose numbers against claims; reports numbers not backed or passed over."""
     if not isinstance(text, str):
         raise ValueError("text must be a str")
     if not isinstance(claims, list | tuple):

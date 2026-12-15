@@ -23,7 +23,13 @@ from honua_fire.contract import Contract, load_contract
 from honua_fire.fit import check_fit as fit_check_fit
 from honua_fire.fit import check_fit_record
 from honua_fire.leakage import canary_tasks, check_clusters_disjoint, check_label_canary
-from honua_fire.ledger import contains_head, read_ledger, record_look, record_result
+from honua_fire.ledger import (
+    contains_head,
+    evidence_of,
+    read_ledger,
+    record_look,
+    record_result,
+)
 from honua_fire.ledger import declare as ledger_declare
 from honua_fire.modelcards import load_model_cards
 from honua_fire.policy import Policy
@@ -296,10 +302,11 @@ def evaluate(
         contract_path, record_path, preds_path, truth_path, rerun_paths
     )
     checks = _all_run_checks(sess, contract_obj, record_obj, preds_obj, truth_obj, rerun_objs)
-    record_look(sess.workspace, contract_obj, preds_obj, truth_obj, at=at)
+    ev = evidence_of(preds_obj, truth_obj, record_obj, rerun_objs, sess.policy.licences_allowed)
+    look = record_look(sess.workspace, contract_obj, ev, at=at)
     entries = read_ledger(sess.workspace.ledger_path)
-    _, claim = build_evidence(contract_obj, preds_obj, truth_obj, checks, entries)
-    record_result(sess.workspace, claim, at=at)
+    _, claim = build_evidence(contract_obj, preds_obj, truth_obj, checks, entries, look)
+    record_result(sess.workspace, claim, look, at=at)
     return Outcome(
         step="evaluate",
         contract_digest=contract_obj.digest(),
@@ -334,7 +341,24 @@ def bundle(
         contract_path, record_path, preds_path, truth_path, rerun_paths
     )
     checks = _all_run_checks(sess, contract_obj, record_obj, preds_obj, truth_obj, rerun_objs)
+    ev = evidence_of(preds_obj, truth_obj, record_obj, rerun_objs, sess.policy.licences_allowed)
+    ev_payload = ev.model_dump(mode="json")
+    c_digest = contract_obj.digest()
     entries = read_ledger(sess.workspace.ledger_path)
+    look = next(
+        (
+            entry
+            for entry in entries
+            if entry.kind == "look"
+            and entry.contract_digest == c_digest
+            and entry.payload == ev_payload
+        ),
+        None,
+    )
+    if look is None:
+        raise StepError(
+            f"no matching look in ledger for contract {c_digest[:12]} and run {record_obj.run_id}"
+        )
     write_bundle(
         out_path,
         contract=contract_obj,
@@ -343,11 +367,12 @@ def bundle(
         run_record=record_obj,
         checks=checks,
         entries=entries,
+        look=look,
         include_truth=include_truth,
     )
     return Outcome(
         step="bundle",
-        contract_digest=contract_obj.digest(),
+        contract_digest=c_digest,
         written=(_rel(sess, out_path),),
     )
 

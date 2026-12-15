@@ -225,6 +225,8 @@ def _stamps_and_reasons(
     checks: Sequence[CheckResult],
     comparison: Comparison | None,
     exposure: Exposure,
+    *,
+    synthetic: bool = False,
 ) -> tuple[tuple[Stamp, ...], tuple[str, ...]]:
     exp: list[str] = []
     if contract.status != Status.CONFIRMATORY:
@@ -238,7 +240,10 @@ def _stamps_and_reasons(
         exp.append(f"Contract exempts checks: {', '.join(item.check for item in contract.exempt)}.")
     stamps: list[Stamp] = [Stamp.EXPLORATORY if exp else Stamp.CONFIRMATORY]
     flags = (
-        (contract.synthetic or (comparison is not None and comparison.synthetic), Stamp.SYNTHETIC),
+        (
+            contract.synthetic or (comparison is not None and comparison.synthetic) or synthetic,
+            Stamp.SYNTHETIC,
+        ),
         (contract.timing.mode == TimingMode.HINDCAST, Stamp.HINDCAST),
         (any(item.stamp == Stamp.IN_SAMPLE for item in checks), Stamp.IN_SAMPLE),
         (any(item.check == "split.label_canary" for item in contract.exempt), Stamp.NO_LEAK_TEST),
@@ -294,11 +299,16 @@ def build_claim(
     *,
     run_id: str,
     truth_available: bool = True,
+    synthetic: bool = False,
 ) -> Claim:
     if not isinstance(run_id, str) or not run_id.strip():
         raise ValueError("run_id must not be empty")
+    if not isinstance(synthetic, bool):
+        raise ValueError("synthetic must be a boolean")
     verdict, verdict_reasons = decide(contract, checks, comparison, truth_available=truth_available)
-    stamps, exp_reasons = _stamps_and_reasons(contract, checks, comparison, exposure)
+    stamps, exp_reasons = _stamps_and_reasons(
+        contract, checks, comparison, exposure, synthetic=synthetic
+    )
     reasons = verdict_reasons + exp_reasons
     digest = contract.digest()
     n_clusters = comparison.n_clusters if comparison is not None else None

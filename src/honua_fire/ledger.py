@@ -7,7 +7,7 @@ import fcntl
 import json
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TypeVar
@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 from honua_fire.claims import CheckResult, CheckStatus, Claim, Exposure, Verdict
 from honua_fire.contract import Contract, canonical_json, sha256_hex
 from honua_fire.predictions import PredictionSet, TruthSet
+from honua_fire.run import RunRecord
 from honua_fire.workspace import Workspace
 
 __all__ = [
@@ -24,6 +25,8 @@ __all__ = [
     "KINDS",
     "LedgerError",
     "Entry",
+    "Evidence",
+    "evidence_of",
     "parse_ledger",
     "read_ledger",
     "declare",
@@ -44,10 +47,14 @@ _HEX64 = re.compile(r"[0-9a-f]{64}")
 _NS_RE = re.compile(r"[a-z][a-z0-9_]*")
 _TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z")
 _LINE_KEYS = frozenset({"seq", "ts", "kind", "contract_digest", "payload", "prev", "hash"})
+_LOOK_KEYS = frozenset(
+    "run_id clusters predictions_digest truth_digest "
+    "record_digest reruns_digest policy_digest".split()
+)
 _PAYLOAD_KEYS = {
     "declare": frozenset({"contract"}),
-    "look": frozenset({"run_id", "clusters", "predictions_digest", "truth_digest"}),
-    "result": frozenset({"run_id", "verdict", "claim_digest"}),
+    "look": _LOOK_KEYS,
+    "result": frozenset({"run_id", "verdict", "claim_digest", "look"}),
     "prior": frozenset({"namespace", "clusters", "where"}),
 }
 _VERDICTS = frozenset(item.value for item in Verdict)
@@ -82,13 +89,13 @@ def _fmt_at(at: object) -> str:
     return f"{u.year:04d}-{u.strftime('%m-%dT%H:%M:%S.%fZ')}"
 
 
-def _req_clusters(value: object) -> None:
+def _req_clusters(value: object, expected: type[list[Any]] | type[tuple[Any, ...]] = list) -> None:
     if (
-        not isinstance(value, list)
+        not isinstance(value, expected)
         or not value
         or any(not isinstance(item, str) or not item.strip() for item in value)
     ):
-        raise ValueError("clusters must be a non-empty list of non-empty texts")
+        raise ValueError(f"clusters must be a non-empty {expected.__name__} of non-empty texts")
     if any(value[i] >= value[i + 1] for i in range(len(value) - 1)):
         raise ValueError("clusters must be sorted with each id once")
 
@@ -113,16 +120,15 @@ def _check_payload(kind: str, digest: str | None, payload: dict[str, Any]) -> No
         assert digest is not None
         _check_declare(digest, payload)
     elif kind == "look":
-        _req_text(payload["run_id"], "run_id")
-        _req_clusters(payload["clusters"])
-        _req_hex64(payload["predictions_digest"], "predictions_digest")
-        if payload["truth_digest"] is not None:
-            _req_hex64(payload["truth_digest"], "truth_digest")
+        if not isinstance(payload["clusters"], list):
+            raise ValueError("clusters must be a list")
+        Evidence.model_validate({**payload, "clusters": tuple(payload["clusters"])})
     elif kind == "result":
         _req_text(payload["run_id"], "run_id")
         if not isinstance(payload["verdict"], str) or payload["verdict"] not in _VERDICTS:
             raise ValueError(f"unknown verdict: {payload['verdict']!r}")
         _req_hex64(payload["claim_digest"], "claim_digest")
+        _req_hex64(payload["look"], "look")
     else:
         ns = payload["namespace"]
         if not isinstance(ns, str) or _NS_RE.fullmatch(ns) is None:
@@ -166,6 +172,27 @@ class Entry(BaseModel):
         return canonical_json(self.model_dump(mode="json"))
 
 
+class Evidence(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
+    run_id: str
+    clusters: tuple[str, ...]
+    predictions_digest: str
+    truth_digest: str | None
+    record_digest: str
+    reruns_digest: str
+    policy_digest: str
+
+    @model_validator(mode="after")
+    def _validate(self) -> Evidence:
+        _req_text(self.run_id, "run_id")
+        _req_clusters(self.clusters, tuple)
+        for name in ("predictions_digest", "record_digest", "reruns_digest", "policy_digest"):
+            _req_hex64(getattr(self, name), name)
+        if self.truth_digest is not None:
+            _req_hex64(self.truth_digest, "truth_digest")
+        return self
+
+
 def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, val in pairs:
@@ -196,9 +223,12 @@ def _parse_line(raw_line: str, seq: int, prev: str) -> Entry:
     return entry
 
 
-def _parse_bytes(raw: bytes) -> tuple[tuple[Entry, ...], dict[str, Entry], set[tuple[str, str]]]:
+_State = tuple[tuple[Entry, ...], dict[str, Entry], dict[str, tuple[str, str]]]
+
+
+def _parse_bytes(raw: bytes) -> _State:
     if not raw:
-        return (), {}, set()
+        return (), {}, {}
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -207,7 +237,7 @@ def _parse_bytes(raw: bytes) -> tuple[tuple[Entry, ...], dict[str, Entry], set[t
         raise LedgerError("ledger must end with a newline")
     entries: list[Entry] = []
     declared: dict[str, Entry] = {}
-    looked: set[tuple[str, str]] = set()
+    looks: dict[str, tuple[str, str]] = {}
     prev = GENESIS
     for idx, raw_line in enumerate(text[:-1].split("\n")):
         entry = _parse_line(raw_line, idx, prev)
@@ -219,13 +249,13 @@ def _parse_bytes(raw: bytes) -> tuple[tuple[Entry, ...], dict[str, Entry], set[t
         elif entry.kind == "look" and d is not None:
             if d not in declared:
                 raise LedgerError(f"look before declare: {d}")
-            looked.add((d, entry.payload["run_id"]))
+            looks[entry.hash] = (d, entry.payload["run_id"])
         elif entry.kind == "result" and d is not None:
-            if (d, entry.payload["run_id"]) not in looked:
-                raise LedgerError(f"result before look: {d}")
+            if looks.get(entry.payload["look"]) != (d, entry.payload["run_id"]):
+                raise LedgerError(f"result names unknown or mismatched look: {d}")
         entries.append(entry)
         prev = entry.hash
-    return tuple(entries), declared, looked
+    return tuple(entries), declared, looks
 
 
 def parse_ledger(data: bytes) -> tuple[Entry, ...]:
@@ -256,19 +286,18 @@ def _open_fd(path: Path, *, create: bool) -> int:
         raise
 
 
-_State = tuple[tuple[Entry, ...], dict[str, Entry], set[tuple[str, str]]]
-
-
 def _resolve_append(
     state: _State, kind: str, digest: str | None, payload: dict[str, Any], ts: str
 ) -> tuple[Entry, bool]:
-    entries, declared, looked = state
+    entries, declared, looks = state
     if kind == "declare" and digest is not None and digest in declared:
         return declared[digest], False
     if kind == "look" and digest not in declared:
         raise LedgerError(f"contract {digest} is not declared in ledger")
-    if kind == "result" and (digest, payload["run_id"]) not in looked:
-        raise LedgerError(f"no look for contract {digest} and run {payload['run_id']}")
+    if kind == "result" and looks.get(payload["look"]) != (digest, payload["run_id"]):
+        raise LedgerError(
+            f"no look {payload['look']} for contract {digest} and run {payload['run_id']}"
+        )
     prev = entries[-1].hash if entries else GENESIS
     body: dict[str, Any] = dict(
         seq=len(entries), ts=ts, kind=kind, contract_digest=digest, payload=payload, prev=prev
@@ -312,33 +341,69 @@ def declare(workspace: Workspace, contract: Contract, *, at: datetime) -> Entry:
     return _append(workspace, True, "declare", contract.digest(), payload, at)
 
 
-def record_look(
-    workspace: Workspace,
-    contract: Contract,
+def evidence_of(
     predictions: PredictionSet,
     truth: TruthSet | None,
-    *,
-    at: datetime,
-) -> Entry:
-    _req(contract, Contract, "contract")
+    record: RunRecord,
+    reruns: Sequence[tuple[RunRecord, PredictionSet]],
+    licences_allowed: Collection[str],
+) -> Evidence:
     _req(predictions, PredictionSet, "predictions")
     if truth is not None:
         _req(truth, TruthSet, "truth")
-    payload: dict[str, Any] = {
-        "run_id": predictions.run_id,
-        "clusters": sorted(set(predictions.table.column("cluster_id").to_pylist())),
-        "predictions_digest": predictions.digest(),
-        "truth_digest": truth.digest() if truth is not None else None,
-    }
+    _req(record, RunRecord, "record")
+    if predictions.run_id != record.run_id:
+        raise ValueError(f"predictions run_id {predictions.run_id!r} != {record.run_id!r}")
+    if not isinstance(reruns, list | tuple):
+        raise ValueError("reruns must be a list or tuple of (RunRecord, PredictionSet) pairs")
+    pairs: list[list[str]] = []
+    for item in reruns:
+        if not (
+            isinstance(item, list | tuple)
+            and len(item) == 2
+            and isinstance(item[0], RunRecord)
+            and isinstance(item[1], PredictionSet)
+        ):
+            raise ValueError("each rerun must be a (RunRecord, PredictionSet) pair")
+        pairs.append([item[0].digest(), item[1].digest()])
+    bad_lic = isinstance(licences_allowed, str | bytes | bytearray | Mapping) or not isinstance(
+        licences_allowed, Collection
+    )
+    if bad_lic or any(not isinstance(item, str) for item in licences_allowed):
+        raise ValueError("licences_allowed must be a collection of strings")
+    clusters = tuple(sorted(set(predictions.table.column("cluster_id").to_pylist())))
+    return Evidence(
+        run_id=record.run_id,
+        clusters=clusters,
+        predictions_digest=predictions.digest(),
+        truth_digest=None if truth is None else truth.digest(),
+        record_digest=record.digest(),
+        reruns_digest=sha256_hex(canonical_json(sorted(pairs))),
+        policy_digest=sha256_hex(canonical_json(sorted(licences_allowed))),
+    )
+
+
+def record_look(
+    workspace: Workspace, contract: Contract, evidence: Evidence, *, at: datetime
+) -> Entry:
+    _req(contract, Contract, "contract")
+    _req(evidence, Evidence, "evidence")
+    payload = evidence.model_dump(mode="json")
     return _append(workspace, False, "look", contract.digest(), payload, at)
 
 
-def record_result(workspace: Workspace, claim: Claim, *, at: datetime) -> Entry:
+def record_result(workspace: Workspace, claim: Claim, look: Entry, *, at: datetime) -> Entry:
     _req(claim, Claim, "claim")
+    _req(look, Entry, "look")
     _req_hex64(claim.contract_digest, "claim.contract_digest")
     _req_text(claim.run_id, "claim.run_id")
     cd = claim_digest(claim)
-    payload = {"run_id": claim.run_id, "verdict": claim.verdict.value, "claim_digest": cd}
+    payload = {
+        "run_id": claim.run_id,
+        "verdict": claim.verdict.value,
+        "claim_digest": cd,
+        "look": look.hash,
+    }
     return _append(workspace, False, "result", claim.contract_digest, payload, at)
 
 
@@ -373,29 +438,13 @@ def contains_head(entries: Sequence[Entry], head: str) -> bool:
     return head == GENESIS or any(entry.hash == head for entry in checked)
 
 
-def _find_look(
-    entries: tuple[Entry, ...], c: Contract, preds: PredictionSet, truth: TruthSet | None
-) -> int | None:
-    _req(c, Contract, "contract")
-    _req(preds, PredictionSet, "predictions")
-    if truth is not None:
-        _req(truth, TruthSet, "truth")
-    want = (c.digest(), preds.run_id, preds.digest(), truth.digest() if truth is not None else None)
-    for i, e in enumerate(entries):
-        if e.kind != "look":
-            continue
-        p = e.payload
-        if (e.contract_digest, p["run_id"], p["predictions_digest"], p["truth_digest"]) == want:
-            return i
-    return None
-
-
-def check_recorded(
-    entries: Sequence[Entry], contract: Contract, predictions: PredictionSet, truth: TruthSet | None
-) -> CheckResult:
-    if _find_look(_req_entries(entries), contract, predictions, truth) is not None:
+def check_recorded(entries: Sequence[Entry], contract: Contract, look: Entry) -> CheckResult:
+    checked = _req_entries(entries)
+    _req(contract, Contract, "contract")
+    _req(look, Entry, "look")
+    if look.kind == "look" and look.contract_digest == contract.digest() and look in checked:
         return CheckResult(check="ledger.recorded", status=CheckStatus.PASS)
-    msg = f"No matching look for contract {contract.digest()[:12]} and run {predictions.run_id}."
+    msg = f"Look {look.hash[:12]} is not recorded for contract {contract.digest()[:12]}."
     return CheckResult(check="ledger.recorded", status=CheckStatus.FAIL, reason=msg)
 
 
@@ -416,34 +465,54 @@ def _declared_before(
     return True
 
 
-def exposure(
-    entries: Sequence[Entry], contract: Contract, predictions: PredictionSet, truth: TruthSet | None
-) -> Exposure:
-    checked = _req_entries(entries)
-    match_idx = _find_look(checked, contract, predictions, truth)
-    if match_idx is None:
-        raise LedgerError("no matching look line found in ledger")
-    declared = {
-        e.contract_digest: (i, Contract.model_validate_json(canonical_json(e.payload["contract"])))
-        for i, e in enumerate(checked)
-        if e.kind == "declare" and e.contract_digest is not None
-    }
-    want = contract.digest()
-    if want not in declared:
-        raise LedgerError(f"contract {want} is not declared in ledger")
-    m, ns = checked[match_idx], contract.cluster.namespace
-    m_key = (m.contract_digest, m.payload["predictions_digest"], m.payload["truth_digest"])
-    seen: set[str] = set()
-    for e in checked[:match_idx]:
+def _seen_before_look(
+    earlier: Sequence[Entry],
+    declared: dict[str, tuple[int, Contract]],
+    want: str,
+    ns: str,
+    mp: dict[str, Any],
+) -> set[str]:
+    has_truth, seen = mp["truth_digest"] is not None, set[str]()
+    for e in earlier:
         p = e.payload
         if e.kind == "prior" and p["namespace"] == ns:
             seen.update(p["clusters"])
         elif e.kind == "look" and p["truth_digest"] is not None:
             if e.contract_digest not in declared:
                 raise LedgerError(f"contract {e.contract_digest} is not declared in ledger")
-            key = (e.contract_digest, p["predictions_digest"], p["truth_digest"])
-            if declared[e.contract_digest][1].cluster.namespace == ns and key != m_key:
+            same = e.contract_digest == want and p == mp
+            if declared[e.contract_digest][1].cluster.namespace == ns and not same:
                 seen.update(p["clusters"])
-    clusters_seen = tuple(sorted(set(m.payload["clusters"]) & seen))
+        elif has_truth and e.kind == "look" and p["truth_digest"] is None:
+            replaced = (
+                e.contract_digest == want
+                and p["run_id"] == mp["run_id"]
+                and p["predictions_digest"] != mp["predictions_digest"]
+            )
+            if replaced:
+                seen.update(p["clusters"])
+    return seen
+
+
+def exposure(entries: Sequence[Entry], contract: Contract, look: Entry) -> Exposure:
+    checked = _req_entries(entries)
+    _req(contract, Contract, "contract")
+    _req(look, Entry, "look")
+    want = contract.digest()
+    if look.kind != "look" or look.contract_digest != want:
+        raise LedgerError("entry is not a look of this contract")
+    match_idx = next((i for i, e in enumerate(checked) if e == look), None)
+    if match_idx is None:
+        raise LedgerError("look entry is not among ledger entries")
+    declared = {
+        e.contract_digest: (i, Contract.model_validate_json(canonical_json(e.payload["contract"])))
+        for i, e in enumerate(checked)
+        if e.kind == "declare" and e.contract_digest is not None
+    }
+    if want not in declared:
+        raise LedgerError(f"contract {want} is not declared in ledger")
+    mp = checked[match_idx].payload
+    seen = _seen_before_look(checked[:match_idx], declared, want, contract.cluster.namespace, mp)
+    clusters_seen = tuple(sorted(set(mp["clusters"]) & seen))
     ok = _declared_before(checked, declared, contract, declared[want][0])
     return Exposure(declared_before_look=ok, clusters_seen_before=clusters_seen)
