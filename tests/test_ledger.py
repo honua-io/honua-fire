@@ -38,6 +38,7 @@ from honua_fire.ledger import (
     contains_head,
     declare,
     exposure,
+    parse_ledger,
     read_ledger,
     record_look,
     record_prior,
@@ -1052,3 +1053,192 @@ def test_exposure_uses_first_matching_look_and_readers_refuse_bad_types(tmp_path
     ):
         with pytest.raises(ValueError):
             bad_call()
+
+
+def test_parse_ledger_on_valid_bytes_empty_bytes_and_non_bytes(tmp_path: Path) -> None:
+    """R7: parse_ledger parses valid ledger bytes, returns empty on no bytes, refuses text."""
+    ws = open_workspace(tmp_path)
+    c = _make_contract()
+    p = _make_preds()
+    t = _make_truth()
+    claim = _make_claim(c, p, t)
+    lines, _ = _write_indep_chain(ws.ledger_path, c, p, t, claim)
+    raw = ws.ledger_path.read_bytes()
+
+    parsed = parse_ledger(raw)
+    assert parsed == read_ledger(ws.ledger_path)
+    assert [entry.line() for entry in parsed] == lines
+    assert parse_ledger(b"") == ()
+
+    with pytest.raises(LedgerError):
+        parse_ledger(raw[:-1])  # missing trailing newline
+
+    for bad_input in (raw.decode("utf-8"), "", bytearray(raw), 123, None):
+        with pytest.raises(ValueError):
+            parse_ledger(bad_input)  # type: ignore[arg-type]
+
+
+def test_read_ledger_refuses_unknown_kind_with_hex_digest_rehashed(tmp_path: Path) -> None:
+    """R7: read_ledger refuses an unknown kind even with valid hex digest and recomputed hash."""
+    bad_line, _, _ = _indep_line(
+        0,
+        "2026-07-01T12:00:00.000000Z",
+        "not_a_kind",
+        "a" * 64,
+        {"note": "x"},
+        GENESIS,
+    )
+    path = tmp_path / "ledger.jsonl"
+    path.write_bytes((bad_line + "\n").encode("utf-8"))
+    with pytest.raises(LedgerError):
+        read_ledger(path)
+
+
+@pytest.mark.parametrize(
+    "bad_ts",
+    [
+        "2026-07-01T12:03:00Z",
+        "2026-07-01T12:03:00.1Z",
+        "2026-07-01T12:03:00.12345Z",
+        "2026-7-1T12:03:00.000000Z",
+        "2026-07-01 12:03:00.000000Z",
+        "2026-07-01T12:03:00.000000+00:00",
+    ],
+)
+def test_read_ledger_refuses_bad_ts_format_rehashed(tmp_path: Path, bad_ts: str) -> None:
+    """R7: read_ledger refuses timestamps of wrong format even when strptime would accept them."""
+    bad_line, _, _ = _indep_line(
+        0,
+        bad_ts,
+        "prior",
+        None,
+        {"namespace": "fire", "clusters": ["fire:c1"], "where": "archive"},
+        GENESIS,
+    )
+    path = tmp_path / "ledger.jsonl"
+    path.write_bytes((bad_line + "\n").encode("utf-8"))
+    with pytest.raises(LedgerError):
+        read_ledger(path)
+
+
+@pytest.mark.parametrize(
+    "bad_clusters",
+    [
+        [""],
+        ["   "],
+        ["fire:a", "   "],
+        [123],
+        ["fire:a", 123],
+        [None],
+    ],
+)
+def test_read_ledger_refuses_blank_or_non_text_clusters_in_prior_and_look(
+    tmp_path: Path, bad_clusters: list[Any]
+) -> None:
+    """R7: read_ledger refuses blank or non-text cluster ids in both prior and look lines."""
+    prior_line, _, _ = _indep_line(
+        0,
+        "2026-07-01T12:00:00.000000Z",
+        "prior",
+        None,
+        {"namespace": "fire", "clusters": bad_clusters, "where": "archive"},
+        GENESIS,
+    )
+    prior_path = tmp_path / "prior_bad.jsonl"
+    prior_path.write_bytes((prior_line + "\n").encode("utf-8"))
+    with pytest.raises(LedgerError):
+        read_ledger(prior_path)
+
+    c = _make_contract()
+    c_dump = c.model_dump(mode="json")
+    c_digest = _indep_sha256(_indep_json(c_dump))
+    decl_line, h0, _ = _indep_line(
+        0, "2026-07-01T12:00:00.000000Z", "declare", c_digest, {"contract": c_dump}, GENESIS
+    )
+    look_line, _, _ = _indep_line(
+        1,
+        "2026-07-01T12:01:00.000000Z",
+        "look",
+        c_digest,
+        {
+            "run_id": "run-1",
+            "clusters": bad_clusters,
+            "predictions_digest": "b" * 64,
+            "truth_digest": None,
+        },
+        h0,
+    )
+    look_path = tmp_path / "look_bad.jsonl"
+    look_path.write_bytes(("\n".join([decl_line, look_line]) + "\n").encode("utf-8"))
+    with pytest.raises(LedgerError):
+        read_ledger(look_path)
+
+
+@pytest.mark.parametrize("bad_ns", ["", "   ", "FIRE", "1fire", "fire-1", "fire.a", 123, None])
+def test_read_ledger_refuses_prior_line_with_invalid_namespace(tmp_path: Path, bad_ns: Any) -> None:
+    """R7: read_ledger refuses prior lines whose namespace does not match the identifier pattern."""
+    bad_line, _, _ = _indep_line(
+        0,
+        "2026-07-01T12:00:00.000000Z",
+        "prior",
+        None,
+        {"namespace": bad_ns, "clusters": ["fire:c1"], "where": "archive"},
+        GENESIS,
+    )
+    path = tmp_path / "ledger.jsonl"
+    path.write_bytes((bad_line + "\n").encode("utf-8"))
+    with pytest.raises(LedgerError):
+        read_ledger(path)
+
+
+def test_ledger_path_that_is_a_folder_is_refused_by_reader_and_writers(tmp_path: Path) -> None:
+    """R7: a ledger path that is a directory is refused by read_ledger and all four writers."""
+    ws = open_workspace(tmp_path)
+    ws.ledger_path.mkdir()
+    c = _make_contract()
+    p = _make_preds()
+    t = _make_truth()
+    claim = _make_claim(c, p, t)
+
+    with pytest.raises(LedgerError):
+        read_ledger(ws.ledger_path)
+    for writer_call in (
+        lambda: declare(ws, c, at=_T0),
+        lambda: record_look(ws, c, p, t, at=_T0),
+        lambda: record_result(ws, claim, at=_T0),
+        lambda: record_prior(ws, "fire", ["fire:c1"], "paper", at=_T0),
+    ):
+        with pytest.raises(LedgerError):
+            writer_call()
+    assert ws.ledger_path.is_dir()
+
+
+def test_readers_refuse_entries_that_are_not_a_sequence_of_entry(tmp_path: Path) -> None:
+    """R7: contains_head, check_recorded, and exposure refuse non-sequences or non-Entry items."""
+    ws = open_workspace(tmp_path)
+    c = _make_contract()
+    p = _make_preds()
+    t = _make_truth()
+    e0 = declare(ws, c, at=_T0)
+    record_look(ws, c, p, t, at=_T0)
+    valid_entries = read_ledger(ws.ledger_path)
+
+    bad_entries_cases: tuple[Any, ...] = (
+        123,
+        None,
+        "not-a-sequence",
+        b"bytes-not-entries",
+        bytearray(b"bytearray-not-entries"),
+        {e0.hash},
+        iter(valid_entries),
+        [e0, "not-an-entry"],
+        (e0, object()),
+        [e0.model_dump(mode="json")],
+    )
+    for bad in bad_entries_cases:
+        with pytest.raises(ValueError):
+            contains_head(bad, GENESIS)
+        with pytest.raises(ValueError):
+            check_recorded(bad, c, p, t)
+        with pytest.raises(ValueError):
+            exposure(bad, c, p, t)

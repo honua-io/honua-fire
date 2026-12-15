@@ -1,0 +1,1537 @@
+"""Tests for evidence bundle creation, verification, and replay (rule R8)."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import struct
+import zipfile
+import zlib
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import honua_fire
+from honua_fire.bundle import (
+    BUNDLE_SCHEMA,
+    MAX_BUNDLE_BYTES,
+    MAX_MEMBER_BYTES,
+    MEMBERS,
+    NOT_SHOWN,
+    REPLAY_ABS_TOL,
+    REPLAY_REL_TOL,
+    BundleError,
+    Level,
+    Manifest,
+    Member,
+    build_evidence,
+    replay_bundle,
+    verify_bundle,
+    write_bundle,
+)
+from honua_fire.claims import CheckResult, CheckStatus, Claim, Verdict, build_claim
+from honua_fire.contract import (
+    Arms,
+    Contract,
+    Decision,
+    Entity,
+    Inference,
+    Metric,
+    MetricSpec,
+    Rule,
+    Split,
+    SplitKind,
+    Status,
+    Timing,
+    TimingMode,
+)
+from honua_fire.ledger import (
+    Entry,
+    LedgerError,
+    declare,
+    exposure,
+    read_ledger,
+    record_look,
+    record_result,
+)
+from honua_fire.predictions import (
+    PredictionSet,
+    TruthSet,
+    make_predictions,
+    make_truth,
+    write_predictions,
+    write_truth,
+)
+from honua_fire.run import Fold, InputUse, RunPlan, RunRecord
+from honua_fire.stats import Comparison, compare
+from honua_fire.workspace import open_workspace
+
+_T0 = datetime(2026, 7, 1, 12, 0, 0, tzinfo=UTC)
+_CLUSTERS = ("fire:c1", "fire:c2", "fire:c3", "fire:c4", "fire:c5", "fire:c6")
+_NON_LEDGER_CHECKS = (
+    "fit.model",
+    "fit.licence",
+    "time.asof",
+    "split.clusters_disjoint",
+    "split.label_canary",
+    "inputs.present",
+)
+
+
+def _indep_json(value: object) -> str:
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+    )
+
+
+def _indep_sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _indep_ledger_line(
+    seq: int,
+    ts: str,
+    kind: str,
+    contract_digest: str | None,
+    payload: dict[str, Any],
+    prev: str,
+) -> tuple[str, str]:
+    body: dict[str, Any] = {
+        "seq": seq,
+        "ts": ts,
+        "kind": kind,
+        "contract_digest": contract_digest,
+        "payload": payload,
+        "prev": prev,
+    }
+    h = _indep_sha256(_indep_json(body).encode("utf-8"))
+    return _indep_json({**body, "hash": h}), h
+
+
+def _make_contract(
+    *,
+    contract_id: str = "c-bundle-1",
+    timing: TimingMode = TimingMode.FORECAST,
+    question: str = "Does cand reduce RMSE vs base?",
+) -> Contract:
+    c_digest = _indep_sha256(_indep_json(sorted(set(_CLUSTERS))).encode("utf-8"))
+    return Contract(
+        schema_version="honua.fire.contract.v2",
+        contract_id=contract_id,
+        study_id="study-bundle",
+        question=question,
+        unit=Entity(namespace="station", description="station-hour"),
+        cluster=Entity(namespace="fire", description="fire cluster"),
+        arms=Arms(candidate="cand", baseline="base"),
+        metric=MetricSpec(name=Metric.RMSE, units="degC"),
+        decision=Decision(rule=Rule.DIRECTIONAL, minimum_meaningful_effect=0.0),
+        inference=Inference(alpha=0.05, family_size=1, min_clusters=6),
+        timing=Timing(mode=timing),
+        split=Split(kind=SplitKind.HOLDOUT, scored_clusters_digest=c_digest),
+        status=Status.CONFIRMATORY,
+    )
+
+
+def _make_preds(
+    *,
+    run_id: str = "run-b1",
+    cand_bias: float = 0.0,
+    base_bias: float = 1.0,
+    perturb_first: float = 0.0,
+) -> PredictionSet:
+    uids: list[str] = []
+    cids: list[str] = []
+    arms: list[str] = []
+    valids: list[datetime] = []
+    vals: list[float] = []
+    for i, cid in enumerate(_CLUSTERS):
+        true_v = 10.0 + i * 0.5
+        cand_v = (
+            true_v
+            + cand_bias
+            + (perturb_first if i == 0 else 0.0)
+            + (0.01 * i if cand_bias == 0.0 and base_bias != 0.0 else 0.0)
+        )
+        base_v = true_v + base_bias + (0.02 * i if base_bias != 0.0 else 0.0)
+        for arm, val in (("cand", cand_v), ("base", base_v)):
+            uids.append(f"station:u{i}")
+            cids.append(cid)
+            arms.append(arm)
+            valids.append(_T0)
+            vals.append(val)
+    return make_predictions(
+        {"unit_id": uids, "cluster_id": cids, "arm": arms, "valid_at": valids, "prediction": vals},
+        units="degC",
+        synthetic=False,
+        run_id=run_id,
+    )
+
+
+def _make_truth(*, perturb_first: float = 0.0) -> TruthSet:
+    return make_truth(
+        {
+            "unit_id": [f"station:u{i}" for i in range(len(_CLUSTERS))],
+            "cluster_id": list(_CLUSTERS),
+            "truth": [
+                10.0 + i * 0.5 + (perturb_first if i == 0 else 0.0) for i in range(len(_CLUSTERS))
+            ],
+        },
+        units="degC",
+        synthetic=False,
+        label_version="lbl-v1",
+    )
+
+
+def _make_run_record(*, run_id: str = "run-b1") -> RunRecord:
+    plan = RunPlan(
+        model_card=None,
+        model_inputs=(),
+        input_sources=("era5",),
+        variables=(),
+        area=None,
+        lead_hours=(),
+        valid_from=_T0,
+        valid_to=_T0 + timedelta(hours=6),
+    )
+    return RunRecord(
+        schema_version="honua.fire.run.v2",
+        run_id=run_id,
+        plan=plan,
+        started_at=_T0,
+        finished_at=_T0 + timedelta(minutes=5),
+        code_version="0.3.0.dev0",
+        code_digest="a" * 64,
+        weights_sha256=None,
+        weights_licence=None,
+        fitted=False,
+        label_version=None,
+        folds=(Fold(scored=_CLUSTERS, fitted_on=(), labels_until=None),),
+        inputs=(
+            InputUse(
+                source="era5",
+                data_from=_T0 - timedelta(hours=6),
+                data_to=_T0,
+                latest_offset_hours=-1.0,
+                digest="b" * 64,
+            ),
+        ),
+        seed=42,
+        device="cpu",
+        synthetic=False,
+        cost=None,
+    )
+
+
+def _pass_checks() -> tuple[CheckResult, ...]:
+    return tuple(CheckResult(check=name, status=CheckStatus.PASS) for name in _NON_LEDGER_CHECKS)
+
+
+@dataclass(frozen=True)
+class _BundleFixture:
+    contract: Contract
+    preds: PredictionSet
+    truth: TruthSet | None
+    run_record: RunRecord
+    checks: tuple[CheckResult, ...]
+    entries: tuple[Entry, ...]
+    comparison: Comparison | None
+    claim: Claim
+    bundle_path: Path
+
+
+def _build_fixture(
+    tmp_path: Path,
+    *,
+    with_truth: bool = True,
+    include_truth: bool = True,
+    cand_bias: float = 0.0,
+    base_bias: float = 1.0,
+    subdir: str = "ws",
+    bundle_name: str = "evidence.firebundle",
+) -> _BundleFixture:
+    ws_dir = tmp_path / subdir
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    ws = open_workspace(ws_dir)
+    contract = _make_contract()
+    preds = _make_preds(cand_bias=cand_bias, base_bias=base_bias)
+    truth = _make_truth() if with_truth else None
+    run_record = _make_run_record(run_id=preds.run_id)
+    checks = _pass_checks()
+
+    declare(ws, contract, at=_T0)
+    record_look(ws, contract, preds, truth, at=_T0 + timedelta(minutes=1))
+    entries_pre = read_ledger(ws.ledger_path)
+    comparison, claim = build_evidence(contract, preds, truth, checks, entries_pre)
+    record_result(ws, claim, at=_T0 + timedelta(minutes=2))
+    entries = read_ledger(ws.ledger_path)
+
+    b_dir = tmp_path / f"out_{subdir}"
+    b_dir.mkdir(parents=True, exist_ok=True)
+    b_path = b_dir / bundle_name
+    write_bundle(
+        b_path,
+        contract=contract,
+        predictions=preds,
+        truth=truth,
+        run_record=run_record,
+        checks=checks,
+        entries=entries,
+        include_truth=include_truth,
+    )
+    return _BundleFixture(
+        contract=contract,
+        preds=preds,
+        truth=truth,
+        run_record=run_record,
+        checks=checks,
+        entries=entries,
+        comparison=comparison,
+        claim=claim,
+        bundle_path=b_path,
+    )
+
+
+def _read_zip_members(path: Path) -> dict[str, bytes]:
+    with zipfile.ZipFile(path, "r") as zf:
+        return {name: zf.read(name) for name in zf.namelist()}
+
+
+def _write_raw_zip(
+    path: Path,
+    items: list[tuple[str, bytes]],
+    *,
+    compression: int = zipfile.ZIP_DEFLATED,
+) -> Path:
+    with zipfile.ZipFile(path, "w", compression=compression) as zf:
+        for name, data in items:
+            zinfo = zipfile.ZipInfo(filename=name)
+            zinfo.compress_type = compression
+            zf.writestr(zinfo, data)
+    return path
+
+
+def _write_rehashed_bundle(
+    src_members: dict[str, bytes],
+    dest: Path,
+    *,
+    replacements: dict[str, bytes] | None = None,
+    drop: tuple[str, ...] = (),
+    manifest_updates: dict[str, Any] | None = None,
+) -> Path:
+    members = dict(src_members)
+    for name in drop:
+        members.pop(name, None)
+    if replacements:
+        members.update(replacements)
+    manifest_doc = json.loads(members["manifest.json"].decode("utf-8"))
+    manifest_doc["members"] = {
+        name: {"sha256": _indep_sha256(data), "size": len(data)}
+        for name, data in members.items()
+        if name != "manifest.json"
+    }
+    if manifest_updates:
+        manifest_doc.update(manifest_updates)
+    members["manifest.json"] = _indep_json(manifest_doc).encode("utf-8")
+    ordered = [(name, members[name]) for name in MEMBERS if name in members]
+    return _write_raw_zip(dest, ordered)
+
+
+def test_build_evidence_matches_hand_built_claim_and_refuses_bad_inputs(tmp_path: Path) -> None:
+    """R8: build_evidence equals manual compare and build_claim and refuses invalid inputs."""
+    ws = open_workspace(tmp_path)
+    contract = _make_contract()
+    preds = _make_preds()
+    truth = _make_truth()
+    checks = _pass_checks()
+
+    declare(ws, contract, at=_T0)
+    # No matching look yet -> LedgerError
+    with pytest.raises(LedgerError):
+        build_evidence(contract, preds, truth, checks, read_ledger(ws.ledger_path))
+
+    record_look(ws, contract, preds, truth, at=_T0 + timedelta(minutes=1))
+    entries = read_ledger(ws.ledger_path)
+
+    comp, claim = build_evidence(contract, preds, truth, checks, entries)
+    hand_comp = compare(contract, preds, truth)
+    hand_exp = exposure(entries, contract, preds, truth)
+    recorded = CheckResult(check="ledger.recorded", status=CheckStatus.PASS)
+    hand_claim = build_claim(
+        contract,
+        [*checks, recorded],
+        hand_comp,
+        hand_exp,
+        run_id=preds.run_id,
+        truth_available=True,
+    )
+    assert comp == hand_comp
+    assert claim == hand_claim
+
+    # Run with no truth (forecast)
+    record_look(ws, contract, preds, None, at=_T0 + timedelta(minutes=2))
+    entries_nt = read_ledger(ws.ledger_path)
+    comp_nt, claim_nt = build_evidence(contract, preds, None, checks, entries_nt)
+    hand_exp_nt = exposure(entries_nt, contract, preds, None)
+    hand_claim_nt = build_claim(
+        contract, [*checks, recorded], None, hand_exp_nt, run_id=preds.run_id, truth_available=False
+    )
+    assert comp_nt is None
+    assert claim_nt == hand_claim_nt
+    assert claim_nt.verdict == Verdict.FORECAST_NO_TRUTH
+
+    # Refusals: ledger.recorded passed in checks, bad checks container, bad argument types
+    with pytest.raises(ValueError):
+        build_evidence(contract, preds, truth, [*checks, recorded], entries)
+    for bad_checks in (set(checks), iter(checks), "fit.model", [*checks, "not-a-check"]):
+        with pytest.raises(ValueError):
+            build_evidence(contract, preds, truth, bad_checks, entries)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        build_evidence("not-contract", preds, truth, checks, entries)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        build_evidence(contract, "not-preds", truth, checks, entries)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        build_evidence(contract, preds, "not-truth", checks, entries)  # type: ignore[arg-type]
+
+
+def test_write_bundle_members_order_json_hashes_and_determinism(tmp_path: Path) -> None:
+    """R8: write_bundle writes MEMBERS in order with exact canonical JSON and manifest hashes."""
+    fix = _build_fixture(tmp_path, subdir="w1")
+    with zipfile.ZipFile(fix.bundle_path, "r") as zf:
+        names = zf.namelist()
+        assert names == list(MEMBERS)
+        raw_map = {name: zf.read(name) for name in names}
+
+    assert fix.comparison is not None
+    assert fix.truth is not None
+    expected_json = {
+        "contract.json": _indep_json(fix.contract.model_dump(mode="json")),
+        "run_record.json": _indep_json(fix.run_record.model_dump(mode="json")),
+        "checks.json": _indep_json([c.model_dump(mode="json") for c in fix.claim.checks]),
+        "results.json": _indep_json(fix.comparison.model_dump(mode="json")),
+        "claims.json": _indep_json(fix.claim.model_dump(mode="json")),
+    }
+    for member, text in expected_json.items():
+        assert raw_map[member].decode("utf-8") == text
+
+    expected_ledger = "".join(f"{e.line()}\n" for e in fix.entries).encode("utf-8")
+    assert raw_map["ledger_excerpt.jsonl"] == expected_ledger
+
+    expected_manifest_members = {
+        name: {"sha256": _indep_sha256(raw_map[name]), "size": len(raw_map[name])}
+        for name in MEMBERS
+        if name != "manifest.json"
+    }
+    expected_manifest_doc = {
+        "schema_version": BUNDLE_SCHEMA,
+        "package_version": honua_fire.__version__,
+        "ledger_head": fix.entries[-1].hash,
+        "contract_digest": fix.contract.digest(),
+        "run_id": fix.preds.run_id,
+        "truth_included": True,
+        "truth_digest": fix.truth.digest(),
+        "members": expected_manifest_members,
+    }
+    assert raw_map["manifest.json"].decode("utf-8") == _indep_json(expected_manifest_doc)
+
+    # Determinism: writing a second bundle gives identical bytes (no system clock read)
+    second = tmp_path / "out_w1" / "second.firebundle"
+    manifest2 = write_bundle(
+        second,
+        contract=fix.contract,
+        predictions=fix.preds,
+        truth=fix.truth,
+        run_record=fix.run_record,
+        checks=fix.checks,
+        entries=fix.entries,
+    )
+    assert manifest2 == Manifest.model_validate_json(raw_map["manifest.json"].decode("utf-8"))
+    assert second.read_bytes() == fix.bundle_path.read_bytes()
+
+
+def test_write_bundle_truth_left_out_and_run_with_no_truth(tmp_path: Path) -> None:
+    """R8: truth left out reaches L1_INTACT with a note; forecast with no truth reaches L2."""
+    # Case 1: truth exists and is used, but omitted from zip (include_truth=False)
+    fix_omit = _build_fixture(tmp_path, with_truth=True, include_truth=False, subdir="omit")
+    with zipfile.ZipFile(fix_omit.bundle_path, "r") as zf:
+        assert zf.namelist() == [m for m in MEMBERS if m != "truth.parquet"]
+        m_doc = json.loads(zf.read("manifest.json").decode("utf-8"))
+    assert fix_omit.truth is not None
+    assert m_doc["truth_included"] is False
+    assert m_doc["truth_digest"] == fix_omit.truth.digest()
+    assert "truth.parquet" not in m_doc["members"]
+
+    v_omit = verify_bundle(fix_omit.bundle_path)
+    assert v_omit.level == Level.L1_INTACT
+    assert v_omit.problems == ()
+    assert v_omit.notes == ()
+    assert v_omit.verdict is None
+
+    r_omit = replay_bundle(fix_omit.bundle_path)
+    assert r_omit.level == Level.L1_INTACT
+    assert r_omit.problems == ()
+    assert len(r_omit.notes) >= 1
+    assert r_omit.verdict == fix_omit.claim.verdict
+    assert r_omit.does_not_show == NOT_SHOWN
+
+    # Case 2: forecast run with truth=None
+    fix_none = _build_fixture(tmp_path, with_truth=False, include_truth=True, subdir="notruth")
+    with zipfile.ZipFile(fix_none.bundle_path, "r") as zf:
+        assert zf.namelist() == [m for m in MEMBERS if m != "truth.parquet"]
+        assert zf.read("results.json") == b"null"
+        m_doc_nt = json.loads(zf.read("manifest.json").decode("utf-8"))
+    assert m_doc_nt["truth_included"] is False
+    assert m_doc_nt["truth_digest"] is None
+
+    r_none = replay_bundle(fix_none.bundle_path)
+    assert r_none.level == Level.L2_RECOMPUTED
+    assert r_none.problems == ()
+    assert r_none.notes == ()
+    assert r_none.verdict == Verdict.FORECAST_NO_TRUTH
+
+
+def test_write_bundle_refusals_leave_folder_unchanged_and_never_overwrite(tmp_path: Path) -> None:
+    """R8: write_bundle refuses every invalid call without creating or overwriting any file."""
+    fix = _build_fixture(tmp_path, subdir="refuse_ws")
+    folder = tmp_path / "refuse_out"
+    folder.mkdir()
+
+    existing = folder / "exists.firebundle"
+    existing.write_bytes(b"keep-me-intact")
+    dir_target = folder / "dir.firebundle"
+    dir_target.mkdir()
+    link_target = tmp_path / "outside.bin"
+    link_target.write_bytes(b"outside-data")
+    sym_existing = folder / "sym.firebundle"
+    sym_existing.symlink_to(link_target)
+    dangling_target = tmp_path / "must_not_exist.bin"
+    sym_dangling = folder / "dangling.firebundle"
+    sym_dangling.symlink_to(dangling_target)
+
+    before_names = sorted(p.name for p in folder.iterdir())
+    good_dest = folder / "new.firebundle"
+    no_result_entries = fix.entries[:-1]
+    other_run_rec = _make_run_record(run_id="run-other")
+    checks_with_recorded = (
+        *fix.checks,
+        CheckResult(check="ledger.recorded", status=CheckStatus.PASS),
+    )
+
+    bad_calls: tuple[tuple[type[Exception], Any], ...] = (
+        (
+            ValueError,
+            lambda: write_bundle(
+                str(good_dest),  # type: ignore[arg-type]
+                contract=fix.contract,
+                predictions=fix.preds,
+                truth=fix.truth,
+                run_record=fix.run_record,
+                checks=fix.checks,
+                entries=fix.entries,
+            ),
+        ),
+        (
+            ValueError,
+            lambda: write_bundle(
+                folder / "bad.zip",
+                contract=fix.contract,
+                predictions=fix.preds,
+                truth=fix.truth,
+                run_record=fix.run_record,
+                checks=fix.checks,
+                entries=fix.entries,
+            ),
+        ),
+        (
+            ValueError,
+            lambda: write_bundle(
+                folder / ".firebundle",
+                contract=fix.contract,
+                predictions=fix.preds,
+                truth=fix.truth,
+                run_record=fix.run_record,
+                checks=fix.checks,
+                entries=fix.entries,
+            ),
+        ),
+        (
+            ValueError,
+            lambda: write_bundle(
+                existing,
+                contract=fix.contract,
+                predictions=fix.preds,
+                truth=fix.truth,
+                run_record=fix.run_record,
+                checks=fix.checks,
+                entries=fix.entries,
+            ),
+        ),
+        (
+            ValueError,
+            lambda: write_bundle(
+                dir_target,
+                contract=fix.contract,
+                predictions=fix.preds,
+                truth=fix.truth,
+                run_record=fix.run_record,
+                checks=fix.checks,
+                entries=fix.entries,
+            ),
+        ),
+        (
+            ValueError,
+            lambda: write_bundle(
+                sym_existing,
+                contract=fix.contract,
+                predictions=fix.preds,
+                truth=fix.truth,
+                run_record=fix.run_record,
+                checks=fix.checks,
+                entries=fix.entries,
+            ),
+        ),
+        (
+            ValueError,
+            lambda: write_bundle(
+                sym_dangling,
+                contract=fix.contract,
+                predictions=fix.preds,
+                truth=fix.truth,
+                run_record=fix.run_record,
+                checks=fix.checks,
+                entries=fix.entries,
+            ),
+        ),
+        (
+            ValueError,
+            lambda: write_bundle(
+                tmp_path / "missing_dir" / "a.firebundle",
+                contract=fix.contract,
+                predictions=fix.preds,
+                truth=fix.truth,
+                run_record=fix.run_record,
+                checks=fix.checks,
+                entries=fix.entries,
+            ),
+        ),
+        (
+            ValueError,
+            lambda: write_bundle(
+                good_dest,
+                contract=fix.contract,
+                predictions=fix.preds,
+                truth=fix.truth,
+                run_record=fix.run_record,
+                checks=fix.checks,
+                entries=fix.entries,
+                include_truth="true",  # type: ignore[arg-type]
+            ),
+        ),
+        (
+            ValueError,
+            lambda: write_bundle(
+                good_dest,
+                contract=fix.contract,
+                predictions=fix.preds,
+                truth=fix.truth,
+                run_record="not-a-record",  # type: ignore[arg-type]
+                checks=fix.checks,
+                entries=fix.entries,
+            ),
+        ),
+        (
+            ValueError,
+            lambda: write_bundle(
+                good_dest,
+                contract=fix.contract,
+                predictions=fix.preds,
+                truth=fix.truth,
+                run_record=other_run_rec,
+                checks=fix.checks,
+                entries=fix.entries,
+            ),
+        ),
+        (
+            BundleError,
+            lambda: write_bundle(
+                good_dest,
+                contract=fix.contract,
+                predictions=fix.preds,
+                truth=fix.truth,
+                run_record=fix.run_record,
+                checks=fix.checks,
+                entries=no_result_entries,
+            ),
+        ),
+        (
+            ValueError,
+            lambda: write_bundle(
+                good_dest,
+                contract=fix.contract,
+                predictions=fix.preds,
+                truth=fix.truth,
+                run_record=fix.run_record,
+                checks=checks_with_recorded,
+                entries=fix.entries,
+            ),
+        ),
+    )
+
+    for exc_type, call in bad_calls:
+        with pytest.raises(exc_type):
+            call()
+
+    assert sorted(p.name for p in folder.iterdir()) == before_names
+    assert existing.read_bytes() == b"keep-me-intact"
+    assert link_target.read_bytes() == b"outside-data"
+    assert not dangling_target.exists()
+
+
+def test_write_bundle_removes_partial_file_on_mid_write_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R8: write_bundle removes the partial output file when writing fails halfway."""
+    fix = _build_fixture(tmp_path, subdir="partial_ws")
+    dest = tmp_path / "partial.firebundle"
+    real_writestr = zipfile.ZipFile.writestr
+    calls = 0
+
+    def _failing_writestr(
+        self: zipfile.ZipFile, zinfo: Any, data: Any, *args: Any, **kwargs: Any
+    ) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise OSError("simulated mid-write disk error")
+        real_writestr(self, zinfo, data, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, "writestr", _failing_writestr)
+    with pytest.raises(OSError, match="simulated mid-write disk error"):
+        write_bundle(
+            dest,
+            contract=fix.contract,
+            predictions=fix.preds,
+            truth=fix.truth,
+            run_record=fix.run_record,
+            checks=fix.checks,
+            entries=fix.entries,
+        )
+    assert not dest.exists()
+
+
+def test_manifest_and_member_model_refusals() -> None:
+    """R8: Member and Manifest reject invalid hashes, negative sizes, blanks, and extra keys."""
+    with pytest.raises(ValueError):
+        Member(sha256="A" * 64, size=10)
+    with pytest.raises(ValueError):
+        Member(sha256="a" * 63, size=10)
+    with pytest.raises(ValueError):
+        Member(sha256="a" * 64, size=-1)
+    with pytest.raises(ValueError):
+        Member(sha256="a" * 64, size=True)
+
+    valid_member = Member(sha256="a" * 64, size=10)
+    base: dict[str, Any] = {
+        "schema_version": BUNDLE_SCHEMA,
+        "package_version": "0.3.0.dev0",
+        "ledger_head": "b" * 64,
+        "contract_digest": "c" * 64,
+        "run_id": "run-1",
+        "truth_included": True,
+        "truth_digest": "d" * 64,
+        "members": {"contract.json": valid_member},
+    }
+    assert Manifest(**base).run_id == "run-1"
+
+    bad_overrides: tuple[dict[str, Any], ...] = (
+        {"package_version": "   "},
+        {"run_id": ""},
+        {"ledger_head": "not-hex"},
+        {"contract_digest": "C" * 64},
+        {"truth_digest": "short"},
+        {"truth_included": True, "truth_digest": None},
+        {"members": {"  ": valid_member}},
+        {"extra_tolerance": 0.5},
+    )
+    for override in bad_overrides:
+        with pytest.raises(ValueError):
+            Manifest(**{**base, **override})
+
+
+def test_verify_bundle_intact_and_top_level_raises(tmp_path: Path) -> None:
+    """R8: verify_bundle checks intact bundles and raises on bad path, missing, or huge file."""
+    fix = _build_fixture(tmp_path, subdir="verify_ok")
+    folder_before = sorted(p.name for p in fix.bundle_path.parent.iterdir())
+    receipt = verify_bundle(fix.bundle_path)
+    folder_after = sorted(p.name for p in fix.bundle_path.parent.iterdir())
+
+    assert folder_after == folder_before
+    assert receipt.level == Level.L1_INTACT
+    assert receipt.problems == ()
+    assert receipt.notes == ()
+    assert receipt.verdict is None
+    assert receipt.bundle_sha256 == _indep_sha256(fix.bundle_path.read_bytes())
+    assert receipt.contract_digest == fix.contract.digest()
+    assert receipt.run_id == fix.preds.run_id
+    assert receipt.ledger_head == fix.entries[-1].hash
+    assert receipt.does_not_show == NOT_SHOWN
+
+    with pytest.raises(ValueError):
+        verify_bundle(str(fix.bundle_path))  # type: ignore[arg-type]
+    with pytest.raises(OSError):
+        verify_bundle(tmp_path / "does_not_exist.firebundle")
+
+    # Sparse file larger than MAX_BUNDLE_BYTES made with truncate: raises BundleError, not read
+    huge = tmp_path / "huge.firebundle"
+    with huge.open("wb") as fh:
+        fh.truncate(MAX_BUNDLE_BYTES + 1)
+    with pytest.raises(BundleError):
+        verify_bundle(huge)
+    with pytest.raises(BundleError):
+        replay_bundle(huge)
+
+
+def _patch_zip_member_headers(
+    raw: bytearray,
+    target_name: bytes,
+    *,
+    file_size: int | None = None,
+    crc: int | None = None,
+    set_flag_bit: int = 0,
+) -> bytearray:
+    pos_lh = raw.find(b"PK\x03\x04")
+    while pos_lh != -1:
+        nlen = struct.unpack_from("<H", raw, pos_lh + 26)[0]
+        if bytes(raw[pos_lh + 30 : pos_lh + 30 + nlen]) == target_name:
+            if crc is not None:
+                raw[pos_lh + 14 : pos_lh + 18] = struct.pack("<I", crc)
+            if file_size is not None:
+                raw[pos_lh + 22 : pos_lh + 26] = struct.pack("<I", file_size)
+            if set_flag_bit:
+                flags = struct.unpack_from("<H", raw, pos_lh + 6)[0]
+                raw[pos_lh + 6 : pos_lh + 8] = struct.pack("<H", flags | set_flag_bit)
+            break
+        pos_lh = raw.find(b"PK\x03\x04", pos_lh + 4)
+    pos_cd = raw.find(b"PK\x01\x02")
+    while pos_cd != -1:
+        nlen = struct.unpack_from("<H", raw, pos_cd + 28)[0]
+        if bytes(raw[pos_cd + 46 : pos_cd + 46 + nlen]) == target_name:
+            if crc is not None:
+                raw[pos_cd + 16 : pos_cd + 20] = struct.pack("<I", crc)
+            if file_size is not None:
+                raw[pos_cd + 24 : pos_cd + 28] = struct.pack("<I", file_size)
+            if set_flag_bit:
+                flags = struct.unpack_from("<H", raw, pos_cd + 8)[0]
+                raw[pos_cd + 8 : pos_cd + 10] = struct.pack("<H", flags | set_flag_bit)
+            break
+        pos_cd = raw.find(b"PK\x01\x02", pos_cd + 4)
+    return raw
+
+
+def test_verify_bundle_membership_size_and_non_zip_problems(tmp_path: Path) -> None:
+    """R8: verify_bundle reports level None for changed, missing, extra, duplicate, or huge."""
+    fix = _build_fixture(tmp_path, subdir="verify_struct")
+    base = _read_zip_members(fix.bundle_path)
+
+    # 1. Changed member with manifest left as-is (same length so only sha256 differs)
+    orig_res = base["results.json"]
+    flipped_res = bytearray(orig_res)
+    flipped_res[0] = ord("[") if orig_res[0] == ord("{") else ord("{")
+    changed_members = {**base, "results.json": bytes(flipped_res)}
+    p_changed = _write_raw_zip(
+        tmp_path / "changed.firebundle", [(k, changed_members[k]) for k in MEMBERS]
+    )
+    r_changed = verify_bundle(p_changed)
+    assert r_changed.level is None
+    assert any("results.json" in msg for msg in r_changed.problems)
+    assert r_changed.contract_digest == fix.contract.digest()
+    assert replay_bundle(p_changed) == r_changed
+
+    # 2. Missing required member
+    p_missing = _write_raw_zip(
+        tmp_path / "missing.firebundle", [(k, base[k]) for k in MEMBERS if k != "claims.json"]
+    )
+    r_missing = verify_bundle(p_missing)
+    assert r_missing.level is None
+    assert any("claims.json" in msg for msg in r_missing.problems)
+    assert r_missing.contract_digest is None
+
+    # 3. Member that does not belong
+    p_extra = _write_raw_zip(
+        tmp_path / "extra.firebundle",
+        [(k, base[k]) for k in MEMBERS] + [("rogue.txt", b"surprise")],
+    )
+    r_extra = verify_bundle(p_extra)
+    assert r_extra.level is None
+    assert any("rogue.txt" in msg for msg in r_extra.problems)
+
+    # 4. Duplicate member name
+    with pytest.warns(UserWarning, match="Duplicate name"):
+        p_dup = _write_raw_zip(
+            tmp_path / "dup.firebundle",
+            [(k, base[k]) for k in MEMBERS] + [("results.json", base["results.json"])],
+        )
+    r_dup = verify_bundle(p_dup)
+    assert r_dup.level is None
+    assert any("results.json" in msg for msg in r_dup.problems)
+
+    # 5. Member larger than MAX_MEMBER_BYTES (written from zeros so compressed zip stays small)
+    p_big_member = tmp_path / "big_member.firebundle"
+    with zipfile.ZipFile(p_big_member, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for k in MEMBERS:
+            if k == "results.json":
+                with zf.open("results.json", "w", force_zip64=True) as stream:
+                    chunk = b"\x00" * (1024 * 1024)
+                    for _ in range(MAX_MEMBER_BYTES // len(chunk)):
+                        stream.write(chunk)
+                    stream.write(b"\x00")
+            else:
+                zf.writestr(k, base[k])
+    r_big = verify_bundle(p_big_member)
+    assert r_big.level is None
+    assert any("results.json" in msg for msg in r_big.problems)
+
+    # 6. Combined stated sizes > MAX_BUNDLE_BYTES (five 220 MiB zero members)
+    p_big_total = tmp_path / "big_total.firebundle"
+    big_names = {"contract.json", "run_record.json", "checks.json", "results.json", "claims.json"}
+    with zipfile.ZipFile(p_big_total, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        chunk = b"\x00" * (1024 * 1024)
+        for k in MEMBERS:
+            if k in big_names:
+                with zf.open(k, "w", force_zip64=True) as stream:
+                    for _ in range(220):
+                        stream.write(chunk)
+            else:
+                zf.writestr(k, base[k])
+    r_big_tot = verify_bundle(p_big_total)
+    assert r_big_tot.level is None
+    assert any(name in msg for msg in r_big_tot.problems for name in big_names)
+
+    # 7. Not a zip file
+    p_nozip = tmp_path / "not_a_zip.firebundle"
+    p_nozip.write_bytes(b"this is definitely not a zip file")
+    r_nozip = verify_bundle(p_nozip)
+    assert r_nozip.level is None
+    assert r_nozip.problems
+    assert r_nozip.bundle_sha256 == _indep_sha256(p_nozip.read_bytes())
+    assert r_nozip.contract_digest is None
+
+
+def test_verify_bundle_lying_size_encrypted_and_compression_problems(tmp_path: Path) -> None:
+    """R8: verify_bundle catches members yielding wrong size, encrypted flags, and bad methods."""
+    fix = _build_fixture(tmp_path, subdir="verify_zip_tricks")
+    base = _read_zip_members(fix.bundle_path)
+    target_name = b"claims.json"
+    orig_len = len(base["claims.json"])
+
+    # 1. Deflated member yielding fewer bytes than stated
+    p_fewer = _write_raw_zip(tmp_path / "fewer.firebundle", [(k, base[k]) for k in MEMBERS])
+    p_fewer.write_bytes(
+        _patch_zip_member_headers(
+            bytearray(p_fewer.read_bytes()), target_name, file_size=orig_len + 50
+        )
+    )
+    r_fewer = verify_bundle(p_fewer)
+    assert r_fewer.level is None
+    assert any("claims.json" in msg for msg in r_fewer.problems)
+
+    # 2. Deflated member yielding more bytes than stated (forged CRC of prefix and prefix+1)
+    smaller = 20
+    for suffix, crc_len in (("crc20", smaller), ("crc21", smaller + 1)):
+        p_more = _write_raw_zip(
+            tmp_path / f"more_{suffix}.firebundle", [(k, base[k]) for k in MEMBERS]
+        )
+        forged_crc = zlib.crc32(base["claims.json"][:crc_len]) & 0xFFFFFFFF
+        p_more.write_bytes(
+            _patch_zip_member_headers(
+                bytearray(p_more.read_bytes()), target_name, file_size=smaller, crc=forged_crc
+            )
+        )
+        r_more = verify_bundle(p_more)
+        assert r_more.level is None
+        assert any("claims.json" in msg for msg in r_more.problems)
+
+    # 3. Stored member whose file_size differs from compress_size
+    p_stored = _write_raw_zip(
+        tmp_path / "stored_lie.firebundle",
+        [(k, base[k]) for k in MEMBERS],
+        compression=zipfile.ZIP_STORED,
+    )
+    p_stored.write_bytes(
+        _patch_zip_member_headers(bytearray(p_stored.read_bytes()), target_name, file_size=smaller)
+    )
+    r_stored = verify_bundle(p_stored)
+    assert r_stored.level is None
+    assert any("claims.json" in msg for msg in r_stored.problems)
+
+    # 4. Encrypted member flag set
+    p_enc = _write_raw_zip(tmp_path / "enc.firebundle", [(k, base[k]) for k in MEMBERS])
+    p_enc.write_bytes(
+        _patch_zip_member_headers(bytearray(p_enc.read_bytes()), target_name, set_flag_bit=0x1)
+    )
+    r_enc = verify_bundle(p_enc)
+    assert r_enc.level is None
+    assert any("claims.json" in msg for msg in r_enc.problems)
+
+    # 5. Unsupported compression method (BZIP2)
+    p_bzip = _write_raw_zip(
+        tmp_path / "bzip.firebundle",
+        [(k, base[k]) for k in MEMBERS],
+        compression=zipfile.ZIP_BZIP2,
+    )
+    r_bzip = verify_bundle(p_bzip)
+    assert r_bzip.level is None
+    assert any("manifest.json" in msg for msg in r_bzip.problems)
+
+
+def test_verify_bundle_manifest_problems_name_member(tmp_path: Path) -> None:
+    """R8: verify_bundle rejects non-canonical, extra-key, absent-member, wrong-size manifests."""
+    fix = _build_fixture(tmp_path, subdir="verify_manifest")
+    base = _read_zip_members(fix.bundle_path)
+    m_doc = json.loads(base["manifest.json"].decode("utf-8"))
+
+    # 1. Non-canonical manifest (pretty printed with spaces)
+    non_canon = dict(base)
+    non_canon["manifest.json"] = json.dumps(m_doc, indent=2, sort_keys=True).encode("utf-8")
+    p_nc = _write_raw_zip(tmp_path / "m_nc.firebundle", [(k, non_canon[k]) for k in MEMBERS])
+    r_nc = verify_bundle(p_nc)
+    assert r_nc.level is None
+    assert any("manifest.json" in msg for msg in r_nc.problems)
+    assert r_nc.contract_digest is None
+
+    # 2. Manifest with duplicate key
+    dup_m = dict(base)
+    raw_m = base["manifest.json"].decode("utf-8")
+    dup_m["manifest.json"] = (raw_m[:-1] + ',"run_id":"run-b1"}').encode("utf-8")
+    p_dup_m = _write_raw_zip(tmp_path / "m_dup.firebundle", [(k, dup_m[k]) for k in MEMBERS])
+    r_dup_m = verify_bundle(p_dup_m)
+    assert r_dup_m.level is None
+    assert any("manifest.json" in msg for msg in r_dup_m.problems)
+
+    # 3. Manifest with a further key such as a tolerance
+    extra_key_doc = {**m_doc, "replay_rel_tol": 100.0}
+    extra_key_map = {**base, "manifest.json": _indep_json(extra_key_doc).encode("utf-8")}
+    p_extra_k = _write_raw_zip(
+        tmp_path / "m_extra_key.firebundle", [(k, extra_key_map[k]) for k in MEMBERS]
+    )
+    r_extra_k = verify_bundle(p_extra_k)
+    assert r_extra_k.level is None
+    assert any("manifest.json" in msg for msg in r_extra_k.problems)
+    assert r_extra_k.contract_digest is None
+
+    # 4. Manifest lists a member that is absent from zip (truth.parquet omitted but listed)
+    p_absent = _write_raw_zip(
+        tmp_path / "m_absent.firebundle", [(k, base[k]) for k in MEMBERS if k != "truth.parquet"]
+    )
+    r_absent = verify_bundle(p_absent)
+    assert r_absent.level is None
+    assert any("truth.parquet" in msg for msg in r_absent.problems)
+    assert r_absent.contract_digest == fix.contract.digest()
+
+    # 5. Manifest omits a present member
+    omit_doc = {
+        **m_doc,
+        "members": {k: v for k, v in m_doc["members"].items() if k != "checks.json"},
+    }
+    p_omit = _write_raw_zip(
+        tmp_path / "m_omit.firebundle",
+        [
+            (k, _indep_json(omit_doc).encode("utf-8") if k == "manifest.json" else base[k])
+            for k in MEMBERS
+        ],
+    )
+    r_omit = verify_bundle(p_omit)
+    assert r_omit.level is None
+    assert any("checks.json" in msg for msg in r_omit.problems)
+
+    # 6. Manifest with wrong size (hash right, size altered)
+    wrong_sz_members = {k: dict(v) for k, v in m_doc["members"].items()}
+    wrong_sz_members["contract.json"]["size"] += 1
+    wrong_sz_doc = {**m_doc, "members": wrong_sz_members}
+    p_wsz = _write_raw_zip(
+        tmp_path / "m_wsz.firebundle",
+        [
+            (k, _indep_json(wrong_sz_doc).encode("utf-8") if k == "manifest.json" else base[k])
+            for k in MEMBERS
+        ],
+    )
+    r_wsz = verify_bundle(p_wsz)
+    assert r_wsz.level is None
+    assert any("contract.json" in msg for msg in r_wsz.problems)
+
+    # 7. Manifest truth_included=False when truth.parquet is present
+    bad_ti_doc = {**m_doc, "truth_included": False}
+    p_ti = _write_raw_zip(
+        tmp_path / "m_ti.firebundle",
+        [
+            (k, _indep_json(bad_ti_doc).encode("utf-8") if k == "manifest.json" else base[k])
+            for k in MEMBERS
+        ],
+    )
+    r_ti = verify_bundle(p_ti)
+    assert r_ti.level is None
+    assert any("truth.parquet" in msg for msg in r_ti.problems)
+
+    # 8. Manifest with NaN constant or invalid UTF-8 bytes
+    for label, bad_bytes in (
+        ("nan", base["manifest.json"].replace(b"true", b"NaN", 1)),
+        ("utf8", b"\xff\xfe"),
+    ):
+        p_bad = _write_raw_zip(
+            tmp_path / f"m_{label}.firebundle",
+            [(k, bad_bytes if k == "manifest.json" else base[k]) for k in MEMBERS],
+        )
+        r_bad = verify_bundle(p_bad)
+        assert r_bad.level is None
+        assert any("manifest.json" in msg for msg in r_bad.problems)
+
+
+def test_replay_bundle_intact_reaches_l2_and_writes_no_files(tmp_path: Path) -> None:
+    """R8: replay_bundle reaches L2_RECOMPUTED on an intact bundle and writes nothing."""
+    fix = _build_fixture(tmp_path, subdir="replay_ok")
+    folder = fix.bundle_path.parent
+    before = sorted(p.name for p in folder.iterdir())
+    v_rcpt = verify_bundle(fix.bundle_path)
+    r_rcpt = replay_bundle(fix.bundle_path)
+    after = sorted(p.name for p in folder.iterdir())
+
+    assert before == after
+    assert v_rcpt.level == Level.L1_INTACT
+    assert r_rcpt.level == Level.L2_RECOMPUTED
+    assert r_rcpt.problems == ()
+    assert r_rcpt.notes == ()
+    assert r_rcpt.verdict == fix.claim.verdict
+    assert r_rcpt.bundle_sha256 == v_rcpt.bundle_sha256
+    assert r_rcpt.contract_digest == fix.contract.digest()
+    assert r_rcpt.run_id == fix.preds.run_id
+    assert r_rcpt.ledger_head == fix.entries[-1].hash
+    assert r_rcpt.does_not_show == NOT_SHOWN
+
+
+def _tamper_results_and_claim(base: dict[str, bytes], dest: Path) -> tuple[Path, str]:
+    r_doc = json.loads(base["results.json"].decode("utf-8"))
+    r_doc["effect"] = r_doc["effect"] + 1.0
+    c_doc = json.loads(base["claims.json"].decode("utf-8"))
+    c_doc["effect"] = c_doc["effect"] + 1.0
+    c_bytes = _indep_json(c_doc).encode("utf-8")
+    lines = base["ledger_excerpt.jsonl"].decode("utf-8").splitlines()
+    res_doc = json.loads(lines[-1])
+    res_doc["payload"]["claim_digest"] = _indep_sha256(c_bytes)
+    new_res, new_head = _indep_ledger_line(
+        res_doc["seq"],
+        res_doc["ts"],
+        "result",
+        res_doc["contract_digest"],
+        res_doc["payload"],
+        res_doc["prev"],
+    )
+    p = _write_rehashed_bundle(
+        base,
+        dest,
+        replacements={
+            "results.json": _indep_json(r_doc).encode("utf-8"),
+            "claims.json": c_bytes,
+            "ledger_excerpt.jsonl": ("\n".join([*lines[:-1], new_res]) + "\n").encode("utf-8"),
+        },
+        manifest_updates={"ledger_head": new_head},
+    )
+    return p, "results.json"
+
+
+def _tamper_cut_result_line(base: dict[str, bytes], dest: Path) -> tuple[Path, str]:
+    lines = base["ledger_excerpt.jsonl"].decode("utf-8").splitlines()
+    cut_lines = lines[:-1]
+    prev_head = json.loads(cut_lines[-1])["hash"]
+    p = _write_rehashed_bundle(
+        base,
+        dest,
+        replacements={"ledger_excerpt.jsonl": ("\n".join(cut_lines) + "\n").encode("utf-8")},
+        manifest_updates={"ledger_head": prev_head},
+    )
+    return p, "ledger_excerpt.jsonl"
+
+
+def _tamper_edited_ledger(base: dict[str, bytes], dest: Path) -> tuple[Path, str]:
+    lines = base["ledger_excerpt.jsonl"].decode("utf-8").splitlines()
+    doc = json.loads(lines[-1])
+    doc["ts"] = "2026-07-02T00:00:00.000000Z"
+    edited = ("\n".join([*lines[:-1], _indep_json(doc)]) + "\n").encode("utf-8")
+    return _write_rehashed_bundle(
+        base, dest, replacements={"ledger_excerpt.jsonl": edited}
+    ), "ledger_excerpt.jsonl"
+
+
+def _tamper_spaced_json(base: dict[str, bytes], dest: Path, member: str) -> tuple[Path, str]:
+    doc = json.loads(base[member].decode("utf-8"))
+    spaced = json.dumps(doc, indent=2, sort_keys=True).encode("utf-8")
+    return _write_rehashed_bundle(base, dest, replacements={member: spaced}), member
+
+
+def _tamper_parquet(
+    base: dict[str, bytes],
+    dest: Path,
+    *,
+    kind: str,
+    run_id: str,
+    update_manifest: bool,
+) -> tuple[Path, str]:
+    buf = io.BytesIO()
+    if kind == "pred":
+        write_predictions(_make_preds(run_id=run_id, perturb_first=0.5), buf)
+        return _write_rehashed_bundle(
+            base, dest, replacements={"predictions.parquet": buf.getvalue()}
+        ), "recomputation"
+    t_mod = _make_truth(perturb_first=0.5)
+    write_truth(t_mod, buf)
+    updates = {"truth_digest": t_mod.digest()} if update_manifest else None
+    label = "recomputation" if update_manifest else "truth.parquet"
+    return _write_rehashed_bundle(
+        base, dest, replacements={"truth.parquet": buf.getvalue()}, manifest_updates=updates
+    ), label
+
+
+def _build_rehashed_tamper(
+    case: str, fix: _BundleFixture, base: dict[str, bytes], dest: Path
+) -> tuple[Path, str]:
+    """Build a tampered bundle with every manifest hash put right."""
+    spaced_cases = {
+        "json_with_spaces_results": "results.json",
+        "json_with_spaces_contract": "contract.json",
+        "json_with_spaces_checks": "checks.json",
+        "json_with_spaces_claims": "claims.json",
+        "json_with_spaces_run_record": "run_record.json",
+    }
+    if case in spaced_cases:
+        return _tamper_spaced_json(base, dest, spaced_cases[case])
+
+    builders: dict[str, Any] = {
+        "results_raised": lambda: (
+            _write_rehashed_bundle(
+                base,
+                dest,
+                replacements={
+                    "results.json": _indep_json(
+                        {
+                            **json.loads(base["results.json"].decode()),
+                            "effect": json.loads(base["results.json"].decode())["effect"] + 1.0,
+                        }
+                    ).encode()
+                },
+            ),
+            "results.json",
+        ),
+        "claim_verdict_changed": lambda: (
+            _write_rehashed_bundle(
+                base,
+                dest,
+                replacements={
+                    "claims.json": _indep_json(
+                        {
+                            **json.loads(base["claims.json"].decode()),
+                            "verdict": Verdict.INCONCLUSIVE.value,
+                        }
+                    ).encode()
+                },
+            ),
+            "claims.json",
+        ),
+        "results_and_claim_raised_together": lambda: _tamper_results_and_claim(base, dest),
+        "one_prediction_changed": lambda: _tamper_parquet(
+            base, dest, kind="pred", run_id=fix.preds.run_id, update_manifest=False
+        ),
+        "one_truth_changed": lambda: _tamper_parquet(
+            base, dest, kind="truth", run_id=fix.preds.run_id, update_manifest=False
+        ),
+        "one_truth_changed_manifest_updated": lambda: _tamper_parquet(
+            base, dest, kind="truth", run_id=fix.preds.run_id, update_manifest=True
+        ),
+        "stored_check_changed": lambda: (
+            _write_rehashed_bundle(
+                base,
+                dest,
+                replacements={
+                    "checks.json": _indep_json(
+                        [
+                            {**c, "status": "FAIL", "reason": "tampered"} if i == 0 else c
+                            for i, c in enumerate(json.loads(base["checks.json"].decode()))
+                        ]
+                    ).encode()
+                },
+            ),
+            "claims.json",
+        ),
+        "stored_ledger_check_removed": lambda: (
+            _write_rehashed_bundle(
+                base,
+                dest,
+                replacements={
+                    "checks.json": _indep_json(
+                        [
+                            c
+                            for c in json.loads(base["checks.json"].decode())
+                            if c["check"] != "ledger.recorded"
+                        ]
+                    ).encode()
+                },
+            ),
+            "checks.json",
+        ),
+        "other_run_record": lambda: (
+            _write_rehashed_bundle(
+                base,
+                dest,
+                replacements={
+                    "run_record.json": _indep_json(
+                        _make_run_record(run_id="run-someone-else").model_dump(mode="json")
+                    ).encode()
+                },
+            ),
+            "run_record.json",
+        ),
+        "other_predictions_run_id": lambda: (
+            _write_rehashed_bundle(
+                base,
+                dest,
+                replacements={
+                    "predictions.parquet": (
+                        lambda b: (
+                            write_predictions(_make_preds(run_id="run-other"), b),
+                            b.getvalue(),
+                        )[1]
+                    )(io.BytesIO())
+                },
+            ),
+            "predictions.parquet",
+        ),
+        "other_claim_run_id": lambda: (
+            _write_rehashed_bundle(
+                base,
+                dest,
+                replacements={
+                    "claims.json": _indep_json(
+                        {**json.loads(base["claims.json"].decode()), "run_id": "run-other"}
+                    ).encode()
+                },
+            ),
+            "claims.json",
+        ),
+        "ledger_head_mismatch": lambda: (
+            _write_rehashed_bundle(
+                base,
+                dest,
+                manifest_updates={
+                    "ledger_head": json.loads(
+                        base["ledger_excerpt.jsonl"].decode().splitlines()[0]
+                    )["hash"]
+                },
+            ),
+            "ledger_excerpt.jsonl",
+        ),
+        "other_contract": lambda: (
+            _write_rehashed_bundle(
+                base,
+                dest,
+                replacements={
+                    "contract.json": _make_contract(
+                        contract_id="c-other", question="Different question?"
+                    )
+                    .canonical_json()
+                    .encode()
+                },
+            ),
+            "contract.json",
+        ),
+        "other_contract_manifest_updated": lambda: (
+            _write_rehashed_bundle(
+                base,
+                dest,
+                replacements={
+                    "contract.json": _make_contract(
+                        contract_id="c-other", question="Different question?"
+                    )
+                    .canonical_json()
+                    .encode()
+                },
+                manifest_updates={
+                    "contract_digest": _make_contract(
+                        contract_id="c-other", question="Different question?"
+                    ).digest()
+                },
+            ),
+            "recomputation",
+        ),
+        "result_line_cut_head_moved_back": lambda: _tamper_cut_result_line(base, dest),
+        "edited_ledger_line": lambda: _tamper_edited_ledger(base, dest),
+        "empty_ledger": lambda: (
+            _write_rehashed_bundle(base, dest, replacements={"ledger_excerpt.jsonl": b""}),
+            "ledger_excerpt.jsonl",
+        ),
+        "int_field_changed": lambda: (
+            _write_rehashed_bundle(
+                base,
+                dest,
+                replacements={
+                    "results.json": _indep_json(
+                        {
+                            **json.loads(base["results.json"].decode()),
+                            "wins": json.loads(base["results.json"].decode())["wins"] - 1,
+                            "losses": json.loads(base["results.json"].decode())["losses"] + 1,
+                        }
+                    ).encode()
+                },
+            ),
+            "wins",
+        ),
+        "results_null_with_truth": lambda: (
+            _write_rehashed_bundle(base, dest, replacements={"results.json": b"null"}),
+            "results.json",
+        ),
+        "corrupt_predictions_parquet": lambda: (
+            _write_rehashed_bundle(
+                base, dest, replacements={"predictions.parquet": b"not-parquet"}
+            ),
+            "predictions.parquet",
+        ),
+        "corrupt_truth_parquet": lambda: (
+            _write_rehashed_bundle(base, dest, replacements={"truth.parquet": b"not-parquet"}),
+            "truth.parquet",
+        ),
+        "checks_not_a_list": lambda: (
+            _write_rehashed_bundle(base, dest, replacements={"checks.json": b"{}"}),
+            "checks.json",
+        ),
+    }
+    res: tuple[Path, str] = builders[case]()
+    return res
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "results_raised",
+        "claim_verdict_changed",
+        "results_and_claim_raised_together",
+        "one_prediction_changed",
+        "one_truth_changed",
+        "one_truth_changed_manifest_updated",
+        "stored_check_changed",
+        "stored_ledger_check_removed",
+        "other_run_record",
+        "other_predictions_run_id",
+        "other_claim_run_id",
+        "ledger_head_mismatch",
+        "other_contract",
+        "other_contract_manifest_updated",
+        "result_line_cut_head_moved_back",
+        "edited_ledger_line",
+        "empty_ledger",
+        "json_with_spaces_results",
+        "json_with_spaces_contract",
+        "json_with_spaces_checks",
+        "json_with_spaces_claims",
+        "json_with_spaces_run_record",
+        "int_field_changed",
+        "results_null_with_truth",
+        "corrupt_predictions_parquet",
+        "corrupt_truth_parquet",
+        "checks_not_a_list",
+    ],
+)
+def test_replay_bundle_rehashed_tampering_stays_at_l1_intact(tmp_path: Path, case: str) -> None:
+    """R8: tampered bundles with every manifest hash recomputed stay at L1_INTACT with a problem."""
+    fix = _build_fixture(tmp_path, subdir=f"t_{case}")
+    base = _read_zip_members(fix.bundle_path)
+    tampered, expected_substr = _build_rehashed_tamper(
+        case, fix, base, tmp_path / f"{case}.firebundle"
+    )
+
+    v_rcpt = verify_bundle(tampered)
+    assert v_rcpt.level == Level.L1_INTACT
+    assert v_rcpt.problems == ()
+
+    r_rcpt = replay_bundle(tampered)
+    assert r_rcpt.level == Level.L1_INTACT
+    assert r_rcpt.problems
+    assert any(expected_substr in msg for msg in r_rcpt.problems), r_rcpt.problems
+
+
+def test_replay_bundle_tolerances_within_and_beyond(tmp_path: Path) -> None:
+    """R8: numbers moved within replay tolerances reach L2_RECOMPUTED; larger shifts stay L1."""
+    # Relative tolerance on a non-zero effect
+    fix_nz = _build_fixture(tmp_path, cand_bias=0.0, base_bias=1.0, subdir="tol_nz")
+    base_nz = _read_zip_members(fix_nz.bundle_path)
+    r_doc = json.loads(base_nz["results.json"].decode("utf-8"))
+    orig_eff = r_doc["effect"]
+    assert abs(orig_eff) > 0.5
+
+    # Within REPLAY_REL_TOL (moved in both results.json and claims.json, ledger result updated)
+    delta_in = 0.5 * REPLAY_REL_TOL * abs(orig_eff)
+    r_in = {**r_doc, "effect": orig_eff + delta_in}
+    c_doc = json.loads(base_nz["claims.json"].decode("utf-8"))
+    c_in = {**c_doc, "effect": orig_eff + delta_in}
+    c_in_bytes = _indep_json(c_in).encode("utf-8")
+    lines = base_nz["ledger_excerpt.jsonl"].decode("utf-8").splitlines()
+    res_doc = json.loads(lines[-1])
+    res_doc["payload"]["claim_digest"] = _indep_sha256(c_in_bytes)
+    new_res, new_head = _indep_ledger_line(
+        res_doc["seq"],
+        res_doc["ts"],
+        "result",
+        res_doc["contract_digest"],
+        res_doc["payload"],
+        res_doc["prev"],
+    )
+    p_rel_in = _write_rehashed_bundle(
+        base_nz,
+        tmp_path / "rel_in.firebundle",
+        replacements={
+            "results.json": _indep_json(r_in).encode("utf-8"),
+            "claims.json": c_in_bytes,
+            "ledger_excerpt.jsonl": ("\n".join([*lines[:-1], new_res]) + "\n").encode("utf-8"),
+        },
+        manifest_updates={"ledger_head": new_head},
+    )
+    rcpt_rel_in = replay_bundle(p_rel_in)
+    assert rcpt_rel_in.level == Level.L2_RECOMPUTED
+    assert rcpt_rel_in.problems == ()
+
+    # Beyond REPLAY_REL_TOL
+    delta_out = 5.0 * REPLAY_REL_TOL * abs(orig_eff)
+    r_out = {**r_doc, "effect": orig_eff + delta_out}
+    p_rel_out = _write_rehashed_bundle(
+        base_nz,
+        tmp_path / "rel_out.firebundle",
+        replacements={"results.json": _indep_json(r_out).encode("utf-8")},
+    )
+    rcpt_rel_out = replay_bundle(p_rel_out)
+    assert rcpt_rel_out.level == Level.L1_INTACT
+    assert any("results.json" in msg and "effect" in msg for msg in rcpt_rel_out.problems)
+
+    # Absolute tolerance on an exact-zero effect (cand_bias == base_bias == 0.0)
+    fix_zero = _build_fixture(tmp_path, cand_bias=0.0, base_bias=0.0, subdir="tol_zero")
+    base_z = _read_zip_members(fix_zero.bundle_path)
+    rz_doc = json.loads(base_z["results.json"].decode("utf-8"))
+    assert rz_doc["effect"] == 0.0
+
+    p_abs_in = _write_rehashed_bundle(
+        base_z,
+        tmp_path / "abs_in.firebundle",
+        replacements={
+            "results.json": _indep_json({**rz_doc, "effect": 0.5 * REPLAY_ABS_TOL}).encode()
+        },
+    )
+    assert replay_bundle(p_abs_in).level == Level.L2_RECOMPUTED
+
+    p_abs_out = _write_rehashed_bundle(
+        base_z,
+        tmp_path / "abs_out.firebundle",
+        replacements={
+            "results.json": _indep_json({**rz_doc, "effect": 5.0 * REPLAY_ABS_TOL}).encode()
+        },
+    )
+    rcpt_abs_out = replay_bundle(p_abs_out)
+    assert rcpt_abs_out.level == Level.L1_INTACT
+    assert any("results.json" in msg and "effect" in msg for msg in rcpt_abs_out.problems)

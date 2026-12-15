@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -576,3 +577,63 @@ def test_make_predictions_refuses_equal_char_string_arm_and_null_id_in_parquet(
     pq.write_table(null_id_tbl, p_null_id)
     with pytest.raises(FormatError):
         read_truth(p_null_id)
+
+
+def test_binary_io_round_trip_matches_file_digest_and_refuses_bad_streams(tmp_path: Path) -> None:
+    """SEAM: predictions and truth written to and read from BytesIO match file digests."""
+    for with_issued in (False, True):
+        preds = make_predictions(
+            _pred_cols(with_issued=with_issued),
+            units="pct_moisture",
+            synthetic=False,
+            run_id="run-bio",
+        )
+        p_file = tmp_path / f"preds_{with_issued}.parquet"
+        write_predictions(preds, p_file)
+        buf = io.BytesIO()
+        write_predictions(preds, buf)
+        buf.seek(0)
+        from_buf = read_predictions(buf)
+        from_file = read_predictions(p_file)
+        assert from_buf.digest() == from_file.digest() == preds.digest()
+        assert from_buf.units == preds.units
+        assert from_buf.synthetic == preds.synthetic
+        assert from_buf.run_id == preds.run_id
+
+    truth = make_truth(_truth_cols(), units="pct_moisture", synthetic=True, label_version="v3")
+    t_file = tmp_path / "truth.parquet"
+    write_truth(truth, t_file)
+    t_buf = io.BytesIO()
+    write_truth(truth, t_buf)
+    t_buf.seek(0)
+    t_from_buf = read_truth(t_buf)
+    t_from_file = read_truth(t_file)
+    assert t_from_buf.digest() == t_from_file.digest() == truth.digest()
+    assert t_from_buf.label_version == truth.label_version
+
+    # Corrupt bytes in BytesIO raise FormatError just as on files
+    for bad_bytes in (b"", b"not parquet", b"PAR1" + b"\x00" * 20 + b"PAR1"):
+        with pytest.raises(FormatError):
+            read_predictions(io.BytesIO(bad_bytes))
+        with pytest.raises(FormatError):
+            read_truth(io.BytesIO(bad_bytes))
+
+    # Text streams, strings, and wrong-mode binary files are refused
+    sample_p = make_predictions(_pred_cols(), units="pct", synthetic=False, run_id="r1")
+    for bad_target in (str(t_file), 123, None, io.StringIO("x")):
+        with pytest.raises(FormatError):
+            write_predictions(sample_p, bad_target)  # type: ignore[arg-type]
+        with pytest.raises(FormatError):
+            read_predictions(bad_target)  # type: ignore[arg-type]
+        with pytest.raises(FormatError):
+            write_truth(truth, bad_target)  # type: ignore[arg-type]
+        with pytest.raises(FormatError):
+            read_truth(bad_target)  # type: ignore[arg-type]
+
+    with t_file.open("rb") as ro_fh:
+        with pytest.raises(FormatError):
+            write_truth(truth, ro_fh)
+    wo_file = tmp_path / "wo.parquet"
+    with wo_file.open("wb") as wo_fh:
+        with pytest.raises(FormatError):
+            read_truth(wo_fh)
