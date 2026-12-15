@@ -163,7 +163,7 @@ def _record(
         weights_licence=weights_licence if has_card else None,
         fitted=False,
         label_version=None,
-        folds=(Fold(scored=("fire:1",), fitted_on=()),),
+        folds=(Fold(scored=("fire:1",), fitted_on=(), labels_until=None),),
         inputs=(
             InputUse(
                 source="era5",
@@ -268,6 +268,14 @@ def test_fit_model_not_applicable_not_run_and_all_five_fail_conditions() -> None
     for bad_lead in (2, 16, 6):
         m_lead, _ = check_fit(ctr, _plan(lead_hours=[bad_lead]), cards, sources, allowed)
         assert m_lead.status == CheckStatus.FAIL and str(bad_lead) in m_lead.reason
+
+    # FAIL 4 asymmetric remainder: min_hours=1, max_hours=7, step_hours=3 -> 4 passes, 3 fails
+    asym_cards = {"demo_model": _model_card(lead=LeadRange(min_hours=1, max_hours=7, step_hours=3))}
+    assert check_fit(ctr, _plan(lead_hours=[4]), asym_cards, sources, allowed)[0].status == (
+        CheckStatus.PASS
+    )
+    m_asym_bad, _ = check_fit(ctr, _plan(lead_hours=[3]), asym_cards, sources, allowed)
+    assert m_asym_bad.status == CheckStatus.FAIL and "3" in m_asym_bad.reason
 
     # FAIL 5: training period boundaries (2020-01-01 to 2022-12-31)
     # Ends day before start -> PASS; starts day after end -> PASS

@@ -93,6 +93,7 @@ def _base_record_dict(*, with_model: bool = True, fitted: bool = False) -> dict[
             {
                 "scored": ["fire:a", "fire:b"],
                 "fitted_on": ["fire:train_1"] if fitted else [],
+                "labels_until": None,
             }
         ],
         "inputs": inputs,
@@ -116,7 +117,7 @@ def test_missing_any_field_refused_across_all_run_models() -> None:
     model_fixtures: list[tuple[type[Any], dict[str, Any]]] = [
         (Area, _base_area_dict()),
         (RunPlan, _base_plan_dict()),
-        (Fold, {"scored": ["fire:a"], "fitted_on": []}),
+        (Fold, {"scored": ["fire:a"], "fitted_on": [], "labels_until": None}),
         (InputUse, _base_input_dict()),
         (Cost, {"estimate_usd": 0.0, "cap_usd": 5.0}),
         (RunRecord, _base_record_dict()),
@@ -138,8 +139,8 @@ def test_sorting_uniqueness_and_order_preservation_in_run_models() -> None:
     rec_data["plan"]["variables"] = ["v10m", "t2m", "u10m"]
     rec_data["plan"]["lead_hours"] = [24, 6, 12]
     rec_data["folds"] = [
-        {"scored": ["fire:z", "fire:m"], "fitted_on": ["fire:c", "fire:a"]},
-        {"scored": ["fire:b", "fire:a"], "fitted_on": ["fire:z", "fire:m"]},
+        {"scored": ["fire:z", "fire:m"], "fitted_on": ["fire:c", "fire:a"], "labels_until": None},
+        {"scored": ["fire:b", "fire:a"], "fitted_on": ["fire:z", "fire:m"], "labels_until": None},
     ]
     rec_data["inputs"] = [_base_input_dict("hrrr"), _base_input_dict("era5")]
 
@@ -166,9 +167,9 @@ def test_sorting_uniqueness_and_order_preservation_in_run_models() -> None:
             _parse_plan(bad_plan)
 
     with pytest.raises(ValueError):
-        Fold(scored=("fire:a", "fire:a"), fitted_on=())
+        Fold(scored=("fire:a", "fire:a"), fitted_on=(), labels_until=None)
     with pytest.raises(ValueError):
-        Fold(scored=("fire:a",), fitted_on=("fire:b", "fire:b"))
+        Fold(scored=("fire:a",), fitted_on=("fire:b", "fire:b"), labels_until=None)
 
 
 def test_timestamps_and_identifier_patterns_in_run_models() -> None:
@@ -233,9 +234,9 @@ def test_timestamps_and_identifier_patterns_in_run_models() -> None:
     # Cluster id pattern [a-z][a-z0-9_]*:\S+
     for bad_cid in ("", "fire", "Fire:a", "1fire:a", "fire:", "fire:a b"):
         with pytest.raises(ValueError):
-            Fold(scored=(bad_cid,), fitted_on=())
+            Fold(scored=(bad_cid,), fitted_on=(), labels_until=None)
         with pytest.raises(ValueError):
-            Fold(scored=("fire:ok",), fitted_on=(bad_cid,))
+            Fold(scored=("fire:ok",), fitted_on=(bad_cid,), labels_until=None)
 
     # Licence pattern [a-z0-9][a-z0-9.+-]*
     for good_lic in ("apache-2.0", "cc-by-4.0", "0bsd", "gpl-2.0+"):
@@ -284,6 +285,12 @@ def test_refusal_rules_1_to_6_single_change_each() -> None:
         with pytest.raises(ValueError):
             _parse_plan(p)
 
+    # Rule 2: no model_card and empty input_sources is refused on its own
+    p_no_card_no_src = _base_plan_dict(with_model=False)
+    p_no_card_no_src["input_sources"] = []
+    with pytest.raises(ValueError):
+        _parse_plan(p_no_card_no_src)
+
     # Rule 3: model_card None vs given
     p_no_card_with_area = _base_plan_dict(with_model=False)
     p_no_card_with_area["area"] = _base_area_dict()
@@ -315,8 +322,8 @@ def test_refusal_rules_1_to_6_single_change_each() -> None:
 
     # Rule 4: Fold empty scored refused; overlap of scored and fitted_on accepted
     with pytest.raises(ValueError):
-        Fold(scored=(), fitted_on=("fire:a",))
-    overlap_fold = Fold(scored=("fire:a",), fitted_on=("fire:a",))
+        Fold(scored=(), fitted_on=("fire:a",), labels_until=None)
+    overlap_fold = Fold(scored=("fire:a",), fitted_on=("fire:a",), labels_until=None)
     assert overlap_fold.scored == ("fire:a",) and overlap_fold.fitted_on == ("fire:a",)
 
     # Rule 5: InputUse data_to < data_from, non-finite offset, bad hex digest
@@ -404,7 +411,7 @@ def test_refusal_rules_7_to_10_single_change_each() -> None:
         _parse_record(rec_fit_no_lv)
 
     rec_fit_no_fo = _base_record_dict(fitted=True)
-    rec_fit_no_fo["folds"] = [{"scored": ["fire:a"], "fitted_on": []}]
+    rec_fit_no_fo["folds"] = [{"scored": ["fire:a"], "fitted_on": [], "labels_until": None}]
     with pytest.raises(ValueError):
         _parse_record(rec_fit_no_fo)
 
@@ -414,7 +421,7 @@ def test_refusal_rules_7_to_10_single_change_each() -> None:
         _parse_record(rec_unfit_lv)
 
     rec_unfit_fo = _base_record_dict(fitted=False)
-    rec_unfit_fo["folds"] = [{"scored": ["fire:a"], "fitted_on": ["fire:b"]}]
+    rec_unfit_fo["folds"] = [{"scored": ["fire:a"], "fitted_on": ["fire:b"], "labels_until": None}]
     with pytest.raises(ValueError):
         _parse_record(rec_unfit_fo)
 
@@ -426,8 +433,8 @@ def test_refusal_rules_7_to_10_single_change_each() -> None:
 
     rec_dup_scored = _base_record_dict()
     rec_dup_scored["folds"] = [
-        {"scored": ["fire:a", "fire:b"], "fitted_on": []},
-        {"scored": ["fire:b", "fire:c"], "fitted_on": []},
+        {"scored": ["fire:a", "fire:b"], "fitted_on": [], "labels_until": None},
+        {"scored": ["fire:b", "fire:c"], "fitted_on": [], "labels_until": None},
     ]
     with pytest.raises(ValueError):
         _parse_record(rec_dup_scored)
@@ -439,14 +446,14 @@ def test_refusal_rules_7_to_10_single_change_each() -> None:
 
     # Cluster in both scored and fitted_on of same fold accepted in RunRecord
     rec_leak = _base_record_dict(fitted=True)
-    rec_leak["folds"] = [{"scored": ["fire:a"], "fitted_on": ["fire:a"]}]
+    rec_leak["folds"] = [{"scored": ["fire:a"], "fitted_on": ["fire:a"], "labels_until": None}]
     assert _parse_record(rec_leak).folds[0].scored == ("fire:a",)
 
 
 def test_run_record_digest_known_answer_and_field_sensitivity() -> None:
     """R9: RunRecord.digest matches hand-written canonical JSON SHA-256 and changes on any edit."""
     base_data = _base_record_dict(with_model=True, fitted=True)
-    base_data["folds"] = [{"scored": ["fire:a"], "fitted_on": ["fire:b"]}]
+    base_data["folds"] = [{"scored": ["fire:a"], "fitted_on": ["fire:b"], "labels_until": None}]
     base_data["inputs"] = [_base_input_dict("era5")]
     base_data["plan"]["input_sources"] = ["era5"]
     rec = _parse_record(base_data)
@@ -456,7 +463,7 @@ def test_run_record_digest_known_answer_and_field_sensitivity() -> None:
         + HEX_B
         + '","code_version":"0.3.0","cost":{"cap_usd":10.0,"estimate_usd":1.25},'
         '"device":"cpu","finished_at":"2024-07-11T01:00:00Z","fitted":true,'
-        '"folds":[{"fitted_on":["fire:b"],"scored":["fire:a"]}],'
+        '"folds":[{"fitted_on":["fire:b"],"labels_until":null,"scored":["fire:a"]}],'
         '"inputs":[{"data_from":"2024-06-20T00:00:00Z","data_to":"2024-06-25T00:00:00Z",'
         '"digest":"' + HEX_A + '","latest_offset_hours":-120.0,"source":"era5"}],'
         '"label_version":"labels-v1",'
@@ -464,7 +471,7 @@ def test_run_record_digest_known_answer_and_field_sensitivity() -> None:
         '"input_sources":["era5"],"lead_hours":[6,12],"model_card":"fourcastnet3",'
         '"model_inputs":["era5"],"valid_from":"2024-07-01T00:00:00Z",'
         '"valid_to":"2024-07-10T00:00:00Z","variables":["t2m","u10m"]},'
-        '"run_id":"run-2024-001","schema_version":"honua.fire.run.v1","seed":42,'
+        '"run_id":"run-2024-001","schema_version":"honua.fire.run.v2","seed":42,'
         '"started_at":"2024-07-11T00:00:00Z","synthetic":false,'
         '"weights_licence":"apache-2.0","weights_sha256":"' + HEX_C + '"}'
     )
@@ -481,7 +488,16 @@ def test_run_record_digest_known_answer_and_field_sensitivity() -> None:
         {"weights_sha256": HEX_A},
         {"weights_licence": "mit"},
         {"label_version": "labels-v2"},
-        {"folds": [{"scored": ["fire:a"], "fitted_on": ["fire:c"]}]},
+        {"folds": [{"scored": ["fire:a"], "fitted_on": ["fire:c"], "labels_until": None}]},
+        {
+            "folds": [
+                {
+                    "scored": ["fire:a"],
+                    "fitted_on": ["fire:b"],
+                    "labels_until": "2024-06-30T00:00:00Z",
+                }
+            ]
+        },
         {"inputs": []},
         {"seed": 43},
         {"device": "cuda:0"},
@@ -498,8 +514,69 @@ def test_run_record_digest_known_answer_and_field_sensitivity() -> None:
     unfit = copy.deepcopy(base_data)
     unfit["fitted"] = False
     unfit["label_version"] = None
-    unfit["folds"] = [{"scored": ["fire:a"], "fitted_on": []}]
+    unfit["folds"] = [{"scored": ["fire:a"], "fitted_on": [], "labels_until": None}]
     assert _parse_record(unfit).digest() != expected
+
+
+def test_fold_labels_until_and_run_v2_schema_refusals() -> None:
+    """R9: Fold labels_until rules, digest sensitivity, and old honua.fire.run.v1 refusal."""
+    ts = datetime(2024, 6, 30, 12, 0, tzinfo=UTC)
+    f_with = Fold(scored=("fire:a",), fitted_on=("fire:b",), labels_until=ts)
+    f_null = Fold(scored=("fire:a",), fitted_on=("fire:b",), labels_until=None)
+    assert f_with.labels_until == ts
+    assert f_null.labels_until is None
+
+    # +00:00 accepted and normalized to UTC
+    f_plus_zero = Fold.model_validate_json(
+        json.dumps(
+            {
+                "scored": ["fire:a"],
+                "fitted_on": ["fire:b"],
+                "labels_until": "2024-06-30T12:00:00+00:00",
+            }
+        )
+    )
+    assert f_plus_zero.labels_until == ts
+
+    # Refused: labels_until given when fitted_on is empty
+    with pytest.raises(ValueError):
+        Fold(scored=("fire:a",), fitted_on=(), labels_until=ts)
+    with pytest.raises(ValueError):
+        Fold.model_validate_json(
+            json.dumps(
+                {"scored": ["fire:a"], "fitted_on": [], "labels_until": "2024-06-30T12:00:00Z"}
+            )
+        )
+
+    # Refused: naive timestamp, non-zero offset, and omitted labels_until field
+    for bad_ts in ("2024-06-30T12:00:00", "2024-06-30T12:00:00+02:00", "2024-06-30T12:00:00-05:00"):
+        with pytest.raises(ValueError):
+            Fold.model_validate_json(
+                json.dumps({"scored": ["fire:a"], "fitted_on": ["fire:b"], "labels_until": bad_ts})
+            )
+    with pytest.raises(ValueError):
+        Fold(
+            scored=("fire:a",),
+            fitted_on=("fire:b",),
+            labels_until=datetime(2024, 6, 30, 12, 0, tzinfo=timezone(timedelta(hours=-2))),
+        )
+    with pytest.raises(ValueError):
+        Fold.model_validate_json(json.dumps({"scored": ["fire:a"], "fitted_on": ["fire:b"]}))
+
+    # Digest differs between two records differing only in labels_until
+    r1_data = _base_record_dict(fitted=True)
+    r1_data["folds"] = [
+        {"scored": ["fire:a"], "fitted_on": ["fire:b"], "labels_until": "2024-06-29T00:00:00Z"}
+    ]
+    r2_data = copy.deepcopy(r1_data)
+    r2_data["folds"][0]["labels_until"] = "2024-06-30T00:00:00Z"
+    assert _parse_record(r1_data).digest() != _parse_record(r2_data).digest()
+
+    # Old schema honua.fire.run.v1 is refused
+    old_schema = _base_record_dict()
+    old_schema["schema_version"] = "honua.fire.run.v1"
+    with pytest.raises(ValueError):
+        _parse_record(old_schema)
 
 
 def test_load_run_plan_and_record_from_json_and_yaml(tmp_path: Path) -> None:

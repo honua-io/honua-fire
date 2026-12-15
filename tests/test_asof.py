@@ -103,7 +103,12 @@ def _preds(
     return make_predictions(cols, units="k", synthetic=False, run_id="run-asof-1")
 
 
-def _record(inputs: tuple[InputUse, ...]) -> RunRecord:
+def _record(
+    inputs: tuple[InputUse, ...],
+    *,
+    fitted: bool = False,
+    folds: tuple[Fold, ...] | None = None,
+) -> RunRecord:
     plan_sources = tuple(sorted({inp.source for inp in inputs})) or ("gfs",)
     plan = RunPlan(
         model_card=None,
@@ -115,6 +120,7 @@ def _record(inputs: tuple[InputUse, ...]) -> RunRecord:
         valid_from=datetime(2024, 7, 2, 0, 0, tzinfo=UTC),
         valid_to=datetime(2024, 7, 4, 0, 0, tzinfo=UTC),
     )
+    use_folds = folds or (Fold(scored=("fire:1", "fire:2"), fitted_on=(), labels_until=None),)
     return RunRecord(
         schema_version=RUN_SCHEMA,
         run_id="run-asof-1",
@@ -125,9 +131,9 @@ def _record(inputs: tuple[InputUse, ...]) -> RunRecord:
         code_digest=HEX_A,
         weights_sha256=None,
         weights_licence=None,
-        fitted=False,
-        label_version=None,
-        folds=(Fold(scored=("fire:1", "fire:2"), fitted_on=()),),
+        fitted=fitted,
+        label_version="labels-1" if fitted else None,
+        folds=use_folds,
         inputs=inputs,
         seed=None,
         device="cpu",
@@ -308,3 +314,154 @@ def test_shipped_era5_card_fails_forecast_with_6_hour_old_data() -> None:
     assert res.check == "time.asof"
     assert res.status == CheckStatus.FAIL
     assert "era5" in res.reason
+
+
+def test_forecast_fold_labels_until_boundaries_not_run_and_precedence() -> None:
+    """R3: check_asof enforces fold labels_until boundary, per-fold earliest issue, and NOT_RUN."""
+    ctr = _contract(TimingMode.FORECAST)
+    sources = {"gfs": _source("gfs", delay_hours=5.0)}
+    issue_1 = datetime(2024, 7, 2, 0, 0, tzinfo=UTC)
+    issue_2 = datetime(2024, 7, 5, 0, 0, tzinfo=UTC)
+    # Deliberately put later issued_at first in fire:1 and earlier issued_at on fire:2's twin check
+    preds = make_predictions(
+        {
+            "unit_id": ["raws:u1", "raws:u2", "raws:u3"],
+            "cluster_id": ["fire:1", "fire:1", "fire:2"],
+            "arm": ["cand", "cand", "cand"],
+            "valid_at": [
+                datetime(2024, 7, 3, 12, 0, tzinfo=UTC),
+                datetime(2024, 7, 2, 12, 0, tzinfo=UTC),
+                datetime(2024, 7, 5, 12, 0, tzinfo=UTC),
+            ],
+            "issued_at": [datetime(2024, 7, 3, 0, 0, tzinfo=UTC), issue_1, issue_2],
+            "prediction": [1.0, 1.5, 2.0],
+        },
+        units="k",
+        synthetic=False,
+        run_id="run-asof-1",
+    )
+    ok_inp = InputUse(
+        source="gfs",
+        data_from=datetime(2024, 7, 1, tzinfo=UTC),
+        data_to=issue_2 + timedelta(hours=-6.0),
+        latest_offset_hours=-6.0,
+        digest=HEX_B,
+    )
+
+    # Boundary: labels_until == earliest issued_at of fold's scored clusters -> PASS
+    fold_exact = Fold(scored=("fire:1", "fire:2"), fitted_on=("fire:train",), labels_until=issue_1)
+    assert (
+        check_asof(ctr, preds, _record((ok_inp,), fitted=True, folds=(fold_exact,)), sources).status
+        == CheckStatus.PASS
+    )
+
+    # Boundary: one second later -> FAIL naming fold's scored clusters
+    fold_late = Fold(
+        scored=("fire:1", "fire:2"),
+        fitted_on=("fire:train",),
+        labels_until=issue_1 + timedelta(seconds=1),
+    )
+    res_late = check_asof(ctr, preds, _record((ok_inp,), fitted=True, folds=(fold_late,)), sources)
+    assert res_late.status == CheckStatus.FAIL
+    assert "fire:1" in res_late.reason and "fire:2" in res_late.reason
+
+    # Two folds with different earliest forecasts: each compared with its own
+    two_ok = (
+        Fold(scored=("fire:1",), fitted_on=("fire:train",), labels_until=issue_1),
+        Fold(
+            scored=("fire:2",),
+            fitted_on=("fire:train",),
+            labels_until=issue_1 + timedelta(days=2),
+        ),
+    )
+    assert (
+        check_asof(ctr, preds, _record((ok_inp,), fitted=True, folds=two_ok), sources).status
+        == CheckStatus.PASS
+    )
+    two_fail_second = (
+        Fold(scored=("fire:1",), fitted_on=("fire:train",), labels_until=issue_1),
+        Fold(
+            scored=("fire:2",),
+            fitted_on=("fire:train",),
+            labels_until=issue_2 + timedelta(seconds=1),
+        ),
+    )
+    res_second = check_asof(
+        ctr, preds, _record((ok_inp,), fitted=True, folds=two_fail_second), sources
+    )
+    assert res_second.status == CheckStatus.FAIL
+    assert "fire:2" in res_second.reason and "fire:1" not in res_second.reason
+
+    # Added NOT_RUN 1: fold has fitted_on entries and no labels_until -> names fold clusters
+    fold_missing_lu = Fold(
+        scored=("fire:1", "fire:2"), fitted_on=("fire:train",), labels_until=None
+    )
+    res_nr1 = check_asof(
+        ctr, preds, _record((ok_inp,), fitted=True, folds=(fold_missing_lu,)), sources
+    )
+    assert res_nr1.status == CheckStatus.NOT_RUN
+    assert "fire:1" in res_nr1.reason and "fire:2" in res_nr1.reason
+
+    # Added NOT_RUN 2: fold has labels_until and predictions hold no row of its scored clusters
+    fold_unseen = Fold(scored=("fire:99",), fitted_on=("fire:train",), labels_until=issue_1)
+    res_nr2 = check_asof(ctr, preds, _record((ok_inp,), fitted=True, folds=(fold_unseen,)), sources)
+    assert res_nr2.status == CheckStatus.NOT_RUN
+    assert "fire:99" in res_nr2.reason
+
+    # FAIL before NOT_RUN: fold 0 late labels_until beats fold 1 missing labels_until + empty inputs
+    fail_and_nr = (
+        Fold(
+            scored=("fire:1",),
+            fitted_on=("fire:train",),
+            labels_until=issue_1 + timedelta(seconds=1),
+        ),
+        Fold(scored=("fire:2",), fitted_on=("fire:train",), labels_until=None),
+    )
+    res_fb = check_asof(ctr, preds, _record((), fitted=True, folds=fail_and_nr), sources)
+    assert res_fb.status == CheckStatus.FAIL and "fire:1" in res_fb.reason
+
+    # Missing issued_at on fitted fold with labels_until fails cleanly without crashing
+    res_no_iss = check_asof(
+        ctr,
+        _preds(with_issued=False),
+        _record((ok_inp,), fitted=True, folds=(fold_exact,)),
+        sources,
+    )
+    assert res_no_iss.status == CheckStatus.FAIL and "issued_at" in res_no_iss.reason
+
+    # Multi-cluster fold where the second cluster (alphabetically) has the earlier issued_at
+    preds_rev = make_predictions(
+        {
+            "unit_id": ["raws:u1", "raws:u2"],
+            "cluster_id": ["fire:1", "fire:2"],
+            "arm": ["cand", "cand"],
+            "valid_at": [
+                datetime(2024, 7, 5, 12, 0, tzinfo=UTC),
+                datetime(2024, 7, 2, 12, 0, tzinfo=UTC),
+            ],
+            "issued_at": [issue_2, issue_1],
+            "prediction": [1.0, 2.0],
+        },
+        units="k",
+        synthetic=False,
+        run_id="run-asof-1",
+    )
+    assert (
+        check_asof(
+            ctr, preds_rev, _record((ok_inp,), fitted=True, folds=(fold_late,)), sources
+        ).status
+        == CheckStatus.FAIL
+    )
+
+    # Hindcast stays NOT_APPLICABLE whatever the folds hold (late labels_until, missing, unseen)
+    hindcast = _contract(TimingMode.HINDCAST)
+    for folds_case in ((fold_late,), (fold_missing_lu,), (fold_unseen,)):
+        res_h = check_asof(
+            hindcast, preds, _record((ok_inp,), fitted=True, folds=folds_case), sources
+        )
+        assert res_h.status == CheckStatus.NOT_APPLICABLE
+
+    # Unfitted run passes as before
+    assert check_asof(ctr, preds, _record((ok_inp,), fitted=False), sources).status == (
+        CheckStatus.PASS
+    )

@@ -215,14 +215,16 @@ def test_model_card_submodels_and_refusal_rules_1_to_6() -> None:
     with pytest.raises(ValueError):
         CardOutput.model_validate_json(json.dumps({**m_data["outputs"], "grid": "   "}))
 
-    # Rule 2: LeadRange
+    # Rule 2: LeadRange (including non-half-step min_hours=1, step_hours=3)
     assert LeadRange(min_hours=0, max_hours=0, step_hours=1).min_hours == 0
     assert LeadRange(min_hours=3, max_hours=15, step_hours=6).max_hours == 15
+    assert LeadRange(min_hours=1, max_hours=7, step_hours=3).max_hours == 7
     for kwargs in (
         {"min_hours": -1, "max_hours": 6, "step_hours": 1},
         {"min_hours": 0, "max_hours": 6, "step_hours": 0},
         {"min_hours": 12, "max_hours": 6, "step_hours": 6},
         {"min_hours": 3, "max_hours": 14, "step_hours": 6},
+        {"min_hours": 1, "max_hours": 8, "step_hours": 3},
     ):
         with pytest.raises(ValueError):
             LeadRange(**kwargs)
