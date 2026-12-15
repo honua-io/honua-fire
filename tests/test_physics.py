@@ -525,3 +525,25 @@ def test_every_physics_function_refuses_bad_values_and_bad_months() -> None:
                 args["month"] = valid_month
                 res = fn(**args)
                 assert type(res) is float and math.isfinite(res)
+
+
+def test_humidity_dewpoint_refusal_names_dewpoint_and_docstrings_cite_table_ii() -> None:
+    """R10: refused dewpoint_c messages name dewpoint_c and humidity docstrings cite Table II."""
+    for bad_td in (-40.1, 50.1, math.nan, math.inf, "10", True, None):
+        with pytest.raises(ValueError) as exc_info:
+            relative_humidity_pct(20.0, bad_td)  # type: ignore[arg-type]
+        msg = str(exc_info.value)
+        assert "dewpoint_c" in msg
+        assert "temp_c" not in msg
+
+    with pytest.raises(ValueError, match="dewpoint_c"):
+        relative_humidity_pct(15.0, 16.0)
+
+    for fn in (
+        saturation_vapour_pressure_hpa,
+        relative_humidity_pct,
+        vapour_pressure_deficit_hpa,
+    ):
+        doc = fn.__doc__ or ""
+        assert "Alduchov" in doc and "Table II" in doc
+        assert "eq " not in doc.lower() and "equation" not in doc.lower()
