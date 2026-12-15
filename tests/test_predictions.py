@@ -391,3 +391,153 @@ def test_read_parquet_rule_8_refusals_and_missing_file(tmp_path: Path) -> None:
     pq.write_table(naive_table, p5)
     with pytest.raises(FormatError):
         read_predictions(p5)
+
+
+def test_synthetic_type_and_string_column_refusals() -> None:
+    """SEAM: non-bool synthetic flags and bare string columns are refused by builders."""
+    for bad_synth in ("false", "true", 0, 1):
+        with pytest.raises(FormatError):
+            make_predictions(_pred_cols(), units="u", synthetic=bad_synth, run_id="r")  # type: ignore[arg-type]
+        with pytest.raises(FormatError):
+            make_truth(_truth_cols(), units="u", synthetic=bad_synth, label_version="v1")  # type: ignore[arg-type]
+
+    str_pred = _pred_cols()
+    str_pred["arm"] = "abcd"  # type: ignore[assignment]
+    with pytest.raises(FormatError):
+        make_predictions(str_pred, units="u", synthetic=False, run_id="r")
+
+    str_truth = _truth_cols()
+    str_truth["unit_id"] = "ab"  # type: ignore[assignment]
+    with pytest.raises(FormatError):
+        make_truth(str_truth, units="u", synthetic=False, label_version="v1")
+
+
+def test_exact_duplicate_prediction_row_and_truth_column_checks() -> None:
+    """SEAM: exact duplicate (arm, unit, cluster) rows and bad truth columns raise FormatError."""
+    # Exact duplicate row with same arm, unit_id, and cluster_id (same unit set across arms)
+    exact_dup = {
+        "unit_id": ["raws:u1", "raws:u1", "raws:u2", "raws:u1", "raws:u2"],
+        "cluster_id": ["fire:c1", "fire:c1", "fire:c2", "fire:c1", "fire:c2"],
+        "arm": ["base", "base", "base", "cand", "cand"],
+        "valid_at": [T1, T1, T2, T1, T2],
+        "prediction": [1.5, 1.5, 2.5, 1.0, 2.0],
+    }
+    with pytest.raises(FormatError):
+        make_predictions(exact_dup, units="u", synthetic=False, run_id="r")
+
+    missing_truth = _truth_cols()
+    del missing_truth["truth"]
+    with pytest.raises(FormatError):
+        make_truth(missing_truth, units="u", synthetic=False, label_version="v1")
+
+    extra_truth = _truth_cols()
+    extra_truth["extra"] = [1.0, 2.0]
+    with pytest.raises(FormatError):
+        make_truth(extra_truth, units="u", synthetic=False, label_version="v1")
+
+
+def test_read_parquet_metadata_schema_null_and_timestamp_refusals(tmp_path: Path) -> None:
+    """SEAM: reading Parquet refuses missing/bad metadata, extra cols, nulls, bad types/zones."""
+    truth = make_truth(_truth_cols(), units="pct", synthetic=False, label_version="v1")
+    t_meta = dict(truth.table.schema.metadata)
+    preds = make_predictions(_pred_cols(), units="pct", synthetic=False, run_id="r1")
+    p_meta = dict(preds.table.schema.metadata)
+
+    # No metadata at all
+    no_meta = tmp_path / "no_meta.parquet"
+    pq.write_table(truth.table.replace_schema_metadata(None), no_meta)
+    with pytest.raises(FormatError):
+        read_truth(no_meta)
+
+    # Non-UTF-8 metadata value
+    bad_utf8_meta = dict(t_meta)
+    bad_utf8_meta[b"honua.fire.units"] = b"\xff\xfe"
+    bad_utf8 = tmp_path / "bad_utf8.parquet"
+    pq.write_table(truth.table.replace_schema_metadata(bad_utf8_meta), bad_utf8)
+    with pytest.raises(FormatError):
+        read_truth(bad_utf8)
+
+    # Extra column
+    extra_col = truth.table.append_column("extra", pa.array([1.0, 2.0], type=pa.float64()))
+    p_extra = tmp_path / "extra_col.parquet"
+    pq.write_table(extra_col.replace_schema_metadata(t_meta), p_extra)
+    with pytest.raises(FormatError):
+        read_truth(p_extra)
+
+    # Null in column
+    null_tbl = pa.table(
+        {
+            "unit_id": pa.array(["raws:u1", "raws:u2"], type=pa.string()),
+            "cluster_id": pa.array(["fire:c1", "fire:c2"], type=pa.string()),
+            "truth": pa.array([1.0, None], type=pa.float64()),
+        }
+    ).replace_schema_metadata(t_meta)
+    p_null = tmp_path / "null_col.parquet"
+    pq.write_table(null_tbl, p_null)
+    with pytest.raises(FormatError):
+        read_truth(p_null)
+
+    # Non-string id columns: large_string and int64
+    for idx, arr in enumerate(
+        (pa.array(["raws:u1"], type=pa.large_string()), pa.array([1], type=pa.int64()))
+    ):
+        tbl = pa.table(
+            {
+                "unit_id": arr,
+                "cluster_id": pa.array(["fire:c1"], type=pa.string()),
+                "truth": pa.array([1.0], type=pa.float64()),
+            }
+        ).replace_schema_metadata(t_meta)
+        p_id = tmp_path / f"bad_id_type_{idx}.parquet"
+        pq.write_table(tbl, p_id)
+        with pytest.raises(FormatError):
+            read_truth(p_id)
+
+    # valid_at as text, timestamp[ns, UTC], and timestamp[us, non-UTC]
+    bad_ts_arrays = (
+        pa.array(["2024-07-01T12:00:00Z"], type=pa.string()),
+        pa.array([T1], type=pa.timestamp("ns", tz="UTC")),
+        pa.array([T1], type=pa.timestamp("us", tz="America/Los_Angeles")),
+    )
+    for idx, ts_arr in enumerate(bad_ts_arrays):
+        tbl = pa.table(
+            {
+                "unit_id": pa.array(["raws:u1"], type=pa.string()),
+                "cluster_id": pa.array(["fire:c1"], type=pa.string()),
+                "arm": pa.array(["cand"], type=pa.string()),
+                "valid_at": ts_arr,
+                "prediction": pa.array([1.0], type=pa.float64()),
+            }
+        ).replace_schema_metadata(p_meta)
+        p_ts = tmp_path / f"bad_ts_{idx}.parquet"
+        pq.write_table(tbl, p_ts)
+        with pytest.raises(FormatError):
+            read_predictions(p_ts)
+
+    # Not a Parquet file
+    not_parquet = tmp_path / "not_parquet.parquet"
+    not_parquet.write_bytes(b"definitely not parquet bytes")
+    with pytest.raises(FormatError):
+        read_predictions(not_parquet)
+    with pytest.raises(FormatError):
+        read_truth(not_parquet)
+
+
+def test_align_refuses_empty_duplicate_arms_and_extra_prediction_unit() -> None:
+    """SEAM: align refuses empty arms, repeated arms, and prediction units absent from truth."""
+    preds = make_predictions(_pred_cols(), units="pct", synthetic=False, run_id="r1")
+    truth = make_truth(_truth_cols(), units="pct", synthetic=False, label_version="v1")
+
+    with pytest.raises(FormatError):
+        align(preds, truth, ())
+    with pytest.raises(FormatError):
+        align(preds, truth, ("cand", "cand"))
+
+    truth_fewer = make_truth(
+        {"unit_id": ["raws:u1"], "cluster_id": ["fire:c1"], "truth": [1.25]},
+        units="pct",
+        synthetic=False,
+        label_version="v1",
+    )
+    with pytest.raises(FormatError):
+        align(preds, truth_fewer, ("cand", "base"))

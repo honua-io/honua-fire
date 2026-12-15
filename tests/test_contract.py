@@ -435,3 +435,41 @@ def test_load_contract_json_yaml_and_refusals(tmp_path: Path) -> None:
         status=Status.EXPLORATORY,
     )
     assert direct == expected
+
+
+def test_inference_defaults_match_literal_api_values() -> None:
+    """R1: Inference defaults equal literal alpha 0.05, family_size 1, and undefined 0."""
+    inf = Inference(min_clusters=6)
+    assert inf.alpha == 0.05
+    assert inf.family_size == 1
+    assert inf.undefined_clusters_allowed == 0
+
+
+def test_min_clusters_floor_rejects_text_and_non_integer_types() -> None:
+    """R1: min_clusters_floor refuses string alpha and non-integer family_size values."""
+    with pytest.raises(ValueError):
+        min_clusters_floor("0.05", 1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        min_clusters_floor(0.05, "1")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        min_clusters_floor(0.05, 1.5)  # type: ignore[arg-type]
+
+
+def test_contract_diff_refuses_non_contract_argument() -> None:
+    """R1: Contract.diff refuses an argument that is not a Contract instance."""
+    contract = _make_contract()
+    with pytest.raises(ValueError):
+        contract.diff("not-a-contract")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        contract.diff(_base_contract_dict())  # type: ignore[arg-type]
+
+
+def test_load_contract_refuses_non_json_yaml_types(tmp_path: Path) -> None:
+    """R1: load_contract refuses YAML values that JSON cannot serialize such as dates."""
+    raw = _base_contract_dict()
+    yaml_text = yaml.safe_dump(raw)
+    yaml_text = yaml_text.replace("supersedes: null", "supersedes: 2024-07-01")
+    date_yaml = tmp_path / "date_value.yaml"
+    date_yaml.write_text(yaml_text, encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_contract(date_yaml)

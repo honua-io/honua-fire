@@ -429,3 +429,31 @@ def test_refused_verdicts_null_numeric_results_and_wording_properties() -> None:
     assert format_number(-0.005) == "-0.005"
     with pytest.raises(ValueError):
         format_number(float("nan"))
+
+
+def test_decide_min_clusters_exact_boundary() -> None:
+    """R6: decide accepts n_clusters equal to min_clusters and refuses one fewer."""
+    contract = _make_contract(min_clusters=6, bar=0.1)
+    v_exact, _ = decide(
+        contract,
+        _all_pass(),
+        _make_comparison(contract, low=0.2, high=0.4, effect=0.3, n_clusters=6),
+    )
+    assert v_exact == Verdict.SUPERIOR
+
+    v_below, reasons = decide(
+        contract,
+        _all_pass(),
+        _make_comparison(contract, low=0.2, high=0.4, effect=0.3, n_clusters=5),
+    )
+    assert v_below == Verdict.INSUFFICIENT_EVIDENCE
+    assert any("5" in r and "6" in r for r in reasons)
+
+
+def test_decide_refuses_non_bool_truth_available() -> None:
+    """R6: decide refuses truth_available passed as text or integer values."""
+    contract = _make_contract()
+    comp = _make_comparison(contract)
+    for bad_flag in ("true", "false", 1, 0):
+        with pytest.raises(ValueError):
+            decide(contract, _all_pass(), comp, truth_available=bad_flag)  # type: ignore[arg-type]

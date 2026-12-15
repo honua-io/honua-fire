@@ -370,11 +370,9 @@ def min_clusters_floor(alpha: float, family_size: int) -> int:
         raise ValueError("family_size must be an integer")
     if family_size < 1:
         raise ValueError("family_size must be at least 1")
-    threshold = float(alpha) / float(family_size)
-    n = max(1, math.ceil(1.0 - math.log2(threshold)))
-    while n > 1 and (2.0 ** (1 - (n - 1))) <= threshold:
-        n -= 1
-    while (2.0 ** (1 - n)) > threshold:
+    threshold = alpha / family_size
+    n = 1
+    while 2.0 ** (1 - n) > threshold:
         n += 1
     return n
 

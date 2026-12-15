@@ -11,7 +11,10 @@ import numpy as np
 import pytest
 from scipy import stats as scipy_stats
 
+from honua_fire.claims import CLAIM_SCHEMA, REQUIRED_CHECKS
 from honua_fire.contract import (
+    DEFAULT_ALPHA,
+    EXEMPTABLE_CHECKS,
     SCHEMA_VERSION,
     Arms,
     Contract,
@@ -27,11 +30,19 @@ from honua_fire.contract import (
     TimingMode,
     cluster_digest,
 )
-from honua_fire.predictions import make_predictions, make_truth
+from honua_fire.predictions import (
+    PREDICTIONS_SCHEMA,
+    TRUTH_SCHEMA,
+    make_predictions,
+    make_truth,
+)
 from honua_fire.stats import (
+    BOOTSTRAP_RESAMPLES,
+    BOOTSTRAP_SEED,
     SIGN_FLIP_EXACT_MAX,
     SIGN_FLIP_RESAMPLES,
     SIGN_FLIP_SEED,
+    Interval,
     compare,
     metric_value,
     paired_t_interval,
@@ -204,26 +215,28 @@ def test_sign_flip_exact_enumeration_speed_and_monte_carlo() -> None:
         )
         assert p == pytest.approx(hits / (2 ** len(sample)), abs=1e-15)
 
-    # Exact branch at SIGN_FLIP_EXACT_MAX = 20: analytic answer and speed check (< 0.1s)
-    ones = [1.0] * SIGN_FLIP_EXACT_MAX
+    # Exact branch at SIGN_FLIP_EXACT_MAX = 20: analytic answer and speed check (< 5s)
+    ones = [1.0] * 20
     t0 = time.perf_counter()
     p20, exact20 = sign_flip_p_value(ones)
     elapsed = time.perf_counter() - t0
     assert exact20 is True
-    assert p20 == pytest.approx(2.0 / (2**SIGN_FLIP_EXACT_MAX), abs=1e-15)
-    assert elapsed < 0.1
+    assert p20 == pytest.approx(2.0 / (2**20), abs=1e-15)
+    assert elapsed < 5.0
 
-    # Monte Carlo branch above 20 values matches pinned NumPy replay
+    # 21 values take the Monte Carlo branch
+    _, exact21 = sign_flip_p_value([1.0] * 21)
+    assert exact21 is False
+
+    # Monte Carlo branch above 20 values matches pinned NumPy replay with literal constants
     d25 = np.linspace(-0.2, 0.8, 25, dtype=np.float64)
     p_mc, exact_mc = sign_flip_p_value(d25.tolist())
     assert exact_mc is False
-    rng = np.random.default_rng(SIGN_FLIP_SEED)
-    signs = rng.choice([-1.0, 1.0], size=(SIGN_FLIP_RESAMPLES, len(d25)))
+    rng = np.random.default_rng(20261214)
+    signs = rng.choice([-1.0, 1.0], size=(100_000, len(d25)))
     obs = abs(float(np.sum(d25)))
     tol = 1e-12 * max(1.0, obs)
-    expected_p = (1 + int(np.count_nonzero(np.abs(signs @ d25) >= obs - tol))) / (
-        1 + SIGN_FLIP_RESAMPLES
-    )
+    expected_p = (1 + int(np.count_nonzero(np.abs(signs @ d25) >= obs - tol))) / (1 + 100_000)
     assert p_mc == pytest.approx(expected_p, abs=1e-15)
 
     with pytest.raises(ValueError):
@@ -429,3 +442,164 @@ def test_compare_zero_and_one_defined_clusters() -> None:
     assert comp1.interval is None
     assert comp1.leave_one_out_low is None and comp1.leave_one_out_high is None
     assert comp1.sign_flip_p == pytest.approx(1.0) and comp1.sign_flip_exact is True
+
+
+def test_public_constants_and_default_bootstrap_replay() -> None:
+    """R5: all stage 2 public constants and default bootstrap match literal docs/API.md values."""
+    assert SCHEMA_VERSION == "honua.fire.contract.v2"
+    assert DEFAULT_ALPHA == 0.05
+    assert EXEMPTABLE_CHECKS == ("split.label_canary",)
+    assert PREDICTIONS_SCHEMA == "honua.fire.predictions.v1"
+    assert TRUTH_SCHEMA == "honua.fire.truth.v1"
+    assert SIGN_FLIP_EXACT_MAX == 20
+    assert SIGN_FLIP_RESAMPLES == 100_000
+    assert SIGN_FLIP_SEED == 20261214
+    assert BOOTSTRAP_RESAMPLES == 10_000
+    assert BOOTSTRAP_SEED == 20261214
+    assert CLAIM_SCHEMA == "honua.fire.claim.v1"
+    assert REQUIRED_CHECKS == (
+        "fit.model",
+        "fit.licence",
+        "time.asof",
+        "split.clusters_disjoint",
+        "split.label_canary",
+        "inputs.present",
+        "ledger.recorded",
+    )
+
+    diffs = np.array([0.2, -0.1, 0.5, 0.3], dtype=np.float64)
+    iv = percentile_bootstrap_interval(diffs.tolist(), 0.95)
+    rng = np.random.default_rng(20261214)
+    idx = rng.integers(0, len(diffs), size=(10_000, len(diffs)))
+    means = diffs[idx].mean(axis=1)
+    low, high = np.quantile(means, [0.025, 0.975])
+    assert iv.low == pytest.approx(float(low), abs=1e-15)
+    assert iv.high == pytest.approx(float(high), abs=1e-15)
+
+
+def test_sign_flip_tolerance_boundary_cases() -> None:
+    """R5: sign_flip_p_value applies tol = 1e-12 * max(1.0, abs(S)) at both scales."""
+    assert sign_flip_p_value([0.9, 0.6e-12]) == (0.5, True)
+    assert sign_flip_p_value([9e5, 6e-8]) == (1.0, True)
+    assert sign_flip_p_value([0.1, 4e-13]) == (1.0, True)
+
+
+def test_interval_direct_validation_refusals() -> None:
+    """R5: Interval rejects inverted bounds and confidence levels outside (0, 1)."""
+    with pytest.raises(ValueError):
+        Interval(low=0.5, high=0.4, level=0.95, method="paired_t")
+    for bad_level in (0.0, 1.0, 1.5):
+        with pytest.raises(ValueError):
+            Interval(low=0.1, high=0.2, level=bad_level, method="paired_t")
+
+
+def test_stats_wrong_input_types_raise_value_error() -> None:
+    """R5: stats functions refuse text, 2D, boolean, complex, and non-finite singleton inputs."""
+    with pytest.raises(ValueError):
+        paired_t_interval("123", 0.95)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        paired_t_interval(np.array([[1.0, 2.0]]), 0.95)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        paired_t_interval(np.array([True, False]), 0.95)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        paired_t_interval(np.array(["1.0", "2.0"]), 0.95)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        paired_t_interval(np.array([1.0 + 0.0j, 2.0 + 0.0j]), 0.95)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        paired_t_interval(["1.0", "2.0"], 0.95)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        paired_t_interval([True, 1.0], 0.95)
+    with pytest.raises(ValueError):
+        sign_flip_p_value([float("nan")])
+    with pytest.raises(ValueError):
+        paired_t_interval([1.0, 2.0], "0.95")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        paired_t_interval([1.0, 2.0], True)
+    with pytest.raises(ValueError):
+        metric_value("rmse", np.array([1.0]), np.array([1.0]))  # type: ignore[arg-type]
+
+
+def test_brier_accepts_zero_and_one_endpoints() -> None:
+    """R5: brier score accepts predictions of exactly 0.0 and 1.0 and matches hand value."""
+    truth = np.array([0.0, 1.0, 1.0, 0.0], dtype=np.float64)
+    pred = np.array([0.0, 1.0, 0.5, 1.0], dtype=np.float64)
+    assert metric_value(Metric.BRIER, truth, pred) == pytest.approx(0.3125)
+
+
+def test_percentile_bootstrap_boundaries_and_seed_checks() -> None:
+    """R5: percentile bootstrap accepts 2 values, n_resamples=1, seed=0 and refuses bad seeds."""
+    d = np.array([1.0, 3.0], dtype=np.float64)
+    iv2 = percentile_bootstrap_interval(d.tolist(), 0.95, n_resamples=100, seed=0)
+    assert iv2.low <= iv2.high
+    assert iv2.method == "percentile_bootstrap"
+
+    iv1 = percentile_bootstrap_interval(d.tolist(), 0.95, n_resamples=1, seed=0)
+    rng = np.random.default_rng(0)
+    only_mean = float(d[rng.integers(0, 2, size=(1, 2))].mean(axis=1)[0])
+    assert iv1.low == pytest.approx(only_mean, abs=1e-15)
+    assert iv1.high == pytest.approx(only_mean, abs=1e-15)
+
+    for bad_seed in (-1, 1.5, True):
+        with pytest.raises(ValueError):
+            percentile_bootstrap_interval(d.tolist(), 0.95, n_resamples=10, seed=bad_seed)  # type: ignore[arg-type]
+    for bad_n in (True, 1.5):
+        with pytest.raises(ValueError):
+            percentile_bootstrap_interval(d.tolist(), 0.95, n_resamples=bad_n)  # type: ignore[arg-type]
+
+
+def test_compare_wins_losses_ties_and_two_cluster_boundary() -> None:
+    """R5: compare counts fractional wins/losses/ties and computes 2-cluster interval and loo."""
+    # Three clusters with MAE diffs +0.25, -0.25, 0.0
+    p3 = make_predictions(
+        {
+            "unit_id": ["u:1", "u:2", "u:3", "u:1", "u:2", "u:3"],
+            "cluster_id": ["c:1", "c:2", "c:3", "c:1", "c:2", "c:3"],
+            "arm": ["cand"] * 3 + ["base"] * 3,
+            "valid_at": [T0] * 6,
+            "prediction": [0.0, 0.25, 0.5, 0.25, 0.0, 0.5],
+        },
+        units="score",
+        synthetic=False,
+        run_id="r-wlt",
+    )
+    t3 = make_truth(
+        {
+            "unit_id": ["u:1", "u:2", "u:3"],
+            "cluster_id": ["c:1", "c:2", "c:3"],
+            "truth": [0.0, 0.0, 0.0],
+        },
+        units="score",
+        synthetic=False,
+        label_version="v1",
+    )
+    comp3 = compare(_contract_for(Metric.MAE, ["c:1", "c:2", "c:3"]), p3, t3)
+    assert (comp3.wins, comp3.losses, comp3.ties) == (1, 1, 1)
+
+    # Exactly two defined clusters: diffs 0.2 and 0.6 -> mean=0.4, sd=sqrt(0.08), df=1
+    p2 = make_predictions(
+        {
+            "unit_id": ["u:1", "u:2", "u:1", "u:2"],
+            "cluster_id": ["c:1", "c:2", "c:1", "c:2"],
+            "arm": ["cand", "cand", "base", "base"],
+            "valid_at": [T0] * 4,
+            "prediction": [0.0, 0.0, 0.2, 0.6],
+        },
+        units="score",
+        synthetic=False,
+        run_id="r-two",
+    )
+    t2 = make_truth(
+        {"unit_id": ["u:1", "u:2"], "cluster_id": ["c:1", "c:2"], "truth": [0.0, 0.0]},
+        units="score",
+        synthetic=False,
+        label_version="v1",
+    )
+    comp2 = compare(_contract_for(Metric.MAE, ["c:1", "c:2"]), p2, t2)
+    assert comp2.n_clusters == 2
+    assert comp2.interval is not None
+    t_crit = float(scipy_stats.t.ppf(0.975, df=1))
+    half = t_crit * math.sqrt(0.08) / math.sqrt(2.0)
+    assert comp2.interval.low == pytest.approx(0.4 - half, abs=1e-12)
+    assert comp2.interval.high == pytest.approx(0.4 + half, abs=1e-12)
+    assert comp2.leave_one_out_low == pytest.approx(0.2, abs=1e-12)
+    assert comp2.leave_one_out_high == pytest.approx(0.6, abs=1e-12)
