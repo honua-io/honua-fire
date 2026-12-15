@@ -69,9 +69,9 @@ A changed contract is a new contract with `supersedes` set.
 - **Cannot catch.** Leakage inside a pretrained model's own training data (R2 covers the stated training period only). A feature copied from the label before the data reached the producer: changing the label does not change the feature. The same row under another id in a training cluster: its label is not changed with the scored one. A value tuned on scored labels in an earlier run and kept outside the run: the reruns read the kept value. A producer that ignores the labels it is given. A record that says nothing was fitted when something was. A choice made with scored labels that neither changed truth flips: the catalogue gives the rate for one such case.
 
 ### R5 Honest statistics
-- **Requirement.** Section 7. One estimand, one deciding interval, a bar set in advance, a floor on the number of clusters.
+- **Requirement.** Section 7. One estimand, one deciding interval, a bar set in advance, a floor on the number of clusters, and a declared shape of the cluster differences under which the planned test holds its error rate.
 - **Prevents.** Treating thousands of rows from a few fires as thousands of independent results, and intervals that are too narrow. In this project's fuel-moisture study the earlier bootstrap put the satellite add-on's gain at 0.02 to 0.17 points, a win. The interval required here gives −0.005 to 0.17, no verdict.
-- **Tested by.** Known-answer tests, and a simulation that measures how often the tool says "better" when nothing is better.
+- **Tested by.** Known-answer tests, a simulation that measures how often the tool says "better" when nothing is better, and a contract that declares rare large losses, which MUST come out `INVALID_EVALUATION`.
 - **Cannot catch.** Rare, very different clusters that the sample does not contain (section 11).
 
 ### R6 Verdict by rule
@@ -130,7 +130,7 @@ Apply in this order. The first that matches is the verdict. All reasons are kept
 |---|---|---|
 | 1 | `INVALID_EVALUATION` | Any check is `FAIL`, exempted or not |
 | 2 | `FORECAST_NO_TRUTH` | Valid forecast, truth not yet observed |
-| 3 | `INSUFFICIENT_EVIDENCE` | A required check is `NOT_RUN`, fewer clusters than the floor, more undefined clusters than the contract allows, or no interval |
+| 3 | `INSUFFICIENT_EVIDENCE` | A required check is `NOT_RUN`, fewer clusters than the floor, more undefined clusters than the contract allows, no interval, or an interval without width |
 | 4 | `PRACTICALLY_EQUIVALENT` | Rule is `equivalence` and the interval lies wholly inside (−margin, +margin) |
 | 5 | `SUPERIOR` | The interval's lower end is above the bar |
 | 5 | `INFERIOR` | The interval's upper end is below minus the bar |
@@ -210,12 +210,13 @@ The cards are standard files. The outside checker reads them from the publishers
 8. **Reported with every result.** Wins, losses and ties by cluster, the worst cluster, the effect with each cluster left out in turn, and a sign-flip p-value as a cross-check that does not assume a normal shape (exact up to 20 clusters, Monte Carlo with a fixed seed above).
 9. **Second interval, on request.** A percentile bootstrap with a pinned algorithm, for re-deriving archived numbers. It never decides.
 10. **Calibration.** A slow test simulates cluster differences for 6, 8, 10, 15, 20, 30 and 50 clusters under normal, heavy-tailed and left-skewed shapes, at least 4,000 trials per cell, fixed seeds, and writes the table to a generated file. For the normal shape, in every cell: with no true effect the false "better" rate MUST be at most 3.3%, and with a planted effect the interval MUST contain it in 93.6% to 96.4% of trials. The other shapes are reported and quoted in section 11.
+11. **Design check.** The contract states the shape its owner assumes for the cluster differences when nothing is better: normal, heavy-tailed or left-skewed (rare large losses). The check `design.error_rate` simulates the deciding interval under that shape at the contract's smallest allowed number of clusters and at its level, with a fixed seed. When the false "better" rate is above alpha / family_size, the check is `FAIL` and no verdict on the effect exists. The shape is an assumption. It is frozen with the question and printed with every claim, and a reader who does not share it should not accept the claim.
 
 Metric definitions: `rmse` is the square root of the mean squared error; `mae` the mean absolute error; `brier` the mean squared error of a probability against 0 or 1; `auroc` the chance that a random positive scores above a random negative, ties counting half. Lower is better for the first three, higher for `auroc`.
 
 ## 8. Claim record
 
-Verdict, stamps, arms, metric and units, effect, interval, bar, number of clusters with wins and losses, worst cluster,
+Verdict, stamps, arms, metric and units, effect, interval, bar, the assumed shape of the cluster differences, number of clusters with wins and losses, worst cluster,
 undefined clusters, checks with reasons, evidence level, contract digest, run id, generated wording, and a list of what the result does not show.
 A claim whose verdict comes from rows 1 to 3 of section 5 carries no effect, no interval and no win counts: a refused evaluation has no result to quote.
 
@@ -237,7 +238,7 @@ A claim whose verdict comes from rows 1 to 3 of section 5 carries no effect, no 
 
 1. It cannot see looks taken outside it unless they are declared. `CONFIRMATORY` means confirmed by the ledger, nothing more. Every cluster this project has already examined is declared as a `prior` line, so results on those fires and episodes stay `EXPLORATORY`. A confirmatory test needs clusters nobody has scored yet.
 2. A bundle shows that a verdict follows from its data. It does not show who made the data or which model produced it.
-3. With strongly skewed cluster differences and few clusters, no interval on the mean holds its stated error rate. In simulation, a method that held 2.5% on normal data said "better" 10% to 18% of the time when rare large losses were possible. A claim covers the kinds of cluster that were tested. Every claim prints the number of clusters and the worst one.
+3. With strongly skewed cluster differences and few clusters, no interval on the mean holds its stated error rate. In simulation, a method that held 2.5% on normal data said "better" 10% to 18% of the time when rare large losses were possible. A claim covers the kinds of cluster that were tested. Every claim prints the number of clusters and the worst one. The contract's declared shape decides whether the design check passes: an owner who declares rare large losses gets no verdict at any number of clusters tested so far, and an owner who declares a normal shape gets one. The tool cannot tell from one study which of them is right, and it does not model dependence between clusters, such as fires under one weather system.
 4. Cluster and unit identifiers are only as stable as their source.
 5. Model cards repeat the publisher's documentation.
 6. Truth data is checked for finite values and declared units, not for sensor faults.

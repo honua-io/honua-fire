@@ -17,7 +17,7 @@ Common rules:
 ## contract.py (rule R1)
 
 ```python
-SCHEMA_VERSION = "honua.fire.contract.v3"      # (v10)
+SCHEMA_VERSION = "honua.fire.contract.v4"      # (v11)
 DEFAULT_ALPHA = 0.05
 EXEMPTABLE_CHECKS = ("split.label_canary",)
 
@@ -26,18 +26,19 @@ class Rule(StrEnum):        DIRECTIONAL = "directional"; EQUIVALENCE = "equivale
 class TimingMode(StrEnum):  FORECAST = "forecast"; HINDCAST = "hindcast"
 class SplitKind(StrEnum):   HOLDOUT = "holdout"; LEAVE_ONE_CLUSTER_OUT = "leave_one_cluster_out"; CLUSTER_FOLDS = "cluster_folds"
 class Status(StrEnum):      EXPLORATORY = "exploratory"; CONFIRMATORY = "confirmatory"
+class Shape(StrEnum):       NORMAL = "normal"; HEAVY_TAILED = "heavy_tailed"; LEFT_SKEWED = "left_skewed"      # (v11)
 
 class Entity(BaseModel):     namespace: str; description: str
 class Arms(BaseModel):       candidate: str; baseline: str
 class MetricSpec(BaseModel): name: Metric; units: str
 class Decision(BaseModel):   rule: Rule; minimum_meaningful_effect: float | None = None; equivalence_margin: float | None = None
-class Inference(BaseModel):  alpha: float = DEFAULT_ALPHA; family_size: int = 1; min_clusters: int; undefined_clusters_allowed: int = 0
+class Inference(BaseModel):  alpha: float = DEFAULT_ALPHA; family_size: int = 1; min_clusters: int; undefined_clusters_allowed: int = 0; null_shape: Shape      # (v11) null_shape
 class Timing(BaseModel):     mode: TimingMode
 class Split(BaseModel):      kind: SplitKind; scored_clusters_digest: str; enrolment_digest: str      # (v10)
 class Exemption(BaseModel):  check: str; reason: str
 
 class Contract(BaseModel):
-    schema_version: Literal["honua.fire.contract.v3"]
+    schema_version: Literal["honua.fire.contract.v4"]
     contract_id: str; study_id: str; question: str
     unit: Entity; cluster: Entity; arms: Arms; metric: MetricSpec
     decision: Decision; inference: Inference; timing: Timing; split: Split
@@ -81,7 +82,9 @@ A contract is refused when:
 8. `status` is `confirmatory` and there is an exemption.
 9. `scored_clusters_digest`, **(v10)** `enrolment_digest` or a given `supersedes` is not 64 lower-case hex characters.
 
-**(v10)** `enrolment_digest` is the digest of the study's enrolment (enrolment.py): the list of units that will be scored, each with the time its prediction is for and the time by which its forecast must be issued. It is part of the contract, so it is frozen with the question. A contract of the earlier schema `honua.fire.contract.v2` is refused; nothing reads or upgrades one.
+**(v10)** `enrolment_digest` is the digest of the study's enrolment (enrolment.py): the list of units that will be scored, each with the time its prediction is for and the time by which its forecast must be issued. It is part of the contract, so it is frozen with the question. A contract of an earlier schema is refused; nothing reads or upgrades one.
+
+**(v11)** `inference.null_shape` is the shape the owner of the study assumes for the cluster differences when nothing is better. It has no default: a contract without it is refused. The three shapes are those of the calibration table (see design.py). It is an assumption, frozen with the question and printed with every claim; nothing in this package can confirm it from the data of one study.
 
 ## predictions.py (the seam every producer writes to)
 
@@ -189,7 +192,7 @@ def compare(contract: Contract, predictions: PredictionSet, truth: TruthSet) -> 
 
 - `metric_value` follows the definitions in SPEC section 7. It returns `None` for an empty group and for `auroc` with one class. It refuses values that are not finite, arrays of different length, `auroc` or `brier` truth outside {0, 1}, and `brier` predictions outside [0, 1].
 - Orientation: the difference is baseline minus candidate for `rmse`, `mae` and `brier`, and candidate minus baseline for `auroc`.
-- `paired_t_interval(d, level)`: mean ± t(n − 1, 1 − (1 − level) / 2) × s / √n, with s the sample standard deviation (n − 1 in the divisor). Needs at least two finite values and a level strictly between 0 and 1. Equal values give a zero-width interval.
+- `paired_t_interval(d, level)`: mean ± t(n − 1, 1 − (1 − level) / 2) × s / √n, with s the sample standard deviation (n − 1 in the divisor). Needs at least two finite values and a level strictly between 0 and 1. Equal values give a zero-width interval. **(v11)** stats.py does not change in this version; what a zero-width interval means for the verdict is decided in claims.py.
 - `percentile_bootstrap_interval`, exactly this algorithm: `rng = numpy.random.default_rng(seed)`; `index = rng.integers(0, n, size=(n_resamples, n))`; `means = d[index].mean(axis=1)`; `low, high = numpy.quantile(means, [(1 - level) / 2, 1 - (1 - level) / 2])`. Same refusals as the t-interval.
 - `sign_flip_p_value(d)`, two-sided. Let `S = sum(d)` and `tol = 1e-12 * max(1.0, abs(S))`. With at most `SIGN_FLIP_EXACT_MAX` values: the share of all 2^n sign choices whose absolute sum is at least `abs(S) - tol`, returned with `True`. With more: `rng = numpy.random.default_rng(SIGN_FLIP_SEED)`; `signs = rng.choice([-1.0, 1.0], size=(SIGN_FLIP_RESAMPLES, n))`; `count` of rows with `abs(signs @ d) >= abs(S) - tol`; the value is `(1 + count) / (1 + SIGN_FLIP_RESAMPLES)`, returned with `False`. Needs at least one finite value.
 - `compare` aligns the contract's two arms with the truth, computes the metric per cluster and arm, and fills a `Comparison`. A cluster is undefined when either arm's value is `None`. The worst cluster has the smallest difference; equal differences go to the smaller id. The leave-one-out pair is the lowest and highest mean obtained by removing one defined cluster at a time.
@@ -200,9 +203,9 @@ def compare(contract: Contract, predictions: PredictionSet, truth: TruthSet) -> 
 ## claims.py (rule R6)
 
 ```python
-CLAIM_SCHEMA = "honua.fire.claim.v1"
+CLAIM_SCHEMA = "honua.fire.claim.v2"      # (v11)
 REQUIRED_CHECKS = ("fit.model", "fit.licence", "time.asof", "time.per_unit", "split.clusters_disjoint", "split.label_canary",
-                   "inputs.present", "population.complete", "ledger.recorded")      # (v10) time.per_unit, population.complete
+                   "inputs.present", "population.complete", "design.error_rate", "ledger.recorded")      # (v10) time.per_unit, population.complete; (v11) design.error_rate
 
 class Verdict(StrEnum):      INVALID_EVALUATION; FORECAST_NO_TRUTH; INSUFFICIENT_EVIDENCE; PRACTICALLY_EQUIVALENT; SUPERIOR; INFERIOR; INCONCLUSIVE
 class CheckStatus(StrEnum):  PASS; FAIL; NOT_RUN; NOT_APPLICABLE
@@ -213,10 +216,11 @@ class CheckResult(BaseModel):  check: str; status: CheckStatus; reason: str = ""
 class Exposure(BaseModel):     declared_before_look: bool; clusters_seen_before: tuple[str, ...] = ()
 
 class Claim(BaseModel):
-    schema_version: Literal["honua.fire.claim.v1"]
+    schema_version: Literal["honua.fire.claim.v2"]
     contract_digest: str; contract_id: str; study_id: str; question: str; run_id: str
     verdict: Verdict; stamps: tuple[Stamp, ...]; reasons: tuple[str, ...]
     candidate: str; baseline: str; metric: Metric; units: str; rule: Rule; bar: float; level: float
+    null_shape: Shape                       # (v11) contract.inference.null_shape
     effect: float | None; interval_low: float | None; interval_high: float | None
     n_clusters: int | None; min_clusters: int; wins: int | None; losses: int | None; ties: int | None
     worst_cluster: str | None; worst_difference: float | None
@@ -236,7 +240,7 @@ def format_number(value: float) -> str      # f"{value:+.4g}"
 
 1. Any check with status `FAIL`, exempted or not: `INVALID_EVALUATION`.
 2. `truth_available` is false: `FORECAST_NO_TRUTH`.
-3. A required check is absent or `NOT_RUN`; `comparison.n_clusters` is below `contract.inference.min_clusters`; there are more undefined clusters than allowed; or `comparison.interval` is `None`: `INSUFFICIENT_EVIDENCE`. Required means `REQUIRED_CHECKS` minus the contract's exemptions.
+3. A required check is absent or `NOT_RUN`; `comparison.n_clusters` is below `contract.inference.min_clusters`; there are more undefined clusters than allowed; `comparison.interval` is `None`; **(v11)** or the interval has no width (`low == high`: every cluster gave the same difference, so the spread the interval rests on was not observed): `INSUFFICIENT_EVIDENCE`. Required means `REQUIRED_CHECKS` minus the contract's exemptions.
 4. The rule is `equivalence` and `-bar < low` and `high < bar`: `PRACTICALLY_EQUIVALENT`.
 5. `low > bar`: `SUPERIOR`. `high < -bar`: `INFERIOR`.
 6. Otherwise `INCONCLUSIVE`.
@@ -258,14 +262,14 @@ Stamps, in this order:
 
 1. It starts with the verdict name and a colon.
 2. It names both arms, the metric and the units, and contains every stamp name and every entry of `reasons`.
-3. For the four verdicts of steps 4 to 6 it contains `format_number` of the effect and of both interval ends, the level as `f"{100 * level:.4g}%"`, and the text `f"{n_clusters} clusters"`.
+3. For the four verdicts of steps 4 to 6 it contains `format_number` of the effect and of both interval ends, the level as `f"{100 * level:.4g}%"`, and the text `f"{n_clusters} clusters"`. **(v11)** For those four it also contains the text `f"assumed shape of cluster differences: {null_shape.value}"`.
 4. For `INVALID_EVALUATION`, `FORECAST_NO_TRUTH` and `INSUFFICIENT_EVIDENCE` it contains none of the three interval numbers.
 5. For `INCONCLUSIVE` it contains "This does not show that the two are equivalent."
 6. With the `SYNTHETIC` stamp it contains "demonstration on synthetic data".
 7. It ends with `[contract <first 12 characters of the digest> | run <run_id>]`.
 8. The same claim fields always give the same text.
 
-`does_not_show` is never empty and has at least one entry for every stamp other than `CONFIRMATORY`.
+`does_not_show` is never empty and has at least one entry for every stamp other than `CONFIRMATORY`. **(v11)** In every claim one entry contains the text `f"assumed shape of cluster differences: {null_shape.value}"` and says that the shape is the owner's assumption and was not tested.
 
 ## run.py (what was planned and what was run; rules R2, R3, R4, R9) **(v2)**
 
@@ -456,8 +460,8 @@ def check_asof(contract: Contract, predictions: PredictionSet, record: RunRecord
   1. the predictions have no `issued_at` column;
   2. for an input, `latest_offset_hours` plus the `delay_hours` of its source card is above zero: the data was not yet out when the forecast was issued;
   3. for an input, `data_to` is later than the latest `issued_at` plus `latest_offset_hours`: the record contradicts itself;
-  5. **(v10)** for an input, `data_from` is later than the earliest `issued_at` plus `latest_offset_hours`: the data the record names begins after the first forecast needed it. The rule is evaluated after rules 1 to 4 and listed with them;
-  4. **(v3)** the predictions have an `issued_at` column, and a fold's `labels_until` is later than the earliest `issued_at` among the rows of the fold's scored clusters: the fold was fitted on labels that did not exist when its first forecast was issued.
+  4. **(v3)** the predictions have an `issued_at` column, and a fold's `labels_until` is later than the earliest `issued_at` among the rows of the fold's scored clusters: the fold was fitted on labels that did not exist when its first forecast was issued;
+  5. **(v10)** for an input, `data_from` is later than the earliest `issued_at` plus `latest_offset_hours`: the data the record names begins after the first forecast needed it. Its findings are listed after those of rules 1 to 4.
 - `NOT_RUN` when nothing fails and the record has no inputs, an input has no `latest_offset_hours`, an input's source has no card, or that card has no `delay_hours`. **(v3)** Also when a fold has `fitted_on` entries and no `labels_until`, and when a fold has a `labels_until` and the predictions hold no row of its scored clusters.
 - `PASS` otherwise.
 
@@ -564,15 +568,15 @@ Columns and Arrow types: `unit_id` string, `cluster_id` string, `valid_at` times
 **`check_population`** gives the check `population.complete`. `FAIL`, with a reason that names every finding, when:
 
 1. `enrolment.digest()` is not `contract.split.enrolment_digest`;
-2. the namespace of a unit id or of a cluster id (the text before the first `:`) is not the contract's `unit.namespace` or `cluster.namespace`;
+2. the namespace of a unit id or of a cluster id of the enrolment (the text before the first `:`) is not the contract's `unit.namespace` or `cluster.namespace`. **(v11)** Only the enrolment's ids are looked at here; an id of the predictions or the truth with another namespace is not enrolled and falls under 4 to 6;
 3. `cluster_digest` of the enrolment's clusters is not `contract.split.scored_clusters_digest`;
-4. the units of the predictions are not exactly the enrolled units; the reason gives the number missing and the number not enrolled, and up to five ids of each, in sorted order;
+4. the units of the predictions are not exactly the enrolled units; the reason gives the number missing and the number not enrolled, **(v11)** both always, and up to five ids of each, in sorted order;
 5. a unit's cluster in the predictions is not its enrolled cluster;
 6. `truth` is given and its units are not exactly the enrolled units, or a unit's cluster differs; reported as in 4 and 5.
 
 Otherwise `PASS` with an empty reason. There is no allowance for a unit without a label: a study whose labels did not all arrive is not the study that was declared. It never returns another status and carries no stamp.
 
-**`check_unit_times`** gives the check `time.per_unit`. `FAIL`, with a reason that names every finding and gives the number of rows and up to five unit ids for each, when:
+**`check_unit_times`** gives the check `time.per_unit`. `FAIL`, with a reason that names every finding and gives the number of rows and up to five unit ids for each **(v11)** (distinct ids, in sorted order), when:
 
 1. a row of the predictions is for a unit that is not enrolled;
 2. a row's `valid_at` is not the enrolled `valid_at` of its unit;
@@ -582,6 +586,39 @@ Otherwise `PASS` with an empty reason. There is no allowance for a unit without 
 Otherwise `PASS` with an empty reason. Every arm in the predictions is checked, not only the two of the contract. In `hindcast` mode rules 1 and 2 apply and `decide_by` is not used.
 
 Both functions refuse an argument of the wrong kind with `ValueError`.
+
+## design.py (does the planned test hold its error rate under the declared shape; rule R5) **(v11)**
+
+```python
+DESIGN_TRIALS = 20_000
+DESIGN_SEED = 20261215
+DESIGN_MAX_CLUSTERS = 500
+
+def false_better_rate(shape: Shape, n_clusters: int, level: float, *, trials: int = DESIGN_TRIALS, seed: int = DESIGN_SEED) -> float
+def check_design(contract: Contract) -> CheckResult
+```
+
+`false_better_rate` simulates the deciding interval of SPEC section 7 on cluster differences of the given shape with no true effect, and returns the share of trials in which the interval's lower end is above zero. Exactly this algorithm:
+
+```python
+rng = numpy.random.default_rng(seed)
+size = (trials, n_clusters)
+d = {"normal": lambda: rng.standard_normal(size),
+     "heavy_tailed": lambda: rng.standard_t(3.0, size=size),
+     "left_skewed": lambda: -(rng.lognormal(0.0, 1.0, size=size) - math.exp(0.5))}[shape.value]()
+mean = d.mean(axis=1)
+half = scipy.stats.t.ppf(1 - (1 - level) / 2, n_clusters - 1) * d.std(axis=1, ddof=1) / math.sqrt(n_clusters)
+rate = float(numpy.mean(mean - half > 0))
+```
+
+The three shapes are those of docs/generated/calibration.json: all have mean zero. It refuses with `ValueError` a `shape` that is not a `Shape`, `n_clusters` below 2 or above `DESIGN_MAX_CLUSTERS`, a `level` that is not strictly between 0 and 1, `trials` below 1, and a `bool` where a number is expected.
+
+`check_design(contract)` gives the check `design.error_rate`. Let `n = min(contract.inference.min_clusters, DESIGN_MAX_CLUSTERS)`, the fewest clusters the contract lets decide (capped so that the simulation stays small), and `rate = false_better_rate(contract.inference.null_shape, n, contract.level)` with the default trials and seed.
+
+- `FAIL` when `rate > 1 - contract.level`, that is, above alpha / family_size: twice the rate the interval is built for. The reason holds `null_shape.value`, `n`, the rate as `f"{rate:.4f}"` and the limit as `f"{1 - contract.level:.4f}"`, and says that the paired t-interval cannot decide a study of this design.
+- `PASS` otherwise, with an empty reason. It never returns another status and carries no stamp. An argument that is not a `Contract` is refused with `ValueError`.
+
+The same contract always gives the same result: the check depends on nothing but the contract. The simulation looks at the bar-free case (a false "better" against a bar of zero); a bar above zero only lowers the rate. It does not measure power, and it knows nothing of dependence between clusters (SPEC section 11).
 
 ## workspace.py (the one folder tools write in; rule R12) **(v5)**
 
@@ -835,6 +872,7 @@ The truth file of a study holds the units that are scored and no others: `compar
 | `inputs.present` | `check_inputs_present(record, predictions)` |
 | `time.per_unit` **(v10)** | `check_unit_times(contract, enrolment, predictions)` |
 | `population.complete` **(v10)** | `check_population(contract, enrolment, predictions, truth)`, with `None` for the truth where no truth is given |
+| `design.error_rate` **(v11)** | `check_design(contract)` of design.py |
 
 All three refuse with `StepError` when `predictions.run_id` differs from `record.run_id`.
 
@@ -842,18 +880,18 @@ All three refuse with `StepError` when `predictions.run_id` differs from `record
 
 - `declare` reads the contract and calls `ledger.declare`. It returns `contract_digest`.
 - `check_fit` reads the contract and the plan and returns the two checks of `fit.check_fit(contract, plan, cards, sources, licences_allowed)`, with `contract_digest`. It writes nothing and needs no ledger.
-- `check_run` returns the seven checks of the table that need no truth (**(v10)** `population.complete` with no truth), in the order of `REQUIRED_CHECKS`, with `contract_digest`. It writes nothing and needs no ledger: no outcome is looked at.
+- `check_run` returns the eight (**(v11)**, seven before) checks of the table that need no truth (**(v10)** `population.complete` with no truth), in the order of `REQUIRED_CHECKS`, with `contract_digest`. It writes nothing and needs no ledger: no outcome is looked at.
 - `canary` writes the changed truths of the label test. It calls `canary_tasks(record, truth)` and writes each task's truth with `write_truth` to `<out>/fold<NNN>_<kind>.parquet`, where `NNN` is the task's fold with three digits. `out` must not exist and its parent must be an existing folder; `canary` creates `out`, also when there are no tasks. `written` lists the files in the order of the tasks. It compares nothing with the truth and adds no line to the ledger.
 - `evaluate`, in this order:
   1. reads every file; any refusal ends the call before the ledger is touched;
-  2. works out the eight checks of the table;
+  2. works out the nine (**(v11)**) checks of the table;
   3. **(v9)** `look = record_look(workspace, contract, evidence_of(predictions, truth, record, reruns, licences_allowed), at=at)`, which refuses a contract the ledger does not declare. From here on the look is recorded, whatever happens next;
   4. `build_evidence(contract, predictions, truth, checks, read_ledger(ledger_path), look)`;
   5. `record_result(workspace, claim, look, at=at)`.
 
   It returns `contract_digest`, the claim, and the claim's checks as `checks`. It writes no file but the ledger. Called twice on the same files it records two looks and two results and returns equal claims. **(v9)** Called again after any of the files, a rerun or the policy changed, it records other evidence: where the earlier look had truth, the new claim is `EXPLORATORY` and names the clusters seen before.
   When step 4 refuses, for instance because `compare` will not score clusters the contract did not freeze, the refusal passes through: the look stays in the ledger and no result follows it.
-- **(v9)** `bundle` works out the same eight checks and the same `Evidence` as `evaluate`, and takes the first `look` line of the ledger that has the digest of the contract and that evidence as its payload. With no such line it refuses with `StepError`: this run, with this record, these reruns and this policy, was never evaluated. It then calls `write_bundle(place of out, contract=..., predictions=..., truth=..., run_record=record, checks=checks, entries=read_ledger(ledger_path), look=look, include_truth=include_truth)`. It adds no line to the ledger. It returns `contract_digest` and `written`.
+- **(v9)** `bundle` works out the same nine (**(v11)**) checks and the same `Evidence` as `evaluate`, and takes the first `look` line of the ledger that has the digest of the contract and that evidence as its payload. With no such line it refuses with `StepError`: this run, with this record, these reruns and this policy, was never evaluated. It then calls `write_bundle(place of out, contract=..., predictions=..., truth=..., run_record=record, checks=checks, entries=read_ledger(ledger_path), look=look, include_truth=include_truth)`. It adds no line to the ledger. It returns `contract_digest` and `written`.
 - `replay` returns the receipt of `replay_bundle`, `contract_digest` from the receipt, and `in_ledger`: whether `contains_head(read_ledger(ledger_path), receipt.ledger_head)`, and `None` when the receipt has no ledger head. A bundle from another workspace replays with `in_ledger` false; that is information, not a refusal.
 - `report` reads the bytes of the bundle once, calls `replay_bundle`, takes the claim with `bundle_claim(bytes, receipt)` and writes `render_report(claim, receipt)` as UTF-8 to `out`. `out` must end in `.md`, must not exist, and its parent must be an existing folder; the file is created exclusively. It returns the receipt, the claim, `contract_digest` and `written`. A bundle whose receipt has a problem gets no report.
 - `check_report` reads the text file as UTF-8, takes the claim of each bundle as `report` does, and returns `check_numbers(text, claims)` as `findings`. A bundle whose receipt has a problem is refused. With no bundle every number of the text is a finding.
@@ -1217,3 +1255,21 @@ report.py: `worst_cluster` backs a number word for word. ledger.py: one sentence
 Line ceilings, the total unchanged at 8,000: enrolment.py new at 220; asof.py 120 to 140, contract.py 450 to 470, steps.py 450 to 470, claims.py 370 to 380; physics/ 800 to 600, policy.py 250 to 200, modelcards.py 250 to 220, report.py 350 to 320.
 
 docs/SPEC.md: rules R1 and R3, sections 6.1, 6.2, 6.4 and 6.5, and section 11.
+
+## Changes in version 11
+
+Stage 5e, the third answer to the outside review of stage 5a. One new module, design.py.
+
+contract.py: schema `honua.fire.contract.v4`; `Shape`; `Inference.null_shape`, without a default.
+
+design.py: `false_better_rate` and `check_design` (the check `design.error_rate`).
+
+claims.py: schema `honua.fire.claim.v2`; the check joins `REQUIRED_CHECKS`; `Claim.null_shape`; an interval without width is `INSUFFICIENT_EVIDENCE`; the wording and `does_not_show` state the assumed shape.
+
+steps.py: `check_run`, `evaluate` and `bundle` work out the new check.
+
+enrolment.py and asof.py: wording only, stating what was built (the enrolment's own ids in finding 2, both counts always, distinct sorted ids, rule 5 listed in order). No code of stats.py, ledger.py, bundle.py, enrolment.py or asof.py changes.
+
+Line ceilings: design.py new at 100. The ceilings now add up to the total of 8,000.
+
+docs/SPEC.md: rule R5, section 5 row 3, section 7 items 4 and 11, section 8 and section 11.

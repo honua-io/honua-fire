@@ -29,13 +29,14 @@ total_ceiling = 8000
 "report.py" = 320
 "steps.py" = 470
 "enrolment.py" = 220
+"design.py" = 100
 
 # Modules that may exist at this stage. A Python file under package_root outside these fails.
 [active]
 modules = [
   "__init__.py", "contract.py", "predictions.py", "stats.py", "claims.py",
   "run.py", "sources.py", "modelcards.py", "fit.py", "asof.py", "leakage.py", "physics/",
-  "workspace.py", "ledger.py", "bundle.py", "policy.py", "netguard.py", "steps.py", "report.py", "enrolment.py",
+  "workspace.py", "ledger.py", "bundle.py", "policy.py", "netguard.py", "steps.py", "report.py", "enrolment.py", "design.py",
 ]
 
 # The complete public interface of each module, described in docs/API.md.
@@ -43,7 +44,7 @@ modules = [
 "__init__.py" = ["__version__"]
 "contract.py" = [
   "SCHEMA_VERSION", "DEFAULT_ALPHA", "EXEMPTABLE_CHECKS",
-  "Metric", "Rule", "TimingMode", "SplitKind", "Status",
+  "Metric", "Rule", "TimingMode", "SplitKind", "Status", "Shape",
   "Entity", "Arms", "MetricSpec", "Decision", "Inference", "Timing", "Split", "Exemption",
   "Contract",
   "canonical_json", "sha256_hex", "min_clusters_floor", "cluster_digest", "read_document",
@@ -101,6 +102,7 @@ modules = [
 "enrolment.py" = [
   "ENROLMENT_SCHEMA", "Enrolment", "make_enrolment", "write_enrolment", "read_enrolment", "check_population", "check_unit_times",
 ]
+"design.py" = ["DESIGN_TRIALS", "DESIGN_SEED", "DESIGN_MAX_CLUSTERS", "false_better_rate", "check_design"]
 "physics/__init__.py" = []
 "physics/_args.py" = []
 "physics/humidity.py" = [
@@ -117,7 +119,7 @@ modules = [
 
 # Public constants and the value each must have, written as a literal in its module.
 [constants."contract.py"]
-SCHEMA_VERSION = "honua.fire.contract.v3"
+SCHEMA_VERSION = "honua.fire.contract.v4"
 DEFAULT_ALPHA = 0.05
 EXEMPTABLE_CHECKS = ["split.label_canary"]
 
@@ -133,10 +135,10 @@ BOOTSTRAP_RESAMPLES = 10000
 BOOTSTRAP_SEED = 20261214
 
 [constants."claims.py"]
-CLAIM_SCHEMA = "honua.fire.claim.v1"
+CLAIM_SCHEMA = "honua.fire.claim.v2"
 REQUIRED_CHECKS = [
   "fit.model", "fit.licence", "time.asof", "time.per_unit", "split.clusters_disjoint", "split.label_canary",
-  "inputs.present", "population.complete", "ledger.recorded",
+  "inputs.present", "population.complete", "design.error_rate", "ledger.recorded",
 ]
 
 [constants."run.py"]
@@ -170,6 +172,11 @@ NOT_SHOWN = [
 
 [constants."enrolment.py"]
 ENROLMENT_SCHEMA = "honua.fire.enrolment.v1"
+
+[constants."design.py"]
+DESIGN_TRIALS = 20000
+DESIGN_SEED = 20261215
+DESIGN_MAX_CLUSTERS = 500
 
 [constants."report.py"]
 IGNORED_AFTER = ["figure", "rule", "section", "stage", "step", "table", "version"]
