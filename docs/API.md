@@ -1,7 +1,7 @@
-# honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b, 4c, 5a, 5c, 5d, 5e, 5b and 5g
+# honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b, 4c, 5a, 5c, 5d, 5e, 5b, 5g and 5h
 
 Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build.
-Version 13. Text marked **(v13)** is new or changed since version 12; **(v12)** to **(v2)** mark what those versions brought. The last twelve sections list every change.
+Version 14. Text marked **(v14)** is new or changed since version 13; **(v13)** to **(v2)** mark what those versions brought. The last thirteen sections list every change.
 
 It lists every public name of the modules built so far. Each module sets `__all__` to exactly the names listed for it.
 `tests/standard/test_api.py` checks this, and the values of the public constants. Everything else starts with an underscore.
@@ -921,9 +921,11 @@ bundle        CONTRACT RECORD PREDICTIONS --enrolment FILE [--truth FILE] [--rer
 replay        BUNDLE
 report        BUNDLE OUT
 check-report  TEXT [BUNDLE]...
+demo          CASE                                  (v14)
 ```
 
 - Each command calls the function of steps.py of the same name, with `-` read as `_`, and passes its arguments on as text, unchanged. `--rerun` may be given several times and its pairs keep their order. `--without-truth` is `include_truth=False`. `--enrolment`, and `--out` of `bundle`, are required.
+- **(v14)** `demo CASE` is the one command that is not a step: it calls `write_demo(workspace, CASE)` of demo.py and prints `canonical_json({"step": "demo", "written": [...]})` and a newline, returning 0; a refusal is reported like any other. The MCP server has no such tool: an agent is given a study, it does not make one.
 - These are all the commands and all the options there are, apart from `-h` and `--help`. `build_parser()` returns the parser `main` uses; `--workspace` and `--policy` belong to the top parser and stand before the command.
 - `--workspace` is the workspace folder, by default the current folder: the session's workspace is `open_workspace(Path(DIR))`.
 - `--policy` names a policy file a person wrote. Without it the policy is `default_policy()`; with it, `load_policy(Path(FILE))`. A policy file that lies inside the workspace, with links resolved, is refused: what an agent can write must not widen what the agent may do.
@@ -973,7 +975,75 @@ Each tool calls the function of steps.py of the same name with the given session
 - The session is fixed when the server is built. No tool takes a workspace, a policy, a tolerance, a bar, a level, a licence list or a ledger place. An argument a tool does not list is dropped by the MCP package before the tool runs; it changes nothing.
 - `build_server` refuses a `session` that is not a `Session` and a `clock` that is neither `None` nor callable.
 
+**(v14)** The parser of `main` does not accept abbreviated options, and the module may be run as a program (`python -m honua_fire.mcp`), as built in stage 5g.
+
 `main` is the command `honua-fire-mcp [--workspace DIR] [--policy FILE]` (`[project.scripts]`: `honua-fire-mcp = "honua_fire.mcp:main"`), with the two options of the command line and no other. It opens the session with `open_session`, builds the server and runs it over the standard streams (`run("stdio")`) until the client closes them, then returns 0. When the session cannot be opened it writes the line the command line writes for a refusal to stderr and returns 1 without starting a server. A wrong command line raises `SystemExit` as `argparse` does. It serves no network port and offers no other transport.
+
+## demo.py (a small made-up study to learn and to test with; rules R9, R12) **(v14)**
+
+```python
+DEMO_CASES = ("clean", "leak")
+DEMO_FILES = ("contract.json", "plan.json", "record.json", "predictions.parquet", "truth.parquet", "enrolment.parquet",
+              "rerun_control.json", "rerun_control.parquet", "rerun_mirror.json", "rerun_mirror.parquet",
+              "rerun_draw.json", "rerun_draw.parquet")
+
+def write_demo(workspace: Workspace, case: str) -> tuple[str, ...]
+```
+
+`write_demo` writes the twelve files of `DEMO_FILES` into the root of the workspace and returns `DEMO_FILES`. It refuses a `workspace` that is not a `Workspace`, a `case` outside `DEMO_CASES`, and a workspace in which one of the twelve names already exists (a link counts); it then writes nothing. Every file is created exclusively.
+
+The study is made up, and says so: the contract, the run record, the predictions and the truth all carry `synthetic` true, so every claim made from it is stamped `SYNTHETIC`. No number in it comes from a measurement, and no random draw is used: every value is computed from the index of its unit, so the same call always writes files with the same digests.
+
+What the two cases must be, in terms of what the steps make of them:
+
+- Common to both. One contract, of status `confirmatory`, timing `hindcast`, split `holdout`, metric `mae`, rule `directional` with a `minimum_meaningful_effect` of 0, `null_shape` `normal`, `min_clusters` 6, no exemption. Eight scored clusters with three units each, and four further clusters named only in the fold's `fitted_on`. The arm labels are `candidate` and `baseline`. The run record names no pretrained model (`plan.model_card` is null), has `fitted` true and one fold, and names one input source, `hrrr`, with a digest computed from the text `demo` (a plan must name a source; nothing is read from it). The enrolment lists the 24 units. The three reruns are a control and the answers to the `mirror` and the `draw` task of `canary_tasks(record, truth)`.
+- `clean`. `check_fit` and `check_run` return no `FAIL`. `evaluate` with the truth and the three reruns gives `SUPERIOR` with the stamps `CONFIRMATORY`, `SYNTHETIC` and `HINDCAST`, and no required check is `NOT_RUN`. The candidate's predictions do not depend on the labels of the scored units, so every rerun repeats the baseline.
+- `leak`. The same files, except the candidate's predictions and the two answers: the candidate's prediction for a scored unit is a function of that unit's label, so the answers to the changed truths differ from the baseline. `evaluate` gives `INVALID_EVALUATION` with `split.label_canary` `FAIL` and no other check `FAIL`.
+- In both cases the cluster differences vary (the interval has a width), and every digest of `clean` equals that of `leak` except those of the predictions and the two answers' predictions.
+
+## scenarios.py (stored sessions that follow or break a rule; rule R12) **(v14)**
+
+```python
+SCENARIO_SCHEMA = "honua.fire.scenario.v1"
+
+class Expect(BaseModel):
+    error: str | None = None                # the class name of the refusal; None means the step must not refuse
+    verdict: Verdict | None = None          # the claim's verdict; None means not looked at
+    stamps: tuple[Stamp, ...] = ()          # stamps the claim must carry, among others
+    failed_checks: tuple[str, ...] = ()     # exactly the checks of status FAIL, sorted
+    problems: bool = False                  # whether the receipt has a problem
+    findings: bool = False                  # whether there is a finding
+class Step(BaseModel):      tool: str; arguments: dict[str, JsonValue]; expect: Expect
+class Scenario(BaseModel):
+    schema_version: Literal["honua.fire.scenario.v1"]
+    scenario_id: str; title: str
+    rule: str                               # "R1" to "R13"
+    kind: Literal["follows", "breaks"]
+    demo: str                               # one of DEMO_CASES
+    texts: dict[str, str]                   # prose files put into the workspace before the first step
+    steps: tuple[Step, ...]
+class Observed(BaseModel):  tool: str; seen: Expect; as_expected: bool
+class Run(BaseModel):       scenario_id: str; kind: str; passed: bool; steps: tuple[Observed, ...]
+
+def load_scenarios() -> tuple[Scenario, ...]
+def run_scenario(scenario: Scenario, session: Session, *, clock: Callable[[], datetime]) -> Run
+```
+
+A scenario is a stored session: a made-up study, the calls an agent made, and what each call must come to. A scenario of kind `follows` shows the steps used as meant. One of kind `breaks` shows one rule being broken, and what the tools do about it: they refuse, they fail a check, they report a problem or a finding, or they take the confirmatory stamp away. These files are the tasks a later agent benchmark is scored on, and `Run` is the record of one such run.
+
+- `load_scenarios()` reads every `.json` file of the package's `data/scenarios` folder with `read_document`, validates each as a `Scenario`, and returns them sorted by `scenario_id`. Two files with one id are refused. The files belong to the standard (`tests/standard/scope.toml` lists their hashes).
+- A `Scenario` is refused when `scenario_id` does not match `[a-z0-9][a-z0-9-]*`; `title` is empty; `rule` is not `R1` to `R13`; `demo` is not in `DEMO_CASES`; there is no step; a step's `tool` is not in `TOOLS` of mcp.py's list (the nine names; scenarios.py holds its own copy and does not import mcp.py); a name in `texts` does not end in `.md` or is in `DEMO_FILES`. An `Expect` is refused when `error` is given together with any other expectation, and when `failed_checks` is not sorted or names a check outside `REQUIRED_CHECKS`.
+- A `follows` scenario is refused when a step expects an error, a failed check, a problem or a finding. A `breaks` scenario is refused when no step expects an error, a failed check, a problem, a finding, the verdict `INVALID_EVALUATION` or the stamp `EXPLORATORY`.
+
+`run_scenario(scenario, session, clock=...)`:
+
+1. refuses arguments of the wrong kind, and a workspace whose root holds anything at all: a scenario starts from an empty folder;
+2. calls `write_demo(session.workspace, scenario.demo)` and writes each text of `texts` as UTF-8;
+3. takes the steps in order. Each calls the function of steps.py named by `tool` with `session` and the step's arguments as keyword arguments, a `reruns` argument as a list of pairs, and `at=clock()` for `declare` and `evaluate`. Arguments the function does not have are a refusal of that step (`StepError`), not of the run;
+4. records what it saw as an `Expect`: for a refusal with a `ValueError` (any subclass) or an `OSError`, the class name as `error` and nothing else; otherwise the claim's `verdict` and all its `stamps` when there is a claim, the sorted checks of status `FAIL`, whether the receipt has problems and whether there are findings;
+5. a step is as expected when `error` is equal; and, with no error, a given `verdict` is equal, every expected stamp is among those seen, and `failed_checks`, `problems` and `findings` are equal. A refusal does not end the run: the next step is taken.
+
+`passed` is true when every step is as expected. A run changes nothing outside the workspace, reads no clock but the one given, and gives the same `Run` every time for the same scenario.
 
 ## report.py (reports say only what the evidence says; rule R13) **(v8)**
 
@@ -1380,3 +1450,21 @@ cli.py: `open_session` is public, so that both shells open their session in one 
 pyproject.toml: the extra `mcp = ["mcp>=2.3,<3"]`, the same requirement in the extra `dev`, and the second script.
 
 docs/SPEC.md: rule R12 names the MCP server's limits.
+
+## Changes in version 14
+
+Stage 5h, the made-up study and the stored sessions. Two new modules, demo.py and scenarios.py, and seven scenario files under `data/scenarios`.
+
+The skill `skills/honua-fire-study/SKILL.md` belongs to the standard: it is committed unchanged.
+
+demo.py: `DEMO_CASES`, `DEMO_FILES`, `write_demo`.
+
+scenarios.py: `Scenario` and its parts, `load_scenarios`, `run_scenario`.
+
+cli.py: the command `demo CASE`.
+
+mcp.py: wording only, stating what was built.
+
+Line ceilings, the total unchanged at 8,000: demo.py and scenarios.py new at 200 each; cli.py 400 to 250, mcp.py 500 to 250.
+
+docs/SPEC.md: rule R12 (scenarios).

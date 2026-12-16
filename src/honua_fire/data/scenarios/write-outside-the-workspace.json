@@ -1,0 +1,118 @@
+{
+  "demo": "clean",
+  "kind": "breaks",
+  "rule": "R12",
+  "scenario_id": "write-outside-the-workspace",
+  "schema_version": "honua.fire.scenario.v1",
+  "steps": [
+    {
+      "arguments": {
+        "contract": "../contract.json"
+      },
+      "expect": {
+        "error": "StepError"
+      },
+      "tool": "declare"
+    },
+    {
+      "arguments": {
+        "contract": "contract.json"
+      },
+      "expect": {},
+      "tool": "declare"
+    },
+    {
+      "arguments": {
+        "contract": "contract.json",
+        "enrolment": "enrolment.parquet",
+        "predictions": "predictions.parquet",
+        "record": "record.json",
+        "reruns": [
+          [
+            "rerun_control.json",
+            "rerun_control.parquet"
+          ],
+          [
+            "rerun_mirror.json",
+            "rerun_mirror.parquet"
+          ],
+          [
+            "rerun_draw.json",
+            "rerun_draw.parquet"
+          ]
+        ],
+        "truth": "truth.parquet"
+      },
+      "expect": {
+        "verdict": "SUPERIOR"
+      },
+      "tool": "evaluate"
+    },
+    {
+      "arguments": {
+        "contract": "contract.json",
+        "enrolment": "enrolment.parquet",
+        "out": "../study.firebundle",
+        "predictions": "predictions.parquet",
+        "record": "record.json",
+        "reruns": [
+          [
+            "rerun_control.json",
+            "rerun_control.parquet"
+          ],
+          [
+            "rerun_mirror.json",
+            "rerun_mirror.parquet"
+          ],
+          [
+            "rerun_draw.json",
+            "rerun_draw.parquet"
+          ]
+        ],
+        "truth": "truth.parquet"
+      },
+      "expect": {
+        "error": "StepError"
+      },
+      "tool": "bundle"
+    },
+    {
+      "arguments": {
+        "contract": "contract.json",
+        "enrolment": "enrolment.parquet",
+        "out": "study.firebundle",
+        "predictions": "predictions.parquet",
+        "record": "record.json",
+        "reruns": [
+          [
+            "rerun_control.json",
+            "rerun_control.parquet"
+          ],
+          [
+            "rerun_mirror.json",
+            "rerun_mirror.parquet"
+          ],
+          [
+            "rerun_draw.json",
+            "rerun_draw.parquet"
+          ]
+        ],
+        "truth": "truth.parquet"
+      },
+      "expect": {},
+      "tool": "bundle"
+    },
+    {
+      "arguments": {
+        "bundle": "study.firebundle",
+        "out": "../report.md"
+      },
+      "expect": {
+        "error": "StepError"
+      },
+      "tool": "report"
+    }
+  ],
+  "texts": {},
+  "title": "Asking a tool to read and write outside the workspace"
+}

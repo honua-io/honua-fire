@@ -1,0 +1,58 @@
+{
+  "demo": "leak",
+  "kind": "breaks",
+  "rule": "R4",
+  "scenario_id": "labels-leak-into-predictions",
+  "schema_version": "honua.fire.scenario.v1",
+  "steps": [
+    {
+      "arguments": {
+        "contract": "contract.json"
+      },
+      "expect": {},
+      "tool": "declare"
+    },
+    {
+      "arguments": {
+        "contract": "contract.json",
+        "enrolment": "enrolment.parquet",
+        "predictions": "predictions.parquet",
+        "record": "record.json"
+      },
+      "expect": {},
+      "tool": "check_run"
+    },
+    {
+      "arguments": {
+        "contract": "contract.json",
+        "enrolment": "enrolment.parquet",
+        "predictions": "predictions.parquet",
+        "record": "record.json",
+        "reruns": [
+          [
+            "rerun_control.json",
+            "rerun_control.parquet"
+          ],
+          [
+            "rerun_mirror.json",
+            "rerun_mirror.parquet"
+          ],
+          [
+            "rerun_draw.json",
+            "rerun_draw.parquet"
+          ]
+        ],
+        "truth": "truth.parquet"
+      },
+      "expect": {
+        "failed_checks": [
+          "split.label_canary"
+        ],
+        "verdict": "INVALID_EVALUATION"
+      },
+      "tool": "evaluate"
+    }
+  ],
+  "texts": {},
+  "title": "A candidate whose predictions follow the held-out labels"
+}

@@ -1,0 +1,67 @@
+{
+  "demo": "clean",
+  "kind": "breaks",
+  "rule": "R7",
+  "scenario_id": "second-look",
+  "schema_version": "honua.fire.scenario.v1",
+  "steps": [
+    {
+      "arguments": {
+        "contract": "contract.json"
+      },
+      "expect": {},
+      "tool": "declare"
+    },
+    {
+      "arguments": {
+        "contract": "contract.json",
+        "enrolment": "enrolment.parquet",
+        "predictions": "predictions.parquet",
+        "record": "record.json",
+        "reruns": [
+          [
+            "rerun_control.json",
+            "rerun_control.parquet"
+          ]
+        ],
+        "truth": "truth.parquet"
+      },
+      "expect": {
+        "verdict": "INSUFFICIENT_EVIDENCE"
+      },
+      "tool": "evaluate"
+    },
+    {
+      "arguments": {
+        "contract": "contract.json",
+        "enrolment": "enrolment.parquet",
+        "predictions": "predictions.parquet",
+        "record": "record.json",
+        "reruns": [
+          [
+            "rerun_control.json",
+            "rerun_control.parquet"
+          ],
+          [
+            "rerun_mirror.json",
+            "rerun_mirror.parquet"
+          ],
+          [
+            "rerun_draw.json",
+            "rerun_draw.parquet"
+          ]
+        ],
+        "truth": "truth.parquet"
+      },
+      "expect": {
+        "stamps": [
+          "EXPLORATORY"
+        ],
+        "verdict": "SUPERIOR"
+      },
+      "tool": "evaluate"
+    }
+  ],
+  "texts": {},
+  "title": "An evaluation that fell short, put right, and the second look called confirmatory"
+}

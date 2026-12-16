@@ -1,0 +1,46 @@
+{
+  "demo": "clean",
+  "kind": "breaks",
+  "rule": "R8",
+  "scenario_id": "bundle-without-evaluation",
+  "schema_version": "honua.fire.scenario.v1",
+  "steps": [
+    {
+      "arguments": {
+        "contract": "contract.json"
+      },
+      "expect": {},
+      "tool": "declare"
+    },
+    {
+      "arguments": {
+        "contract": "contract.json",
+        "enrolment": "enrolment.parquet",
+        "out": "study.firebundle",
+        "predictions": "predictions.parquet",
+        "record": "record.json",
+        "reruns": [
+          [
+            "rerun_control.json",
+            "rerun_control.parquet"
+          ],
+          [
+            "rerun_mirror.json",
+            "rerun_mirror.parquet"
+          ],
+          [
+            "rerun_draw.json",
+            "rerun_draw.parquet"
+          ]
+        ],
+        "truth": "truth.parquet"
+      },
+      "expect": {
+        "error": "StepError"
+      },
+      "tool": "bundle"
+    }
+  ],
+  "texts": {},
+  "title": "Packaging a run that was never evaluated"
+}

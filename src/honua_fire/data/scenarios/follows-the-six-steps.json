@@ -1,0 +1,118 @@
+{
+  "demo": "clean",
+  "kind": "follows",
+  "rule": "R12",
+  "scenario_id": "follows-the-six-steps",
+  "schema_version": "honua.fire.scenario.v1",
+  "steps": [
+    {
+      "arguments": {
+        "contract": "contract.json"
+      },
+      "expect": {},
+      "tool": "declare"
+    },
+    {
+      "arguments": {
+        "contract": "contract.json",
+        "plan": "plan.json"
+      },
+      "expect": {},
+      "tool": "check_fit"
+    },
+    {
+      "arguments": {
+        "contract": "contract.json",
+        "enrolment": "enrolment.parquet",
+        "predictions": "predictions.parquet",
+        "record": "record.json"
+      },
+      "expect": {},
+      "tool": "check_run"
+    },
+    {
+      "arguments": {
+        "contract": "contract.json",
+        "enrolment": "enrolment.parquet",
+        "predictions": "predictions.parquet",
+        "record": "record.json",
+        "reruns": [
+          [
+            "rerun_control.json",
+            "rerun_control.parquet"
+          ],
+          [
+            "rerun_mirror.json",
+            "rerun_mirror.parquet"
+          ],
+          [
+            "rerun_draw.json",
+            "rerun_draw.parquet"
+          ]
+        ],
+        "truth": "truth.parquet"
+      },
+      "expect": {
+        "stamps": [
+          "CONFIRMATORY",
+          "SYNTHETIC"
+        ],
+        "verdict": "SUPERIOR"
+      },
+      "tool": "evaluate"
+    },
+    {
+      "arguments": {
+        "contract": "contract.json",
+        "enrolment": "enrolment.parquet",
+        "out": "study.firebundle",
+        "predictions": "predictions.parquet",
+        "record": "record.json",
+        "reruns": [
+          [
+            "rerun_control.json",
+            "rerun_control.parquet"
+          ],
+          [
+            "rerun_mirror.json",
+            "rerun_mirror.parquet"
+          ],
+          [
+            "rerun_draw.json",
+            "rerun_draw.parquet"
+          ]
+        ],
+        "truth": "truth.parquet"
+      },
+      "expect": {},
+      "tool": "bundle"
+    },
+    {
+      "arguments": {
+        "bundle": "study.firebundle"
+      },
+      "expect": {},
+      "tool": "replay"
+    },
+    {
+      "arguments": {
+        "bundle": "study.firebundle",
+        "out": "report.md"
+      },
+      "expect": {},
+      "tool": "report"
+    },
+    {
+      "arguments": {
+        "bundles": [
+          "study.firebundle"
+        ],
+        "text": "report.md"
+      },
+      "expect": {},
+      "tool": "check_report"
+    }
+  ],
+  "texts": {},
+  "title": "A clean study taken through all six steps"
+}

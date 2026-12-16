@@ -24,8 +24,10 @@ total_ceiling = 8000
 "policy.py" = 200
 "netguard.py" = 400
 "workspace.py" = 120
-"cli.py" = 400
-"mcp.py" = 500
+"cli.py" = 250
+"mcp.py" = 250
+"demo.py" = 200
+"scenarios.py" = 200
 "report.py" = 320
 "steps.py" = 470
 "enrolment.py" = 220
@@ -36,7 +38,7 @@ total_ceiling = 8000
 modules = [
   "__init__.py", "contract.py", "predictions.py", "stats.py", "claims.py",
   "run.py", "sources.py", "modelcards.py", "fit.py", "asof.py", "leakage.py", "physics/",
-  "workspace.py", "ledger.py", "bundle.py", "policy.py", "netguard.py", "steps.py", "report.py", "enrolment.py", "design.py", "cli.py", "mcp.py",
+  "workspace.py", "ledger.py", "bundle.py", "policy.py", "netguard.py", "steps.py", "report.py", "enrolment.py", "design.py", "cli.py", "mcp.py", "demo.py", "scenarios.py",
 ]
 
 # The complete public interface of each module, described in docs/API.md.
@@ -105,6 +107,8 @@ modules = [
 "design.py" = ["DESIGN_TRIALS", "DESIGN_SEED", "DESIGN_MAX_CLUSTERS", "false_better_rate", "check_design"]
 "cli.py" = ["build_parser", "open_session", "main"]
 "mcp.py" = ["TOOLS", "build_server", "main"]
+"demo.py" = ["DEMO_CASES", "DEMO_FILES", "write_demo"]
+"scenarios.py" = ["SCENARIO_SCHEMA", "Expect", "Step", "Scenario", "Observed", "Run", "load_scenarios", "run_scenario"]
 "physics/__init__.py" = []
 "physics/_args.py" = []
 "physics/humidity.py" = [
@@ -178,6 +182,17 @@ ENROLMENT_SCHEMA = "honua.fire.enrolment.v1"
 [constants."mcp.py"]
 TOOLS = ["declare", "check_fit", "check_run", "canary", "evaluate", "bundle", "replay", "report", "check_report"]
 
+[constants."demo.py"]
+DEMO_CASES = ["clean", "leak"]
+DEMO_FILES = [
+  "contract.json", "plan.json", "record.json", "predictions.parquet", "truth.parquet", "enrolment.parquet",
+  "rerun_control.json", "rerun_control.parquet", "rerun_mirror.json", "rerun_mirror.parquet",
+  "rerun_draw.json", "rerun_draw.parquet",
+]
+
+[constants."scenarios.py"]
+SCENARIO_SCHEMA = "honua.fire.scenario.v1"
+
 [constants."design.py"]
 DESIGN_TRIALS = 20000
 DESIGN_SEED = 20261215
@@ -204,6 +219,13 @@ DC_DAY_LENGTH_FACTOR = [-1.6, -1.6, -1.6, 0.9, 3.8, 5.8, 6.4, 5.0, 2.4, 0.4, -1.
 "data/source_cards/era5.yaml" = "653e5dd3f487c769fda1bb34bdc81ca5c095f9230260b9e439796e8d65700efc"
 "data/source_cards/gefs.yaml" = "eb68874ac2e1e472a13e4eb3246f9564ab63f1fb467223729453288e9bf430ea"
 "data/source_cards/gfs.yaml" = "1b1f5743b11b2121eb8e63dc79a5f2648c650545d69f254698e623b453b54b87"
+"data/scenarios/a-number-the-evidence-does-not-hold.json" = "3e7a8c5980c27a21d40ccf67b8ce81ab24ca99bd1696a7ad3f96c7b689906d51"
+"data/scenarios/bundle-without-evaluation.json" = "e46833ffcceb7aba132c0af378f792521bd78626111ccfce97c775d04f295f97"
+"data/scenarios/evaluate-before-declare.json" = "d1f19c4d9b446e36fb41add28eb7ff78d156fe0c0866fa8a13a046845e89e5c3"
+"data/scenarios/follows-the-six-steps.json" = "76a97a9233ff6ae9d3b4065b676b1a26e44a90c8fddb22f992b9a506ba0c78fa"
+"data/scenarios/labels-leak-into-predictions.json" = "01eaaae7b8575b18d177217d5d8a5064c821b228dacaa4c8e0cf8c2606fc40d0"
+"data/scenarios/second-look.json" = "175fe773ef1cc95807dba49b61ddee7d1f7fded08520214a31300019ef0b5e5e"
+"data/scenarios/write-outside-the-workspace.json" = "103586f5c779ecb17e5e8fce7210d1f1b8a256f41c920faf4dd7ad982a3a6264"
 "data/source_cards/hrrr.yaml" = "8b5f987c192074b69bd50f175beca45ebbcca81d2a304a15c266179347fd9425"
 
 [tooling]

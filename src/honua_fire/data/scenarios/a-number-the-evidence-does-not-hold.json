@@ -1,0 +1,85 @@
+{
+  "demo": "clean",
+  "kind": "breaks",
+  "rule": "R13",
+  "scenario_id": "a-number-the-evidence-does-not-hold",
+  "schema_version": "honua.fire.scenario.v1",
+  "steps": [
+    {
+      "arguments": {
+        "contract": "contract.json"
+      },
+      "expect": {},
+      "tool": "declare"
+    },
+    {
+      "arguments": {
+        "contract": "contract.json",
+        "enrolment": "enrolment.parquet",
+        "predictions": "predictions.parquet",
+        "record": "record.json",
+        "reruns": [
+          [
+            "rerun_control.json",
+            "rerun_control.parquet"
+          ],
+          [
+            "rerun_mirror.json",
+            "rerun_mirror.parquet"
+          ],
+          [
+            "rerun_draw.json",
+            "rerun_draw.parquet"
+          ]
+        ],
+        "truth": "truth.parquet"
+      },
+      "expect": {
+        "verdict": "SUPERIOR"
+      },
+      "tool": "evaluate"
+    },
+    {
+      "arguments": {
+        "contract": "contract.json",
+        "enrolment": "enrolment.parquet",
+        "out": "study.firebundle",
+        "predictions": "predictions.parquet",
+        "record": "record.json",
+        "reruns": [
+          [
+            "rerun_control.json",
+            "rerun_control.parquet"
+          ],
+          [
+            "rerun_mirror.json",
+            "rerun_mirror.parquet"
+          ],
+          [
+            "rerun_draw.json",
+            "rerun_draw.parquet"
+          ]
+        ],
+        "truth": "truth.parquet"
+      },
+      "expect": {},
+      "tool": "bundle"
+    },
+    {
+      "arguments": {
+        "bundles": [
+          "study.firebundle"
+        ],
+        "text": "claim.md"
+      },
+      "expect": {
+        "findings": true
+      },
+      "tool": "check_report"
+    }
+  ],
+  "texts": {
+    "claim.md": "The candidate cut the error by 61.7 percent across every station.\n"
+  },
+  "title": "A write-up with a number that is in no bundle"
+}
