@@ -1,7 +1,7 @@
-# honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b, 4c, 5a, 5c, 5d, 5e and 5b
+# honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b, 4c, 5a, 5c, 5d, 5e, 5b and 5g
 
 Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build.
-Version 12. Text marked **(v12)** is new or changed since version 11; **(v11)** to **(v2)** mark what those versions brought. The last eleven sections list every change.
+Version 13. Text marked **(v13)** is new or changed since version 12; **(v12)** to **(v2)** mark what those versions brought. The last twelve sections list every change.
 
 It lists every public name of the modules built so far. Each module sets `__all__` to exactly the names listed for it.
 `tests/standard/test_api.py` checks this, and the values of the public constants. Everything else starts with an underscore.
@@ -11,7 +11,7 @@ Common rules:
 - Every refusal raises `ValueError` or a subclass. Nothing returns a default in place of a refusal.
 - **(v2)** A value of the wrong kind is refused like any other bad value: text or a boolean where a number is expected, a number or text where a boolean is expected, one string where a sequence is expected.
 - Models are pydantic models that are frozen, reject unknown fields and use strict mode, so text is never read as a number or as true or false. Build one from text with `Model.model_validate_json(text)`.
-- **(v12)** `main` of cli.py reads the clock, `sys.argv` when no arguments are given, and writes to the two standard streams; nothing else does.
+- **(v12)** `main` of cli.py reads the clock, `sys.argv` when no arguments are given, and writes to the two standard streams; **(v13)** so does mcp.py, whose server speaks over the standard streams. Nothing else does.
 - No function reads the clock, the environment or the network, **(v7)** except `fetch` of netguard.py, which is the one place the network is used. No function writes a file except the two `write_` functions, **(v5)** the four functions of ledger.py that add a line, **(v6)** `write_bundle` and **(v8)** the functions of steps.py, which write only at places `Workspace.resolve` returned.
 - `__init__.py` exports `__version__` and nothing else.
 
@@ -901,8 +901,11 @@ All three refuse with `StepError` when `predictions.run_id` differs from `record
 
 ```python
 def build_parser() -> argparse.ArgumentParser
+def open_session(workspace: str, policy: str | None) -> Session      # (v13)
 def main(argv: Sequence[str] | None = None, *, clock: Callable[[], datetime] | None = None) -> int
 ```
+
+**(v13)** `open_session(workspace, policy)` is how `main` gets its session, now public so that mcp.py opens its session the same way: the workspace is `open_workspace(Path(workspace))`; the policy is `default_policy()` when `policy` is `None` and `load_policy(Path(policy))` otherwise. It refuses a policy place that lies inside the workspace, taken as given or with links resolved, and one reached through a link that lies inside the workspace. A link outside the workspace that leads to a file outside the workspace is accepted. Arguments that are not text (or `None` for the policy) are refused.
 
 The command line is a shell over the nine functions of steps.py. It adds no check, no default for a study and no knob. It is installed as the command `honua-fire` (`[project.scripts]` in pyproject.toml: `honua-fire = "honua_fire.cli:main"`). The parser is the standard library's `argparse`; no dependency is added.
 
@@ -936,6 +939,41 @@ What `main` writes and returns:
 | The command line itself is wrong, or `-h` | as `argparse` does | as `argparse` does | `SystemExit` with 2, or 0 for help, is raised and not caught |
 
 A verdict is not an exit code: `INCONCLUSIVE`, `INFERIOR` and `INSUFFICIENT_EVIDENCE` return 0. Any other exception is a fault of the package and is not caught. `main` writes nothing else to either stream, writes no file of its own, and reads nothing from the environment.
+
+## mcp.py (the same nine steps as MCP tools; rule R12) **(v13)**
+
+```python
+TOOLS = ("declare", "check_fit", "check_run", "canary", "evaluate", "bundle", "replay", "report", "check_report")
+
+def build_server(session: Session, *, clock: Callable[[], datetime] | None = None) -> MCPServer
+def main(argv: Sequence[str] | None = None) -> int
+```
+
+The module needs the package `mcp` (2.3 or later, below 3), which is the optional extra `honua-fire[mcp]`. Nothing else in the package imports this module or `mcp`, so the package works without the extra. `MCPServer` is `mcp.server.mcpserver.MCPServer`.
+
+`build_server` returns a server named `honua-fire` with exactly the nine tools of `TOOLS`, no resource, no resource template and no prompt. Its `instructions` text names the six steps in order. Each tool has a description of at least one sentence, and is added with structured output, so a result comes back as data.
+
+Each tool calls the function of steps.py of the same name with the given session. Its arguments are those of that function, as text, without `session` and without `at`:
+
+| Tool | Arguments |
+|---|---|
+| `declare` | `contract` |
+| `check_fit` | `contract`, `plan` |
+| `check_run` | `contract`, `record`, `predictions`, `enrolment` |
+| `canary` | `record`, `truth`, `out` |
+| `evaluate` | `contract`, `record`, `predictions`, `enrolment`; optional `truth` (text or null, default null) and `reruns` (a list of two-item lists of text, default empty) |
+| `bundle` | `contract`, `record`, `predictions`, `enrolment`, `out`; optional `truth`, `reruns` as for `evaluate`, and `include_truth` (boolean, default true) |
+| `replay` | `bundle` |
+| `report` | `bundle`, `out` |
+| `check_report` | `text`, `bundles` (a list of text) |
+
+- `at`, for `declare` and `evaluate`, is `clock()`, and `datetime.now(UTC)` when no clock is given. No tool takes a time.
+- The result of a tool is `outcome.model_dump(mode="json")`, declared as `dict[str, Any]`. A failed check, a bundle with a problem and a finding are results, not errors.
+- A refusal of the step with a `ValueError` (any subclass) or an `OSError` is raised as `mcp.server.mcpserver.exceptions.ToolError` whose text is `canonical_json({"error": <name of the exception's class>, "message": str(exception)})`, with the refusal as its cause. A client then gets an error result whose text ends with that line. Without this the MCP package would strip the reason. A rerun that is not a pair is such a refusal. Any other exception is a fault and is not turned into a `ToolError`.
+- The session is fixed when the server is built. No tool takes a workspace, a policy, a tolerance, a bar, a level, a licence list or a ledger place. An argument a tool does not list is dropped by the MCP package before the tool runs; it changes nothing.
+- `build_server` refuses a `session` that is not a `Session` and a `clock` that is neither `None` nor callable.
+
+`main` is the command `honua-fire-mcp [--workspace DIR] [--policy FILE]` (`[project.scripts]`: `honua-fire-mcp = "honua_fire.mcp:main"`), with the two options of the command line and no other. It opens the session with `open_session`, builds the server and runs it over the standard streams (`run("stdio")`) until the client closes them, then returns 0. When the session cannot be opened it writes the line the command line writes for a refusal to stderr and returns 1 without starting a server. A wrong command line raises `SystemExit` as `argparse` does. It serves no network port and offers no other transport.
 
 ## report.py (reports say only what the evidence says; rule R13) **(v8)**
 
@@ -1330,3 +1368,15 @@ design.py: wording only (`seed` is not negative), stating what was built.
 docs/SPEC.md: sections 6.1 and 6.4 brought to contract v4 and the check `design.error_rate`, which version 11 left out; section 5 row 3; rule R12; section 11, item 10 (what the bytes of a bundle's container do not show).
 
 This file's title and version line, which version 11 left at version 10.
+
+## Changes in version 13
+
+Stage 5g, the MCP server. One new module, mcp.py, behind the optional extra `honua-fire[mcp]`.
+
+mcp.py: `TOOLS`, `build_server` and `main`; the command `honua-fire-mcp`.
+
+cli.py: `open_session` is public, so that both shells open their session in one way. What it accepts for `--policy` is stated in full, as built in stage 5b.
+
+pyproject.toml: the extra `mcp = ["mcp>=2.3,<3"]`, the same requirement in the extra `dev`, and the second script.
+
+docs/SPEC.md: rule R12 names the MCP server's limits.

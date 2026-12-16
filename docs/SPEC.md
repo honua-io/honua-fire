@@ -111,7 +111,7 @@ A changed contract is a new contract with `supersedes` set.
 - **Cannot catch.** Licence terms that changed after the card was read.
 
 ### R12 The agent cannot go around
-- **Requirement.** Agent-facing tools write only inside one workspace folder, cannot set tolerances or bars outside the contract, and cannot evaluate without the ledger. The command line and the MCP server call the functions of `steps.py` and nothing else: one function for each of the six steps, and a second where a step has two actions. The command line takes its policy from a file outside the workspace or uses the default; it reads the clock, and nothing else does.
+- **Requirement.** Agent-facing tools write only inside one workspace folder, cannot set tolerances or bars outside the contract, and cannot evaluate without the ledger. The command line and the MCP server call the functions of `steps.py` and nothing else: one function for each of the six steps, and a second where a step has two actions. The command line and the MCP server take their policy from a file outside the workspace or use the default, and read the clock; nothing else does. The MCP server is started by a person for one workspace and one policy: no tool can change either, and it speaks only over the standard streams of the process that started it.
 - **Prevents.** In the earlier code one tool wrote its receipt to any path the caller named.
 - **Tested by.** A tool asked to write outside the workspace refuses. Skill scenario tests include traces that break one rule each and must be rejected.
 - **Cannot catch.** An agent with a shell can run its own code beside the tools. Then no claim record exists, and nothing this tool reports will contain that work.
@@ -257,3 +257,5 @@ Version 2, 2026-12-14. Sections 6.3 and 6.7 follow the interface of stage 3a: a 
 Version 3, 2026-12-14. Rule R4 states the label test in full: every fold, two kinds of change, a run on the unchanged truth, and what it cannot catch. Rule R3 covers the labels a fold was fitted on as well as its inputs, so a fold states the time of its newest label and the run format is `honua.fire.run.v2`. The catalogue of planted leaks is a standard file. `docs/API.md` lists the changes to the interface.
 
 Version 12, 2026-12-15. Sections 6.1 and 6.4 name the contract of schema v4, its declared shape and the check `design.error_rate`. Section 5 states an interval without width up to rounding. Rule R12 states where the command line takes its policy and its time from. Section 11 gains item 10 on the container of a bundle.
+
+Version 13, 2026-12-15. Rule R12 states that the MCP server's workspace and policy are fixed when it is started and that it serves no network port.
