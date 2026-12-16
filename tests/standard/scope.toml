@@ -36,7 +36,7 @@ total_ceiling = 8000
 modules = [
   "__init__.py", "contract.py", "predictions.py", "stats.py", "claims.py",
   "run.py", "sources.py", "modelcards.py", "fit.py", "asof.py", "leakage.py", "physics/",
-  "workspace.py", "ledger.py", "bundle.py", "policy.py", "netguard.py", "steps.py", "report.py", "enrolment.py", "design.py",
+  "workspace.py", "ledger.py", "bundle.py", "policy.py", "netguard.py", "steps.py", "report.py", "enrolment.py", "design.py", "cli.py",
 ]
 
 # The complete public interface of each module, described in docs/API.md.
@@ -103,6 +103,7 @@ modules = [
   "ENROLMENT_SCHEMA", "Enrolment", "make_enrolment", "write_enrolment", "read_enrolment", "check_population", "check_unit_times",
 ]
 "design.py" = ["DESIGN_TRIALS", "DESIGN_SEED", "DESIGN_MAX_CLUSTERS", "false_better_rate", "check_design"]
+"cli.py" = ["build_parser", "main"]
 "physics/__init__.py" = []
 "physics/_args.py" = []
 "physics/humidity.py" = [

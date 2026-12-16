@@ -1,7 +1,7 @@
-# honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b, 4c, 5a, 5c and 5d
+# honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b, 4c, 5a, 5c, 5d, 5e and 5b
 
 Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build.
-Version 10. Text marked **(v10)** is new or changed since version 9; **(v9)** to **(v2)** mark what those versions brought. The last nine sections list every change.
+Version 12. Text marked **(v12)** is new or changed since version 11; **(v11)** to **(v2)** mark what those versions brought. The last eleven sections list every change.
 
 It lists every public name of the modules built so far. Each module sets `__all__` to exactly the names listed for it.
 `tests/standard/test_api.py` checks this, and the values of the public constants. Everything else starts with an underscore.
@@ -11,6 +11,7 @@ Common rules:
 - Every refusal raises `ValueError` or a subclass. Nothing returns a default in place of a refusal.
 - **(v2)** A value of the wrong kind is refused like any other bad value: text or a boolean where a number is expected, a number or text where a boolean is expected, one string where a sequence is expected.
 - Models are pydantic models that are frozen, reject unknown fields and use strict mode, so text is never read as a number or as true or false. Build one from text with `Model.model_validate_json(text)`.
+- **(v12)** `main` of cli.py reads the clock, `sys.argv` when no arguments are given, and writes to the two standard streams; nothing else does.
 - No function reads the clock, the environment or the network, **(v7)** except `fetch` of netguard.py, which is the one place the network is used. No function writes a file except the two `write_` functions, **(v5)** the four functions of ledger.py that add a line, **(v6)** `write_bundle` and **(v8)** the functions of steps.py, which write only at places `Workspace.resolve` returned.
 - `__init__.py` exports `__version__` and nothing else.
 
@@ -240,7 +241,7 @@ def format_number(value: float) -> str      # f"{value:+.4g}"
 
 1. Any check with status `FAIL`, exempted or not: `INVALID_EVALUATION`.
 2. `truth_available` is false: `FORECAST_NO_TRUTH`.
-3. A required check is absent or `NOT_RUN`; `comparison.n_clusters` is below `contract.inference.min_clusters`; there are more undefined clusters than allowed; `comparison.interval` is `None`; **(v11)** or the interval has no width (`low == high`: every cluster gave the same difference, so the spread the interval rests on was not observed): `INSUFFICIENT_EVIDENCE`. Required means `REQUIRED_CHECKS` minus the contract's exemptions.
+3. A required check is absent or `NOT_RUN`; `comparison.n_clusters` is below `contract.inference.min_clusters`; there are more undefined clusters than allowed; `comparison.interval` is `None`; **(v11)** or the interval has no width: `INSUFFICIENT_EVIDENCE`. **(v12)** An interval has no width when `high - low <= 1e-9 * max(1.0, abs(comparison.effect))`: every cluster gave the same difference up to rounding, so the spread the interval rests on was not observed. Version 11 compared the two ends exactly, and differences equal up to the last bits of a float were still decided. Required means `REQUIRED_CHECKS` minus the contract's exemptions.
 4. The rule is `equivalence` and `-bar < low` and `high < bar`: `PRACTICALLY_EQUIVALENT`.
 5. `low > bar`: `SUPERIOR`. `high < -bar`: `INFERIOR`.
 6. Otherwise `INCONCLUSIVE`.
@@ -611,7 +612,7 @@ half = scipy.stats.t.ppf(1 - (1 - level) / 2, n_clusters - 1) * d.std(axis=1, dd
 rate = float(numpy.mean(mean - half > 0))
 ```
 
-The three shapes are those of docs/generated/calibration.json: all have mean zero. It refuses with `ValueError` a `shape` that is not a `Shape`, `n_clusters` below 2 or above `DESIGN_MAX_CLUSTERS`, a `level` that is not strictly between 0 and 1, `trials` below 1, and a `bool` where a number is expected.
+The three shapes are those of docs/generated/calibration.json: all have mean zero. **(v12)** `seed` is an integer that is not negative. It refuses with `ValueError` a `shape` that is not a `Shape`, `n_clusters` below 2 or above `DESIGN_MAX_CLUSTERS`, a `level` that is not strictly between 0 and 1, `trials` below 1, and a `bool` where a number is expected.
 
 `check_design(contract)` gives the check `design.error_rate`. Let `n = min(contract.inference.min_clusters, DESIGN_MAX_CLUSTERS)`, the fewest clusters the contract lets decide (capped so that the simulation stays small), and `rate = false_better_rate(contract.inference.null_shape, n, contract.level)` with the default trials and seed.
 
@@ -798,7 +799,7 @@ The manifest: `package_version` is `honua_fire.__version__`; `ledger_head` is th
 
 With `include_truth=False` the truth is used and left out of the file. The file is created with exclusive creation, never over another file. It returns the manifest.
 
-**`verify_bundle`** reads the file without unpacking it to disk and returns a receipt. It raises only for a `path` that is not a `Path`, a file that does not exist (`OSError`), and, with `BundleError`, a file larger than `MAX_BUNDLE_BYTES`, which is not read. Everything else that is wrong becomes a text in `problems`, and each text names the member it is about.
+**`verify_bundle`** reads the file without unpacking it to disk and returns a receipt. It raises only for a `path` that is not a `Path`, a file that does not exist (`OSError`), and, with `BundleError`, a file larger than `MAX_BUNDLE_BYTES`, which is not read. Everything else that is wrong becomes a text in `problems`, and each text names the member it is about. **(v12)** That includes a zip the standard library declines to read, for instance one that states a format version it does not know (`NotImplementedError` of `zipfile`): the receipt has a problem and nothing is raised. The same holds for `replay_bundle`.
 
 1. Structure. The file is a zip. The member names are those of `MEMBERS`, each at most once, `truth.parquet` or not, and no other. No member is encrypted. No member states a size above `MAX_MEMBER_BYTES`, the stated sizes together do not pass `MAX_BUNDLE_BYTES`, and no member yields more or fewer bytes than it states. Reading stops at the stated size.
 2. Manifest. `manifest.json` is canonical JSON (its text equals `canonical_json` of its value, so a key given twice, spaces or a NaN make it unreadable) and validates as a `Manifest`. It lists exactly the other members present, each with the hash and size of its bytes, and `truth_included` is true exactly when `truth.parquet` is present.
@@ -855,7 +856,7 @@ What a caller can and cannot do:
 - Every argument that names a file or a folder is text, relative to the workspace, and is turned into a place by `session.workspace.resolve` before any file is opened. A place for reading is resolved like a place for writing, so nothing outside the workspace is read either. A `Path`, and anything `resolve` refuses, is refused.
 - The policy is in the session. No function takes a licence list, a tolerance, a bar, a level or a limit as an argument, and none reads one from a file an argument names. The model cards and source cards are those the package ships: `load_model_cards()` and `load_source_cards()`.
 - The ledger is `session.workspace.ledger_path`. `declare` and `evaluate` are the only functions that add lines to it; the others add none.
-- The time is the caller's `at`, passed on to the ledger. No function reads the clock.
+- The time is the caller's `at`, passed on to the ledger. No function of this module reads the clock.
 - A refusal of a function called here passes through unchanged (`LedgerError`, `BundleError`, `FormatError`, `PolicyError`, a validation error, an `OSError` for a file that is not there). Refusals of this module's own raise `StepError`. Every function refuses a `session` that is not a `Session`.
 
 Files are read with `load_contract`, `load_run_plan`, `load_run_record`, `read_predictions`, `read_truth` and **(v10)** `read_enrolment`. `enrolment` is a place like the others and has no default. `reruns` is a list or a tuple of pairs (record, predictions) of such places.
@@ -895,6 +896,46 @@ All three refuse with `StepError` when `predictions.run_id` differs from `record
 - `replay` returns the receipt of `replay_bundle`, `contract_digest` from the receipt, and `in_ledger`: whether `contains_head(read_ledger(ledger_path), receipt.ledger_head)`, and `None` when the receipt has no ledger head. A bundle from another workspace replays with `in_ledger` false; that is information, not a refusal.
 - `report` reads the bytes of the bundle once, calls `replay_bundle`, takes the claim with `bundle_claim(bytes, receipt)` and writes `render_report(claim, receipt)` as UTF-8 to `out`. `out` must end in `.md`, must not exist, and its parent must be an existing folder; the file is created exclusively. It returns the receipt, the claim, `contract_digest` and `written`. A bundle whose receipt has a problem gets no report.
 - `check_report` reads the text file as UTF-8, takes the claim of each bundle as `report` does, and returns `check_numbers(text, claims)` as `findings`. A bundle whose receipt has a problem is refused. With no bundle every number of the text is a finding.
+
+## cli.py (the command line; rule R12) **(v12)**
+
+```python
+def build_parser() -> argparse.ArgumentParser
+def main(argv: Sequence[str] | None = None, *, clock: Callable[[], datetime] | None = None) -> int
+```
+
+The command line is a shell over the nine functions of steps.py. It adds no check, no default for a study and no knob. It is installed as the command `honua-fire` (`[project.scripts]` in pyproject.toml: `honua-fire = "honua_fire.cli:main"`). The parser is the standard library's `argparse`; no dependency is added.
+
+```
+honua-fire [--workspace DIR] [--policy FILE] COMMAND ...
+
+declare       CONTRACT
+check-fit     CONTRACT PLAN
+check-run     CONTRACT RECORD PREDICTIONS --enrolment FILE
+canary        RECORD TRUTH OUT
+evaluate      CONTRACT RECORD PREDICTIONS --enrolment FILE [--truth FILE] [--rerun RECORD PREDICTIONS]...
+bundle        CONTRACT RECORD PREDICTIONS --enrolment FILE [--truth FILE] [--rerun RECORD PREDICTIONS]... --out FILE [--without-truth]
+replay        BUNDLE
+report        BUNDLE OUT
+check-report  TEXT [BUNDLE]...
+```
+
+- Each command calls the function of steps.py of the same name, with `-` read as `_`, and passes its arguments on as text, unchanged. `--rerun` may be given several times and its pairs keep their order. `--without-truth` is `include_truth=False`. `--enrolment`, and `--out` of `bundle`, are required.
+- These are all the commands and all the options there are, apart from `-h` and `--help`. `build_parser()` returns the parser `main` uses; `--workspace` and `--policy` belong to the top parser and stand before the command.
+- `--workspace` is the workspace folder, by default the current folder: the session's workspace is `open_workspace(Path(DIR))`.
+- `--policy` names a policy file a person wrote. Without it the policy is `default_policy()`; with it, `load_policy(Path(FILE))`. A policy file that lies inside the workspace, with links resolved, is refused: what an agent can write must not widen what the agent may do.
+- `at`, for `declare` and `evaluate`, is `clock()`, and `datetime.now(UTC)` when no clock is given. This is the one place in the package that reads the clock. `argv` of `None` means `sys.argv[1:]`.
+
+What `main` writes and returns:
+
+| Case | stdout | stderr | Returns |
+|---|---|---|---|
+| The step returned an `Outcome` with no check of status `FAIL`, no problem in its receipt and no finding | `canonical_json(outcome.model_dump(mode="json"))` and a newline | nothing | 0 |
+| The step returned an `Outcome` with a `FAIL` check, a receipt that has problems, or findings | the same line | nothing | 3 |
+| The step, or opening the workspace or the policy, refused with a `ValueError` (any subclass) or an `OSError` | nothing | `canonical_json({"error": <name of the exception's class>, "message": str(exception)})` and a newline | 1 |
+| The command line itself is wrong, or `-h` | as `argparse` does | as `argparse` does | `SystemExit` with 2, or 0 for help, is raised and not caught |
+
+A verdict is not an exit code: `INCONCLUSIVE`, `INFERIOR` and `INSUFFICIENT_EVIDENCE` return 0. Any other exception is a fault of the package and is not caught. `main` writes nothing else to either stream, writes no file of its own, and reads nothing from the environment.
 
 ## report.py (reports say only what the evidence says; rule R13) **(v8)**
 
@@ -1273,3 +1314,19 @@ enrolment.py and asof.py: wording only, stating what was built (the enrolment's 
 Line ceilings: design.py new at 100. The ceilings now add up to the total of 8,000.
 
 docs/SPEC.md: rule R5, section 5 row 3, section 7 items 4 and 11, section 8 and section 11.
+
+## Changes in version 12
+
+Stage 5b, the command line, with three corrections from the gate of stage 5e. One new module, cli.py.
+
+cli.py: `build_parser` and `main`; the command `honua-fire`.
+
+claims.py: an interval has no width when `high - low <= 1e-9 * max(1.0, abs(effect))`. Version 11 compared the ends exactly.
+
+bundle.py: a zip that `zipfile` declines with `NotImplementedError` gives a receipt with a problem, in `verify_bundle` and in `replay_bundle`. Nothing else in bundle.py changes.
+
+design.py: wording only (`seed` is not negative), stating what was built.
+
+docs/SPEC.md: sections 6.1 and 6.4 brought to contract v4 and the check `design.error_rate`, which version 11 left out; section 5 row 3; rule R12; section 11, item 10 (what the bytes of a bundle's container do not show).
+
+This file's title and version line, which version 11 left at version 10.

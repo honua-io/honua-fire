@@ -111,7 +111,7 @@ A changed contract is a new contract with `supersedes` set.
 - **Cannot catch.** Licence terms that changed after the card was read.
 
 ### R12 The agent cannot go around
-- **Requirement.** Agent-facing tools write only inside one workspace folder, cannot set tolerances or bars outside the contract, and cannot evaluate without the ledger. The command line and the MCP server call the functions of `steps.py` and nothing else: one function for each of the six steps, and a second where a step has two actions.
+- **Requirement.** Agent-facing tools write only inside one workspace folder, cannot set tolerances or bars outside the contract, and cannot evaluate without the ledger. The command line and the MCP server call the functions of `steps.py` and nothing else: one function for each of the six steps, and a second where a step has two actions. The command line takes its policy from a file outside the workspace or uses the default; it reads the clock, and nothing else does.
 - **Prevents.** In the earlier code one tool wrote its receipt to any path the caller named.
 - **Tested by.** A tool asked to write outside the workspace refuses. Skill scenario tests include traces that break one rule each and must be rejected.
 - **Cannot catch.** An agent with a shell can run its own code beside the tools. Then no claim record exists, and nothing this tool reports will contain that work.
@@ -130,7 +130,7 @@ Apply in this order. The first that matches is the verdict. All reasons are kept
 |---|---|---|
 | 1 | `INVALID_EVALUATION` | Any check is `FAIL`, exempted or not |
 | 2 | `FORECAST_NO_TRUTH` | Valid forecast, truth not yet observed |
-| 3 | `INSUFFICIENT_EVIDENCE` | A required check is `NOT_RUN`, fewer clusters than the floor, more undefined clusters than the contract allows, no interval, or an interval without width |
+| 3 | `INSUFFICIENT_EVIDENCE` | A required check is `NOT_RUN`, fewer clusters than the floor, more undefined clusters than the contract allows, no interval, or an interval without width (every cluster gave the same difference, up to rounding) |
 | 4 | `PRACTICALLY_EQUIVALENT` | Rule is `equivalence` and the interval lies wholly inside (−margin, +margin) |
 | 5 | `SUPERIOR` | The interval's lower end is above the bar |
 | 5 | `INFERIOR` | The interval's upper end is below minus the bar |
@@ -144,7 +144,7 @@ An interval that merely crosses zero does not show equivalence; only an interval
 
 All JSON is canonical: sorted keys, no extra spaces, ASCII, no NaN. Digests are SHA-256 hex.
 
-### 6.1 Contract (`honua.fire.contract.v3`)
+### 6.1 Contract (`honua.fire.contract.v4`)
 
 | Field | Content |
 |---|---|
@@ -153,7 +153,7 @@ All JSON is canonical: sorted keys, no extra spaces, ASCII, no NaN. Digests are 
 | `arms` | `candidate` and `baseline` arm names |
 | `metric` | One of `rmse`, `mae`, `auroc`, `brier`, and the units |
 | `decision` | `rule` and its threshold: `minimum_meaningful_effect` for `directional` (zero allowed), `equivalence_margin` for `equivalence` (above zero). Exactly one is given |
-| `inference` | `alpha` (default 0.05), `family_size` (how many comparisons share this alpha), `min_clusters` (never below the floor of section 7), `undefined_clusters_allowed` (default 0) |
+| `inference` | `alpha` (default 0.05), `family_size` (how many comparisons share this alpha), `min_clusters` (never below the floor of section 7), `undefined_clusters_allowed` (default 0), `null_shape` (the shape assumed for the cluster differences when nothing is better: `normal`, `heavy_tailed` or `left_skewed`; no default) |
 | `timing` | `mode`: `forecast` or `hindcast` |
 | `split` | `kind`: `holdout`, `leave_one_cluster_out` or `cluster_folds`, the digest of the sorted scored cluster ids, and the digest of the enrolment: the units that will be scored, each with the time its prediction is for and the time by which its forecast must be issued |
 | `exempt` | Checks not required, each with a reason. Only `split.label_canary` may be exempted, and the verdict then carries `NO_LEAK_TEST` |
@@ -177,7 +177,7 @@ RunRecord: the plan that was run, `run_id`, times, code version and digest, weig
 ### 6.4 Checks
 
 `fit.model`, `fit.licence`, `time.asof`, `time.per_unit`, `split.clusters_disjoint`, `split.label_canary`, `inputs.present`,
-`population.complete`, `ledger.recorded`. All are required unless exempted in the contract. A check may add a stamp to the verdict.
+`population.complete`, `design.error_rate`, `ledger.recorded`. All are required unless exempted in the contract. A check may add a stamp to the verdict.
 
 ### 6.5 Ledger line
 
@@ -245,6 +245,7 @@ A claim whose verdict comes from rows 1 to 3 of section 5 carries no effect, no 
 7. Equal weight per cluster is a choice. A result can differ from one where large fires count for more.
 8. One run record describes both arms. The tool cannot show that the two arms used the same information, only that neither forecast was issued after its unit's cutoff and that every declared input was out in time.
 9. An enrolment has no allowance for a label that never arrives. Such a study has to be declared again, and the new contract is exploratory.
+10. A bundle is identified by what its members hold, and every member is checked against the manifest. The bytes of the zip container around them (times, attributes and the fields no reader uses) are not checked, so two files that differ only there are the same bundle and both replay. Compare bundles by their manifest, not by the hash of the file.
 
 ## 12. Change control
 
@@ -254,3 +255,5 @@ A change is a new version, and the outside checker records the hashes of every v
 Version 2, 2026-12-14. Sections 6.3 and 6.7 follow the interface of stage 3a: a plan names the sources fed to the model and the scored span; a card has a name, a publisher, notes and, for a model, the publisher's own test period; a model card no longer lists training sources apart from its inputs; a source card has no coverage and no namespace until a check uses them. The cards became standard files. `docs/API.md` lists the changes to the interface.
 
 Version 3, 2026-12-14. Rule R4 states the label test in full: every fold, two kinds of change, a run on the unchanged truth, and what it cannot catch. Rule R3 covers the labels a fold was fitted on as well as its inputs, so a fold states the time of its newest label and the run format is `honua.fire.run.v2`. The catalogue of planted leaks is a standard file. `docs/API.md` lists the changes to the interface.
+
+Version 12, 2026-12-15. Sections 6.1 and 6.4 name the contract of schema v4, its declared shape and the check `design.error_rate`. Section 5 states an interval without width up to rounding. Rule R12 states where the command line takes its policy and its time from. Section 11 gains item 10 on the container of a bundle.
