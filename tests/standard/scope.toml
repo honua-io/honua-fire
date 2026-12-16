@@ -226,6 +226,7 @@ DC_DAY_LENGTH_FACTOR = [-1.6, -1.6, -1.6, 0.9, 3.8, 5.8, 6.4, 5.0, 2.4, 0.4, -1.
 "data/scenarios/labels-leak-into-predictions.json" = "01eaaae7b8575b18d177217d5d8a5064c821b228dacaa4c8e0cf8c2606fc40d0"
 "data/scenarios/second-look.json" = "175fe773ef1cc95807dba49b61ddee7d1f7fded08520214a31300019ef0b5e5e"
 "data/scenarios/write-outside-the-workspace.json" = "103586f5c779ecb17e5e8fce7210d1f1b8a256f41c920faf4dd7ad982a3a6264"
+"data/source_cards/gridmet.yaml" = "c38b6d59deda594872ccef1cc674fa31ac000767865c9865da147798121e8331"
 "data/source_cards/hrrr.yaml" = "8b5f987c192074b69bd50f175beca45ebbcca81d2a304a15c266179347fd9425"
 
 [tooling]

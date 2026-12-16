@@ -1,7 +1,7 @@
-# honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b, 4c, 5a, 5c, 5d, 5e, 5b, 5g and 5h
+# honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b, 4c, 5a, 5c, 5d, 5e, 5b, 5g, 5h and 6
 
 Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build.
-Version 14. Text marked **(v14)** is new or changed since version 13; **(v13)** to **(v2)** mark what those versions brought. The last thirteen sections list every change.
+Version 15. Text marked **(v15)** is new or changed since version 14; **(v14)** to **(v2)** mark what those versions brought. The last fourteen sections list every change.
 
 It lists every public name of the modules built so far. Each module sets `__all__` to exactly the names listed for it.
 `tests/standard/test_api.py` checks this, and the values of the public constants. Everything else starts with an underscore.
@@ -999,7 +999,7 @@ What the two cases must be, in terms of what the steps make of them:
 - Common to both. One contract, of status `confirmatory`, timing `hindcast`, split `holdout`, metric `mae`, rule `directional` with a `minimum_meaningful_effect` of 0, `null_shape` `normal`, `min_clusters` 6, no exemption. Eight scored clusters with three units each, and four further clusters named only in the fold's `fitted_on`. The arm labels are `candidate` and `baseline`. The run record names no pretrained model (`plan.model_card` is null), has `fitted` true and one fold, and names one input source, `hrrr`, with a digest computed from the text `demo` (a plan must name a source; nothing is read from it). The enrolment lists the 24 units. The three reruns are a control and the answers to the `mirror` and the `draw` task of `canary_tasks(record, truth)`.
 - `clean`. `check_fit` and `check_run` return no `FAIL`. `evaluate` with the truth and the three reruns gives `SUPERIOR` with the stamps `CONFIRMATORY`, `SYNTHETIC` and `HINDCAST`, and no required check is `NOT_RUN`. The candidate's predictions do not depend on the labels of the scored units, so every rerun repeats the baseline.
 - `leak`. The same files, except the candidate's predictions and the two answers: the candidate's prediction for a scored unit is a function of that unit's label, so the answers to the changed truths differ from the baseline. `evaluate` gives `INVALID_EVALUATION` with `split.label_canary` `FAIL` and no other check `FAIL`.
-- In both cases the cluster differences vary (the interval has a width), and every digest of `clean` equals that of `leak` except those of the predictions and the two answers' predictions.
+- In both cases the cluster differences vary (the interval has a width). **(v15)** Between `clean` and `leak` the two answers' predictions differ. The predictions and the control's predictions equal each other within a case, and may be equal between the cases, as built in stage 5h. Every other file has the same digest in both cases.
 
 ## scenarios.py (stored sessions that follow or break a rule; rule R12) **(v14)**
 
@@ -1468,3 +1468,45 @@ mcp.py: wording only, stating what was built.
 Line ceilings, the total unchanged at 8,000: demo.py and scenarios.py new at 200 each; cli.py 400 to 250, mcp.py 500 to 250.
 
 docs/SPEC.md: rule R12 (scenarios).
+
+## The reference study, `studies/dfmc_hourly/` (stage 6) **(v15)**
+
+The package is proven on one real study: ten-hour dead fuel moisture at California RAWS stations, predicted from hourly HRRR weather and from daily gridMET weather, over fifteen fire-weather episodes. The predictions were made earlier and are kept in the research archive. Nothing is fitted or downloaded in this stage: the archive's file is turned into the package's files, and the six steps are run on them.
+
+The folder is not part of the package and counts against no ceiling of it. It holds:
+
+```
+studies/dfmc_hourly/contract_hourly_vs_daily.json     the three questions, written by the checker: commit unchanged
+studies/dfmc_hourly/contract_goes_vs_base.json
+studies/dfmc_hourly/contract_goes_vs_shuffled.json
+studies/dfmc_hourly/build.py                          yours, at most 150 lines
+studies/dfmc_hourly/README.md                         yours, at most 30 lines, no result number
+```
+
+`build.py` offers `build(archive: Path, workspace: Workspace) -> tuple[str, ...]` and runs as `python studies/dfmc_hourly/build.py ARCHIVE WORKSPACE`. `archive` is the folder `w5_decisive_tests/dfmc_hourly_weather` of the research archive. It reads three files there and nothing else: `data/loeo_predictions_hourly_hrrr.csv.gz`, `data/hrrr_f01_hourly.csv.gz` (for its hash only) and `run_dfmc_hourly_weather.py` (for its hash only). It writes five files into the root of the workspace, each created exclusively, and returns their names: `plan.json`, `record.json`, `predictions.parquet`, `truth.parquet`, `enrolment.parquet`. It imports the package and the standard library, and nothing else.
+
+What it writes, exactly:
+
+- A row of the CSV is one unit. `unit_id` is `raws:` + the `station_id` in lower case + `@` + the `time_utc` as UTC in the form `YYYYMMDDTHHMMZ`. `cluster_id` is `episode:` + the `episode_id`. `valid_at` is the `time_utc`. Rows are taken in ascending order of `unit_id`.
+- Enrolment: every unit, with `decide_by` equal to `valid_at`.
+- Truth: `dfmc_10h_pct` as `truth`, units `percent`, `synthetic` false, label version `raws-dfmc10h-archive-2026-12-13`.
+- Predictions: the four arms `daily_ridge_base`, `hrrr_f01_ridge_base`, `hrrr_f01_ridge_goes`, `hrrr_f01_ridge_shuf_wd101`, in that order, each arm all units in unit order; columns `unit_id`, `cluster_id`, `arm`, `valid_at`, `prediction`; units `percent`, `synthetic` false, run id `dfmc-archive-2026-12-13`.
+- Plan: no model card, no model inputs, `input_sources` `("gridmet", "hrrr")`, no variables, no area, no lead hours, `valid_from` and `valid_to` the earliest and latest `valid_at`.
+- Record: run id as above; `started_at` 2026-12-13T21:39:00Z and `finished_at` 2026-12-13T22:00:06Z; `code_version` `research_v2/w5_decisive_tests/dfmc_hourly_weather`; `code_digest` the SHA-256 of `run_dfmc_hourly_weather.py`; no weights; `fitted` true with the label version above; one fold per episode in ascending order, scoring that episode and fitted on the fourteen others, `labels_until` null; two inputs, `gridmet` with the SHA-256 of the predictions CSV file as digest and `hrrr` with the SHA-256 of `data/hrrr_f01_hourly.csv.gz`, both from the earliest to the latest `valid_at` with `latest_offset_hours` null; `seed` null, `device` `cpu`, `synthetic` false, `cost` null.
+- `plan.json` and `record.json` are `canonical_json(model_dump(mode="json"))` and a newline.
+
+It refuses, with `ValueError`, and writes nothing: an `archive` that is not a folder or lacks one of the three files; a `workspace` that is not a `Workspace`; a CSV that lacks a column named above; a value that is not a finite number; two rows with one `unit_id`; a target file that exists. No value is filled in, clipped or dropped.
+
+The three contracts ask: hourly against daily weather with the same model type; GOES satellite features against none; real GOES features against the same features shuffled across days. They are exploratory and exempt the label test, with the reason that the archive holds the predictions but not what the producer would need to run again. Every claim therefore carries `EXPLORATORY`, `HINDCAST` and `NO_LEAK_TEST`. The contracts hold the enrolment digest and the cluster digest of the files `build.py` must write; a build that differs in one unit is refused by `population.complete` or `split.clusters_disjoint`.
+
+Tests of the study live in `tests/reference_study/` and carry the pytest marker `archive`. They read the archive from the folder named by the environment variable `FIRE_ARCHIVE` (the root of the research archive) and fail, not skip, when it is not set. The marker is left out of the default run (`addopts = "-m 'not slow and not archive'"`), so the ordinary suite needs no archive.
+
+## Changes in version 15
+
+Stage 6, the reference study. No module of the package changes.
+
+Data: the source card `data/source_cards/gridmet.yaml`.
+
+`studies/dfmc_hourly/`: three contract files of the standard; `build.py` and `README.md` to be built.
+
+demo.py: one sentence corrected to what stage 5h built.

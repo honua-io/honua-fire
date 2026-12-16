@@ -1,0 +1,24 @@
+# Standard file, owned by the outside checker. Commit unchanged.
+# Each field repeats what the publisher states. Citations give the page, the day read and the words relied on.
+id: gridmet
+name: gridMET gridded surface meteorological data
+publisher: Climatology Lab, University of California Merced (John Abatzoglou)
+kind: analysis
+licence: cc0-1.0
+delay_hours: null
+citations:
+  - field: licence
+    url: "https://www.climatologylab.org/gridmet.html"
+    read_on: "2026-12-15"
+    read_by: outside checker
+    says: "To the extent possible under law, John Abatzoglou has waived all copyright and related or neighboring rights to gridMET. This work is published from: United States."
+  - field: delay_hours
+    url: "https://www.climatologylab.org/gridmet.html"
+    read_on: "2026-12-15"
+    read_by: outside checker
+    says: "Data for dates within the last 60 days are considered preliminary and subject to change."
+notes:
+  - "The page gives the waiver in the words of the CC0 1.0 deed without naming it; the licence id is the checker's reading of those words."
+  - "No delay in hours is stated, so delay_hours is empty: values of recent days are filled from other sources and replaced later, so a forecast-mode study cannot take a gridMET value as known at a stated hour."
+  - "A day runs from midnight to midnight Mountain Standard Time (7 UTC). Daily values, about 4 km, contiguous United States, from 1979."
+  - "Built from PRISM and NLDAS-2 by climatically aided interpolation; the publisher compared it with RAWS stations, among others, so it is not independent of station observations in the sense of never having been checked against them."
