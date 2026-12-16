@@ -1,7 +1,7 @@
-# honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b, 4c, 5a, 5c, 5d, 5e, 5b, 5g, 5h, 6, 6b and 6c
+# honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b, 4c, 5a, 5c, 5d, 5e, 5b, 5g, 5h, 6, 6b, 6c and 6d
 
 Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build.
-Version 18. Text marked **(v18)** or **(v17)** is new or changed since version 16; **(v16)** to **(v2)** mark what those versions brought. The last sections list every change.
+Version 19. Text marked **(v19)** is new since version 18, **(v18)** or **(v17)** since version 16; **(v16)** to **(v2)** mark what those versions brought. The last sections list every change.
 
 It lists every public name of the modules built so far. Each module sets `__all__` to exactly the names listed for it.
 `tests/standard/test_api.py` checks this, and the values of the public constants. Everything else starts with an underscore.
@@ -925,6 +925,9 @@ replay        BUNDLE
 report        BUNDLE OUT
 check-report  TEXT [BUNDLE]...
 demo          CASE                                  (v14)
+questions     [OUT]                                 (v19)
+anchor        OUT                                   (v19)
+check-anchor  STATEMENT                             (v19)
 ```
 
 - Each command calls the function of steps.py of the same name, with `-` read as `_`, and passes its arguments on as text, unchanged. `--rerun` may be given several times and its pairs keep their order. `--without-truth` is `include_truth=False`. `--enrolment`, and `--out` of `bundle`, are required.
@@ -944,6 +947,19 @@ What `main` writes and returns:
 | The command line itself is wrong, or `-h` | as `argparse` does | as `argparse` does | `SystemExit` with 2, or 0 for help, is raised and not caught |
 
 A verdict is not an exit code: `INCONCLUSIVE`, `INFERIOR` and `INSUFFICIENT_EVIDENCE` return 0. Any other exception is a fault of the package and is not caught. `main` writes nothing else to either stream, writes no file of its own, and reads nothing from the environment.
+
+**(v19)** Three more commands that are not steps, each a shell over audit.py. They read the ledger of the workspace
+with `read_ledger` and never add a line.
+
+- `questions [OUT]` prints `canonical_json({"step": "questions", "questions": [<each Question as model_dump(mode="json")>]})`
+  and a newline, and returns 0. With `OUT` it also writes `render_register(entries)` to `workspace.resolve(OUT)`.
+- `anchor OUT` writes `anchor_statement(entries)` to `workspace.resolve(OUT)`, prints
+  `canonical_json({"step": "anchor", "written": [OUT], "sha256": <sha256 of the statement's bytes>})` and returns 0.
+- `check-anchor STATEMENT` reads the file `workspace.resolve(STATEMENT)`, prints
+  `canonical_json({"step": "check-anchor", "check": <the CheckResult as model_dump(mode="json")>})`, and returns 0 for
+  `PASS` and 3 for `FAIL`.
+
+A refusal is reported like any other. The MCP server has no such tools in this version.
 
 ## mcp.py (the same nine steps as MCP tools; rule R12) **(v13)**
 
@@ -1087,6 +1103,83 @@ def check_numbers(text: str, claims: Sequence[Claim]) -> tuple[Finding, ...]
 6. Every number that is not backed and not passed over is a `Finding`, in the order of the text.
 
 A derived number, such as a ratio of two values or a percentage change, is not in a claim and is a finding. So is a number from a source outside the bundles. `check_numbers` refuses `text` that is not text and `claims` that is not a list or a tuple of `Claim`.
+
+## audit.py (what a ledger shows to somebody else; rules R1, R7) **(v19)**
+
+Two things a reader outside the project needs and the ledger alone did not give: every question that was asked, and a
+way to show later that a ledger existed, as it was, by a given time. This module reads entries and writes nothing. It
+imports the standard library, `pydantic`, `contract`, `claims` and `ledger` only. Ceiling 260 lines.
+
+```python
+ANCHOR_SCHEMA = "honua.fire.anchor.v1"
+
+class Question(BaseModel):
+    contract_digest: str; contract_id: str; study_id: str
+    declared_seq: int; declared_ts: str
+    supersedes: str | None                  # as the contract states it
+    superseded_by: tuple[str, ...]          # digests of later contracts that name this one, in ledger order
+    looks: int; looks_with_truth: int
+    changed_after_look: bool
+    results: tuple[str, ...]                # the verdict of each result line, in ledger order
+    reported: bool
+
+def register(entries: Sequence[Entry]) -> tuple[Question, ...]
+def render_register(entries: Sequence[Entry]) -> str
+def anchor_statement(entries: Sequence[Entry]) -> bytes
+def check_anchor(entries: Sequence[Entry], statement: bytes) -> CheckResult
+```
+
+Each function refuses `entries` that is not a list or tuple of `Entry` (`LedgerError`). The entries are those
+`read_ledger` returned; nothing here checks the chain again.
+
+`register` returns one `Question` for each `declare` line, in ledger order.
+
+- `contract_id`, `study_id` and `supersedes` are read from the contract in the line's payload.
+- `superseded_by`: the digests of the declare lines whose contract has `supersedes` equal to this digest.
+- `looks`: the number of `look` lines with this contract digest. `looks_with_truth`: those whose `truth_digest` is not
+  `None`.
+- `changed_after_look` is true when the contract names a `supersedes` and `ledger.exposure` would give
+  `declared_before_look` false for it: follow `supersedes` back through the declared contracts; it is true when a
+  contract on that path is not declared in these entries, or has a look with a truth digest standing before this
+  declare line. A contract without `supersedes` has `False`.
+- `results`: the `verdict` of every `result` line with this contract digest.
+- `reported` is true when `results` is not empty, or `looks_with_truth` is 0: a question nobody has looked at with truth
+  has nothing to report yet. A question that was looked at with truth and has no result line is the case this function
+  exists to show.
+
+`render_register` is Markdown for a person, and its exact sentences are not fixed. It holds: a first line
+`# Questions declared in this ledger`; the numbers of questions, of questions looked at with truth, and of questions
+with `reported` false, each in a sentence of its own; then a table with one row per question holding the contract id,
+the first twelve characters of its digest, the declare time, `looks`, `looks_with_truth`, the results joined by `, `
+(`none` when empty), and the words `changed after a look` and `not reported` where they apply. With no question it
+holds the first line and the sentence `No question is declared.` It ends with one newline, and the same entries give
+the same text.
+
+`anchor_statement` is what the owner hands to a timestamp service outside the project (an RFC 3161 service, or a
+public transparency log): `canonical_json(document)` and a newline, as bytes, where `document` is
+
+```python
+{"schema": ANCHOR_SCHEMA, "entries": <number of entries>, "head": <hash of the last entry, GENESIS when there is none>,
+ "ledger_sha256": <sha256_hex of the ledger's bytes: every entry's line() and a newline, in order>}
+```
+
+The statement holds no time and no name: the time is the service's to give. This package contacts no service, and
+does not read the service's reply: whoever relies on the reply checks it with the service's own tool. What it can do
+is say whether a ledger is the one a statement was made of.
+
+`check_anchor(entries, statement)` returns the check `ledger.anchor`, `PASS` or `FAIL` with a reason, never another
+status and no stamp. `FAIL` when the statement is not exactly `canonical_json` of a document with those four keys and
+a newline, when its schema is another, when `entries` in it is larger than the number of entries given, when the
+entry at that position does not have the hash `head` (`GENESIS` for 0), or when the SHA-256 of the first that many
+lines is not `ledger_sha256`. `PASS` otherwise: the ledger given begins with the ledger the statement was made of, so
+lines were added since and none was changed or removed. The reason of a `PASS` says how many lines were added.
+`statement` that is not `bytes` is refused with `LedgerError`.
+
+Tests (tag R7, and R1 for the register): a ledger made with the writers of ledger.py in a workspace; each field of
+`Question` on a ledger with a superseded question, a question changed after a look, a question looked at with truth and
+left without a result, and a look without truth; the statement of an empty ledger; `check_anchor` passes after lines
+are added and fails for an edited line, a removed line, a reordered pair, a statement with a key too many, and a
+statement of another ledger; the three commands.
 
 ## policy.py (licence, spend and weights; rule R11) **(v7)**
 
@@ -1543,3 +1636,10 @@ No ceiling moves.
 ## Changes in version 18
 
 Two faults of version 17, found by the builder. `tests/standard/scope.toml` did not list the fourth entry of `NOT_SHOWN`. And version 17 said that the reason of an exemption is printed in every report, while nothing carried it there: claims.py now puts it into `reasons`.
+
+## Changes in version 19
+
+Stage 6d, from a survey of how results of research agents are checked elsewhere: the module `audit.py` (the register
+of questions, the anchor statement and its check) and the commands `questions`, `anchor` and `check-anchor`. Ceilings
+moved, the total unchanged: `audit.py` 260 and `cli.py` 280 (was 250), paid for by `physics/` 400 (was 600),
+`__init__.py` 40 (was 100) and `workspace.py` 90 (was 120). SPEC: one sentence in R7 and items 14 and 15 of section 11.

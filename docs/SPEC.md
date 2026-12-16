@@ -84,7 +84,7 @@ A changed contract is a new contract with `supersedes` set.
 - **Requirement.** One append-only ledger file per workspace. Each line holds the hash of the line before it. Appends are locked. `evaluate` writes its `look` line before computing. A look names everything it was taken on: predictions, truth, run record, reruns and the licence list. A result names its look. A second try on other evidence stays in the ledger beside the first, and its claim is exploratory. The head hash is copied into every bundle. Clusters examined before this tool existed are entered with a `prior` line.
 - **Prevents.** Running a test many times and reporting the best one. In the earlier code, recording a look was optional.
 - **Tested by.** Removing, editing or reordering a line is detected. Two writers at once lose nothing. The same cluster under a second contract is recognised.
-- **Cannot catch.** Looks taken outside the tool and not declared. A ledger file deleted whole, unless a bundle already carries its head hash.
+- **Cannot catch.** Looks taken outside the tool and not declared. A ledger file deleted whole, unless a bundle already carries its head hash. **(v19)** A ledger written afresh after the fact, unless an anchor statement of it was given to an outside timestamp service before: the tool writes the statement and checks a ledger against it, and the timestamp itself is checked with the service's own tool.
 
 ### R8 Evidence can be recomputed
 - **Requirement.** One bundle format. `verify` checks every member against the manifest. `replay` recomputes cluster values, interval and verdict from the predictions and truth in the bundle, using the installed package, and compares them with the stored results. Tolerances are package constants. Every receipt states the level reached (section 9) and that a bundle shows consistency, not who made it.
@@ -249,6 +249,8 @@ A claim whose verdict comes from rows 1 to 3 of section 5 carries no effect, no 
 11. **(v17)** A replayed bundle proves the arithmetic: that the verdict follows from the predictions and the truth in it. It does not prove that the checks were honestly run. The producer runs the checks and the label test, supplies their results and keeps the ledger; a workspace restored from a copy forgets a look. Closing this needs a runner and a registry that the producer does not control, and those do not exist yet. Until they do, this project presents every result as exploratory, whatever stamp the claim carries.
 12. **(v17)** The interval treats clusters as independent replicates. Episodes that share one weather system, or fires of one season and region, are not independent, and the tool cannot test it. What makes the clusters independent is the owner's statement, not a result.
 13. **(v17)** A contract states the size of its family of comparisons, and the level is corrected for it. Nothing forces every member of the family to be reported: a reader has to ask for the others.
+14. **(v19)** The register of questions lists every question a ledger declares, with its looks and results, so that a question that was asked and not reported can be seen. It cannot list a question tried in another workspace, or outside the tool, before the one that was declared here.
+15. **(v19)** Predictions are taken as given. That they came from the stated weights is shown only by running the stated request again with those weights; the producer's adapter has to offer that, and somebody else has to do it.
 
 ## 12. Change control
 

@@ -7,7 +7,7 @@ total_ceiling = 8000
 # Line ceilings. A key ending in "/" is a folder and its ceiling is the folder total.
 # The ceilings together stay at or under total_ceiling.
 [ceilings]
-"__init__.py" = 100
+"__init__.py" = 40
 "contract.py" = 470
 "predictions.py" = 400
 "run.py" = 350
@@ -20,11 +20,12 @@ total_ceiling = 8000
 "claims.py" = 380
 "ledger.py" = 520
 "bundle.py" = 850
-"physics/" = 600
+"physics/" = 400
 "policy.py" = 200
 "netguard.py" = 400
-"workspace.py" = 120
-"cli.py" = 250
+"workspace.py" = 90
+"cli.py" = 280
+"audit.py" = 260
 "mcp.py" = 250
 "demo.py" = 200
 "scenarios.py" = 200
@@ -38,7 +39,7 @@ total_ceiling = 8000
 modules = [
   "__init__.py", "contract.py", "predictions.py", "stats.py", "claims.py",
   "run.py", "sources.py", "modelcards.py", "fit.py", "asof.py", "leakage.py", "physics/",
-  "workspace.py", "ledger.py", "bundle.py", "policy.py", "netguard.py", "steps.py", "report.py", "enrolment.py", "design.py", "cli.py", "mcp.py", "demo.py", "scenarios.py",
+  "workspace.py", "ledger.py", "bundle.py", "policy.py", "netguard.py", "steps.py", "report.py", "enrolment.py", "design.py", "cli.py", "mcp.py", "demo.py", "scenarios.py", "audit.py",
 ]
 
 # The complete public interface of each module, described in docs/API.md.
@@ -108,6 +109,7 @@ modules = [
 "cli.py" = ["build_parser", "open_session", "main"]
 "mcp.py" = ["TOOLS", "build_server", "main"]
 "demo.py" = ["DEMO_CASES", "DEMO_FILES", "write_demo"]
+"audit.py" = ["ANCHOR_SCHEMA", "Question", "register", "render_register", "anchor_statement", "check_anchor"]
 "scenarios.py" = ["SCENARIO_SCHEMA", "Expect", "Step", "Scenario", "Observed", "Run", "load_scenarios", "run_scenario"]
 "physics/__init__.py" = []
 "physics/_args.py" = []
@@ -152,6 +154,9 @@ RUN_SCHEMA = "honua.fire.run.v2"
 
 [constants."leakage.py"]
 CANARY_KINDS = ["mirror", "draw"]
+
+[constants."audit.py"]
+ANCHOR_SCHEMA = "honua.fire.anchor.v1"
 
 [constants."workspace.py"]
 LEDGER_NAME = "ledger.jsonl"
