@@ -1,7 +1,7 @@
-# honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b, 4c, 5a, 5c, 5d, 5e, 5b, 5g, 5h and 6
+# honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b, 4c, 5a, 5c, 5d, 5e, 5b, 5g, 5h, 6 and 6b
 
 Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build.
-Version 15. Text marked **(v15)** is new or changed since version 14; **(v14)** to **(v2)** mark what those versions brought. The last fourteen sections list every change.
+Version 16. Text marked **(v16)** is new or changed since version 15; **(v15)** to **(v2)** mark what those versions brought. The last fifteen sections list every change.
 
 It lists every public name of the modules built so far. Each module sets `__all__` to exactly the names listed for it.
 `tests/standard/test_api.py` checks this, and the values of the public constants. Everything else starts with an underscore.
@@ -195,7 +195,7 @@ def compare(contract: Contract, predictions: PredictionSet, truth: TruthSet) -> 
 - Orientation: the difference is baseline minus candidate for `rmse`, `mae` and `brier`, and candidate minus baseline for `auroc`.
 - `paired_t_interval(d, level)`: mean ± t(n − 1, 1 − (1 − level) / 2) × s / √n, with s the sample standard deviation (n − 1 in the divisor). Needs at least two finite values and a level strictly between 0 and 1. Equal values give a zero-width interval. **(v11)** stats.py does not change in this version; what a zero-width interval means for the verdict is decided in claims.py.
 - `percentile_bootstrap_interval`, exactly this algorithm: `rng = numpy.random.default_rng(seed)`; `index = rng.integers(0, n, size=(n_resamples, n))`; `means = d[index].mean(axis=1)`; `low, high = numpy.quantile(means, [(1 - level) / 2, 1 - (1 - level) / 2])`. Same refusals as the t-interval.
-- `sign_flip_p_value(d)`, two-sided. Let `S = sum(d)` and `tol = 1e-12 * max(1.0, abs(S))`. With at most `SIGN_FLIP_EXACT_MAX` values: the share of all 2^n sign choices whose absolute sum is at least `abs(S) - tol`, returned with `True`. With more: `rng = numpy.random.default_rng(SIGN_FLIP_SEED)`; `signs = rng.choice([-1.0, 1.0], size=(SIGN_FLIP_RESAMPLES, n))`; `count` of rows with `abs(signs @ d) >= abs(S) - tol`; the value is `(1 + count) / (1 + SIGN_FLIP_RESAMPLES)`, returned with `False`. Needs at least one finite value.
+- `sign_flip_p_value(d)`, two-sided. Let `S = sum(d)` and `tol = 1e-12 * abs(S)` **(v16: relative only, so that the value does not change when every difference is multiplied by one positive number)**. With at most `SIGN_FLIP_EXACT_MAX` values: the share of all 2^n sign choices whose absolute sum is at least `abs(S) - tol`, returned with `True`. With more: `rng = numpy.random.default_rng(SIGN_FLIP_SEED)`; `signs = rng.choice([-1.0, 1.0], size=(SIGN_FLIP_RESAMPLES, n))`; `count` of rows with `abs(signs @ d) >= abs(S) - tol`; the value is `(1 + count) / (1 + SIGN_FLIP_RESAMPLES)`, returned with `False`. Needs at least one finite value.
 - `compare` aligns the contract's two arms with the truth, computes the metric per cluster and arm, and fills a `Comparison`. A cluster is undefined when either arm's value is `None`. The worst cluster has the smallest difference; equal differences go to the smaller id. The leave-one-out pair is the lowest and highest mean obtained by removing one defined cluster at a time.
 - `compare` refuses when the unit or cluster namespaces differ from the contract's, when the `units` text differs from `contract.metric.units`, and when `cluster_digest` of the clusters in the data differs from `contract.split.scored_clusters_digest`. A contract fixes which clusters are scored; data with one cluster added or dropped is not that test.
 - **(v2)** `Comparison.synthetic` is `Aligned.synthetic`. The contract's own `synthetic` flag is applied by `build_claim`.
@@ -809,7 +809,7 @@ A problem at step 1 ends the check, and so does one at step 2. With no problem t
 **`replay_bundle`** does all of `verify_bundle`. With a problem there it returns that receipt. Otherwise it goes on, and the level stays `L1_INTACT` unless step 5 is reached without a problem:
 
 3. Members. The five JSON members other than the manifest are canonical JSON and validate as a `Contract`, a `RunRecord`, a list of `CheckResult`, a `Comparison` or `null`, and a `Claim`; the ledger member parses with `parse_ledger`; the Parquet members read with `read_predictions` and `read_truth`. The contract has the digest of the manifest. The predictions, the run record, the manifest and the claim name one run id. The ledger is not empty and ends at `ledger_head`. A truth that is present has the digest the manifest names. A problem here ends the replay, and `verdict` stays `None`: a bundle whose parts disagree shows no verdict. **(v7)** Without a problem `verdict` is that of `claims.json` from here on.
-4. Truth left out. When `truth_digest` is given and `truth.parquet` is absent, nothing can be recomputed: the receipt has no problem, level `L1_INTACT`, and a note that says so.
+4. Truth left out. When `truth_digest` is given and `truth.parquet` is absent, nothing can be recomputed. **(v16)** The stored claim must still be the one the ledger holds: the ledger member must hold a `result` line with the contract digest, the run id, the verdict and the `claim_digest` of the stored claim (take the first), and the look line it names must have the digest of the bundle's predictions, a `record_digest` equal to the digest of the bundle's run record, and a `truth_digest` equal to the manifest's. Either failing is a problem, worded and handled as in step 5. Only without a problem does the receipt have no problem, level `L1_INTACT`, the stored verdict, and the note that nothing was recomputed.
 5. Recomputing. **(v9)** The ledger member must hold a `result` line with the contract digest, the run id, the verdict and the `claim_digest` of the stored claim; take the first. The look line it names must have the digests of the bundle's predictions and truth, and a `record_digest` equal to the digest of the bundle's run record. Either failing is a problem and ends the replay at `L1_INTACT`: a bundle whose record is not the one evaluated does not reach level 2. Then `build_evidence` is called with the contract, predictions and truth of the bundle, the stored checks without `ledger.recorded`, the entries of the ledger member and that look. A refusal there is a problem. Its comparison and claim are compared with `results.json` and `claims.json`, and the claim's checks with `checks.json`: as JSON values, where two numbers of which one is not whole agree when `math.isclose(a, b, rel_tol=REPLAY_REL_TOL, abs_tol=REPLAY_ABS_TOL)`, and everything else agrees when equal and of the same kind. Each difference is a problem that names the member and the field.
 
 **(v7)** Stated after stage 4b, as built: `verify_bundle` asks for no order of the members; only stored and deflated members are read, a stored member whose two sizes differ is a problem, and so is an entry with the encrypted bit; whole numbers are compared exactly and a boolean never equals a number; with no truth at all `truth_included` is false and `truth_digest` is `None`; in predictions.py text in place of a `Path`, a text file object and an object that cannot be read or written raise `FormatError`, and so does a corrupt file, while a missing file or a folder raises `OSError`.
@@ -1074,7 +1074,8 @@ def check_numbers(text: str, claims: Sequence[Claim]) -> tuple[Finding, ...]
 1. **Dates are taken out.** Each match of
    `(?<![\w.])\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+\-]\d{2}:\d{2})?)?(?!\w)` is replaced by spaces. Steps 2 to 4 read the line as it stands after this.
 2. **A number** is a match of
-   `(?<![\w.])(?<![A-Za-z]-)[+\-−]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+\-]?\d+)?(?:\s?%|x)?(?!\w|\.\d)`.
+   `(?<![\w.])(?<![A-Za-z]-)[+\-−]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][+\-]?\d+)?(?:\s?%|x)?(?!\.\d)(?![A-Za-z]{0,3}[0-9_])(?![A-Za-z]{4})`.
+   **(v16)** A number may now begin with its decimal point (`.987`) and may be followed directly by up to three letters (`99ms`, `3km`): both were passed by unseen before. Longer runs of letters and digits, such as the start of a digest, are still no number.
    Its text, for everything below, is the match without white space and with `−` written as `-`. Whole numbers count: "39 fires" is a number.
 3. **Backed word for word.** A number is backed when its text is the text of a number found, by steps 1 and 2, in one of these fields of one of the claims: `question`, `wording`, `units`, `candidate`, `baseline`, `contract_id`, `study_id`, `run_id`, an entry of `reasons` or of `does_not_show`, the `reason` of a check, **(v10)** `worst_cluster`.
 4. **Not a result.** A number whose text is digits only is passed over when it numbers a list or a heading (before it on the line stands only white space, or white space, `#` signs and white space; after it comes `.` or `)` and then white space or the end of the line), and when the run of ASCII letters that ends right before the white space in front of it is one of `IGNORED_AFTER`, in any case. A number with a sign, a decimal point, a comma, an exponent, `%` or `x` is never passed over.
@@ -1175,7 +1176,7 @@ def vapour_pressure_deficit_hpa(temp_c: float, rh_pct: float) -> float
 Source: Alduchov and Eskridge 1996 (report DOE/ER/61011-T6, "Improved Magnus' form approximation of saturation vapor pressure"), Table II, the form they call AEKR, over water. **(v5)** The three docstrings cite Table II of that report and no equation number. `temp_c` and `dewpoint_c` from -40 to 50, the range for which the source states its error; `rh_pct` from 0 to 100.
 
 - `saturation_vapour_pressure_hpa`: `6.1094 * exp(17.625 * t / (243.04 + t))`.
-- `relative_humidity_pct`: 100 times the saturation pressure at the dewpoint over that at the air temperature. A dewpoint above the air temperature is refused. **(v5)** The message of a refused `dewpoint_c` names `dewpoint_c`.
+- `relative_humidity_pct`: 100 times the saturation pressure at the dewpoint over that at the air temperature, **(v16)** and exactly `100.0` when the dewpoint equals the air temperature, so that the result is always one `vapour_pressure_deficit_hpa` accepts. A dewpoint above the air temperature is refused. **(v5)** The message of a refused `dewpoint_c` names `dewpoint_c`.
 - `vapour_pressure_deficit_hpa`: the saturation pressure times `(1 - rh_pct / 100)`.
 
 ### physics/moisture.py
@@ -1510,3 +1511,17 @@ Data: the source card `data/source_cards/gridmet.yaml`.
 `studies/dfmc_hourly/`: three contract files of the standard; `build.py` and `README.md` to be built.
 
 demo.py: one sentence corrected to what stage 5h built.
+
+## Changes in version 16
+
+Stage 6b, corrections after an outside review. Four rules of this file were wrong or too weak; the code followed them.
+
+bundle.py: a bundle that leaves its truth out is still checked against its ledger (replay step 4). Before, its stored claim could be exchanged for another and the receipt showed the exchanged verdict without a problem.
+
+stats.py: the tolerance of `sign_flip_p_value` is relative only. Before, differences far smaller than one gave the value 1.
+
+report.py: the number pattern finds a number that begins with its decimal point and a number followed directly by up to three letters.
+
+physics: `relative_humidity_pct` returns exactly 100 at saturation.
+
+The package ships the empty marker file `py.typed` (listed in `scope.toml`).
