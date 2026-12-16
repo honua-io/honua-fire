@@ -1020,3 +1020,113 @@ def test_check_numbers_leading_dot_short_units_and_demo_reports(tmp_path: Path) 
         report(sess, "study.firebundle", "report.md")
         chk = check_report(sess, "report.md", ("study.firebundle",))
         assert chk.findings == ()
+
+
+def test_stage6c_report_prints_loo_and_sign_flip_and_passes_check_numbers(tmp_path: Path) -> None:
+    """R13: render_report prints LOO range and sign-flip p-value and passes check_numbers."""
+    # Exact sign-flip (n_clusters = 6 <= 20)
+    _, claim_exact, receipt_exact = _build_study_bundle(
+        tmp_path / "ws_exact", verdict_kind="superior"
+    )
+    assert claim_exact.leave_one_out_low is not None
+    assert claim_exact.leave_one_out_high is not None
+    assert claim_exact.sign_flip_p is not None
+    assert claim_exact.sign_flip_exact is True
+    text_exact = render_report(claim_exact, receipt_exact)
+    lo_exact = format_number(claim_exact.leave_one_out_low)
+    hi_exact = format_number(claim_exact.leave_one_out_high)
+    p_exact = f"{claim_exact.sign_flip_p:.4g}"
+    lines_exact = text_exact.split("\n")
+    assert any("left out" in line and lo_exact in line and hi_exact in line for line in lines_exact)
+    assert any(
+        "sign-flip" in line and "exact" in line and "Monte Carlo" not in line and p_exact in line
+        for line in lines_exact
+    )
+    assert check_numbers(text_exact, [claim_exact]) == ()
+
+    # Monte Carlo sign-flip (n_clusters = 21 > 20)
+    mc_clusters = [f"fire:mc{i:02d}" for i in range(21)]
+    _, claim_mc, receipt_mc = _build_study_bundle(
+        tmp_path / "ws_mc", verdict_kind="superior", clusters=mc_clusters
+    )
+    assert claim_mc.leave_one_out_low is not None
+    assert claim_mc.leave_one_out_high is not None
+    assert claim_mc.sign_flip_p is not None
+    assert claim_mc.sign_flip_exact is False
+    text_mc = render_report(claim_mc, receipt_mc)
+    lo_mc = format_number(claim_mc.leave_one_out_low)
+    hi_mc = format_number(claim_mc.leave_one_out_high)
+    p_mc = f"{claim_mc.sign_flip_p:.4g}"
+    lines_mc = text_mc.split("\n")
+    assert any("left out" in line and lo_mc in line and hi_mc in line for line in lines_mc)
+    assert any(
+        "sign-flip" in line and "Monte Carlo" in line and "exact" not in line and p_mc in line
+        for line in lines_mc
+    )
+    assert check_numbers(text_mc, [claim_mc]) == ()
+
+    # Refused verdicts carry None and omit the LOO and sign-flip sentences
+    for kind in ("invalid", "no_truth"):
+        _, claim_ref, receipt_ref = _build_study_bundle(tmp_path / f"ws_{kind}", verdict_kind=kind)
+        assert claim_ref.leave_one_out_low is None
+        assert claim_ref.leave_one_out_high is None
+        assert claim_ref.sign_flip_p is None
+        assert claim_ref.sign_flip_exact is None
+        text_ref = render_report(claim_ref, receipt_ref)
+        assert "left out" not in text_ref
+        assert "sign-flip" not in text_ref
+        assert check_numbers(text_ref, [claim_ref]) == ()
+
+
+def test_stage6c_check_numbers_backs_loo_and_sign_flip_to_printed_precision() -> None:
+    """R13: prose quoting LOO range or sign-flip p to precision is backed; off is a finding."""
+    claim = _make_sample_claim(
+        effect=2.5,
+        low=1.5,
+        high=3.5,
+        worst=-1.2,
+        bar=0.5,
+        alpha=0.05,
+        n_clusters=12,
+        wins=9,
+        losses=2,
+        ties=1,
+    ).model_copy(
+        update={
+            "leave_one_out_low": 0.184,
+            "leave_one_out_high": 0.637,
+            "sign_flip_p": 0.03125,
+            "sign_flip_exact": True,
+            "wording": "SUPERIOR: plain",
+            "reasons": ("plain",),
+            "does_not_show": ("plain",),
+        }
+    )
+    backed = (
+        "With each cluster left out, effect ranges from +0.184 to +0.637 (0.18 to 0.64).\n"
+        "The two-sided sign-flip p-value is 0.03125 (0.031, 3.125%)."
+    )
+    assert check_numbers(backed, [claim]) == ()
+
+    off = "Off leave-one-out range: +0.186 to +0.632.\nOff sign-flip values: 0.033 and 0.0314."
+    assert check_numbers(off, [claim]) == (
+        Finding(line=1, text="+0.186"),
+        Finding(line=1, text="+0.632"),
+        Finding(line=2, text="0.033"),
+        Finding(line=2, text="0.0314"),
+    )
+
+    # When the three fields are None (refused claim), none of those values are backed
+    refused_like = claim.model_copy(
+        update={
+            "leave_one_out_low": None,
+            "leave_one_out_high": None,
+            "sign_flip_p": None,
+            "sign_flip_exact": None,
+        }
+    )
+    assert check_numbers("LOO +0.184 to +0.637, p = 0.03125.", [refused_like]) == (
+        Finding(line=1, text="+0.184"),
+        Finding(line=1, text="+0.637"),
+        Finding(line=1, text="0.03125"),
+    )

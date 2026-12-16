@@ -422,6 +422,15 @@ def test_bundle_replay_and_report_on_reference_study(tmp_path: Path) -> None:
     rpt = steps.report(session, "study.firebundle", "report.md")
     assert rpt.written == ("report.md",)
     assert rpt.receipt is not None and rpt.receipt.problems == ()
+    assert rpt.claim is not None
+    assert rpt.claim.leave_one_out_low is not None
+    assert rpt.claim.leave_one_out_high is not None
+    assert rpt.claim.sign_flip_p is not None
+    assert rpt.claim.sign_flip_exact is True
+    report_text = (ws_dir / "report.md").read_text(encoding="utf-8")
+    assert "Imported historical result." in report_text
+    assert "left out" in report_text
+    assert "sign-flip" in report_text
 
     chk = steps.check_report(session, "report.md", ["study.firebundle"])
     assert chk.findings == ()

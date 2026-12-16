@@ -462,7 +462,7 @@ def test_public_constants_and_default_bootstrap_replay() -> None:
     assert SIGN_FLIP_SEED == 20261214
     assert BOOTSTRAP_RESAMPLES == 10_000
     assert BOOTSTRAP_SEED == 20261214
-    assert CLAIM_SCHEMA == "honua.fire.claim.v2"
+    assert CLAIM_SCHEMA == "honua.fire.claim.v3"
     assert REQUIRED_CHECKS == (
         "fit.model",
         "fit.licence",

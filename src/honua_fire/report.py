@@ -128,6 +128,13 @@ def render_report(claim: Claim, receipt: Receipt) -> str:
         summary.append(
             f"Worst cluster: {claim.worst_cluster} ({format_number(claim.worst_difference)})."
         )
+    if claim.leave_one_out_low is not None and claim.leave_one_out_high is not None:
+        lo = format_number(claim.leave_one_out_low)
+        hi = format_number(claim.leave_one_out_high)
+        summary.append(f"Effect with each cluster left out: [{lo}, {hi}].")
+    if claim.sign_flip_p is not None and claim.sign_flip_exact is not None:
+        kind = "exact" if claim.sign_flip_exact else "Monte Carlo"
+        summary.append(f"Two-sided sign-flip p-value ({kind}): {claim.sign_flip_p:.4g}.")
     if summary:
         lines.append("")
         lines.extend(summary)
@@ -212,6 +219,9 @@ def _claim_values(claims: Sequence[Claim]) -> tuple[float, ...]:
             claim.level,
             1.0 - claim.level,
             claim.worst_difference,
+            claim.leave_one_out_low,
+            claim.leave_one_out_high,
+            claim.sign_flip_p,
             claim.n_clusters,
             claim.min_clusters,
             claim.wins,

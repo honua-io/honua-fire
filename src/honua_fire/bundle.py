@@ -73,6 +73,8 @@ NOT_SHOWN = (
     "A bundle shows that its parts agree with each other. It does not show who made it.",
     "The checks other than ledger.recorded are taken as stored. They are not run again.",
     "The predictions were not produced again from the recorded inputs.",
+    "The checks, the label test and the ledger are the producer's own. "
+    "No one else ran them or holds a copy.",
 )
 
 _T = TypeVar("_T")

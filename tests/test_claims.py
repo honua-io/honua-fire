@@ -684,7 +684,7 @@ def test_stage5e_null_shape_in_claim_wording_does_not_show_and_v1_refused() -> N
         claim = build_claim(ctr, _all_pass(), comp, exp, run_id="run-shape")
         phrase = f"assumed shape of cluster differences: {shape.value}"
         assert claim.verdict == expected_verdict
-        assert claim.schema_version == "honua.fire.claim.v2"
+        assert claim.schema_version == "honua.fire.claim.v3"
         assert claim.null_shape == shape
         assert phrase in claim.wording
         assert any(
@@ -857,3 +857,84 @@ def test_stage5b_interval_width_tolerance_boundary_and_effect_scaling() -> None:
         )
         assert decide(ctr_dir, _all_pass(), within_scaled)[0] == Verdict.INSUFFICIENT_EVIDENCE
         assert decide(ctr_dir, _all_pass(), above_scaled)[0] == expected
+
+
+def test_stage6c_claim_carries_loo_and_sign_flip_on_result_and_none_when_refused() -> None:
+    """R6: claims with a result copy LOO and sign-flip from comparison; refused claims set None."""
+    exp = Exposure(declared_before_look=True)
+    deciding_cases = (
+        (Rule.DIRECTIONAL, 0.1, 0.2, 0.4, 0.3, 0.21, 0.39, 0.015625, True),
+        (Rule.DIRECTIONAL, 0.1, -0.4, -0.2, -0.3, -0.39, -0.21, 0.00012, False),
+        (Rule.EQUIVALENCE, 0.5, -0.1, 0.1, 0.0, -0.04, 0.05, 0.875, True),
+        (Rule.DIRECTIONAL, 0.1, -0.05, 0.2, 0.075, 0.02, 0.14, 0.25, False),
+    )
+    for rule, bar, low, high, eff, loo_lo, loo_hi, sf_p, sf_exact in deciding_cases:
+        ctr = _make_contract(rule=rule, bar=bar)
+        comp = _make_comparison(ctr, low=low, high=high, effect=eff).model_copy(
+            update={
+                "leave_one_out_low": loo_lo,
+                "leave_one_out_high": loo_hi,
+                "sign_flip_p": sf_p,
+                "sign_flip_exact": sf_exact,
+            }
+        )
+        claim = build_claim(ctr, _all_pass(), comp, exp, run_id="run-6c")
+        assert claim.schema_version == CLAIM_SCHEMA == "honua.fire.claim.v3"
+        assert claim.leave_one_out_low == comp.leave_one_out_low == loo_lo
+        assert claim.leave_one_out_high == comp.leave_one_out_high == loo_hi
+        assert claim.sign_flip_p == comp.sign_flip_p == sf_p
+        assert claim.sign_flip_exact is comp.sign_flip_exact is sf_exact
+        assert Claim.model_validate_json(claim.model_dump_json()) == claim
+
+    # All three refused verdict rows clear the four v17 fields to None
+    ctr_ref = _make_contract()
+    comp_valid = _make_comparison(ctr_ref)
+    claim_invalid = build_claim(
+        ctr_ref,
+        _all_pass(
+            **{
+                "fit.licence": CheckResult(
+                    check="fit.licence", status=CheckStatus.FAIL, reason="disallowed licence"
+                )
+            }
+        ),
+        comp_valid,
+        exp,
+        run_id="run-inv-6c",
+    )
+    claim_no_truth = build_claim(
+        ctr_ref, _all_pass(), None, exp, run_id="run-nt-6c", truth_available=False
+    )
+    claim_insuff = build_claim(
+        ctr_ref,
+        _all_pass(),
+        _make_comparison(ctr_ref, n_clusters=4),
+        exp,
+        run_id="run-ins-6c",
+    )
+    claim_zero_width = build_claim(
+        ctr_ref,
+        _all_pass(),
+        _make_comparison(ctr_ref, low=0.3, high=0.3, effect=0.3),
+        exp,
+        run_id="run-zw-6c",
+    )
+    for refused in (claim_invalid, claim_no_truth, claim_insuff, claim_zero_width):
+        assert refused.schema_version == "honua.fire.claim.v3"
+        assert refused.leave_one_out_low is None
+        assert refused.leave_one_out_high is None
+        assert refused.sign_flip_p is None
+        assert refused.sign_flip_exact is None
+
+    # Schema v2 claim JSON is refused both with and without the v17 fields
+    dumped_v2_with_fields = claim_invalid.model_dump(mode="json")
+    dumped_v2_with_fields["schema_version"] = "honua.fire.claim.v2"
+    with pytest.raises(ValueError):
+        Claim.model_validate(dumped_v2_with_fields)
+    dumped_v2_legacy = {
+        k: v
+        for k, v in dumped_v2_with_fields.items()
+        if k not in {"leave_one_out_low", "leave_one_out_high", "sign_flip_p", "sign_flip_exact"}
+    }
+    with pytest.raises(ValueError):
+        Claim.model_validate(dumped_v2_legacy)

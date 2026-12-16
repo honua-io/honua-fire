@@ -2051,3 +2051,80 @@ def test_replay_truth_omitted_detects_tampered_claim_record_and_look_digests(
         with pytest.raises(ValueError):
             steps.report(sess, rel_bundle, rel_md)
         assert not (ws_dir / rel_md).exists()
+
+
+def test_stage6c_not_shown_has_four_entries_on_every_receipt(tmp_path: Path) -> None:
+    """R8: NOT_SHOWN has four entries including the v17 text and every receipt carries them."""
+    expected_fourth = (
+        "The checks, the label test and the ledger are the producer's own. "
+        "No one else ran them or holds a copy."
+    )
+    assert len(NOT_SHOWN) == 4
+    assert NOT_SHOWN[3] == expected_fourth
+
+    fix_l2 = _build_fixture(tmp_path, subdir="ns_l2")
+    fix_l1 = _build_fixture(tmp_path, with_truth=True, include_truth=False, subdir="ns_l1")
+    not_a_zip = tmp_path / "corrupt.firebundle"
+    not_a_zip.write_bytes(b"not a zip archive")
+
+    base_members = _read_zip_members(fix_l2.bundle_path)
+    tampered = _write_rehashed_bundle(
+        base_members,
+        tmp_path / "ns_tampered.firebundle",
+        replacements={"run_record.json": b"not-json"},
+    )
+
+    receipts = (
+        verify_bundle(fix_l2.bundle_path),
+        replay_bundle(fix_l2.bundle_path),
+        verify_bundle(fix_l1.bundle_path),
+        replay_bundle(fix_l1.bundle_path),
+        verify_bundle(not_a_zip),
+        replay_bundle(not_a_zip),
+        verify_bundle(tampered),
+        replay_bundle(tampered),
+    )
+    for rcpt in receipts:
+        assert rcpt.does_not_show == NOT_SHOWN
+        assert len(rcpt.does_not_show) == 4
+        assert expected_fourth in rcpt.does_not_show
+
+
+def test_stage6c_bundle_with_claim_schema_v2_does_not_replay(tmp_path: Path) -> None:
+    """R8: a bundle holding a claim of schema honua.fire.claim.v2 does not replay."""
+    fix = _build_fixture(tmp_path, subdir="v2_replay_ws")
+    base_members = _read_zip_members(fix.bundle_path)
+    claim_doc = json.loads(base_members["claims.json"].decode("utf-8"))
+
+    # Case 1: authentic v2 payload (schema v2 and no v17 fields)
+    v2_legacy = {
+        k: v
+        for k, v in claim_doc.items()
+        if k not in {"leave_one_out_low", "leave_one_out_high", "sign_flip_p", "sign_flip_exact"}
+    }
+    v2_legacy["schema_version"] = "honua.fire.claim.v2"
+    bundle_legacy = _write_rehashed_bundle(
+        base_members,
+        tmp_path / "legacy_v2.firebundle",
+        replacements={"claims.json": _indep_json(v2_legacy).encode("utf-8")},
+    )
+    assert verify_bundle(bundle_legacy).level == Level.L1_INTACT
+    rcpt_legacy = replay_bundle(bundle_legacy)
+    assert rcpt_legacy.level == Level.L1_INTACT
+    assert rcpt_legacy.verdict is None
+    assert any("claims.json" in msg for msg in rcpt_legacy.problems)
+    assert rcpt_legacy.does_not_show == NOT_SHOWN
+
+    # Case 2: schema v2 even if the four fields are present
+    v2_with_fields = dict(claim_doc)
+    v2_with_fields["schema_version"] = "honua.fire.claim.v2"
+    bundle_v2_fields = _write_rehashed_bundle(
+        base_members,
+        tmp_path / "v2_with_fields.firebundle",
+        replacements={"claims.json": _indep_json(v2_with_fields).encode("utf-8")},
+    )
+    rcpt_fields = replay_bundle(bundle_v2_fields)
+    assert rcpt_fields.level == Level.L1_INTACT
+    assert rcpt_fields.verdict is None
+    assert any("claims.json" in msg for msg in rcpt_fields.problems)
+    assert rcpt_fields.does_not_show == NOT_SHOWN

@@ -26,7 +26,7 @@ __all__ = [
     "format_number",
 ]
 
-CLAIM_SCHEMA: Literal["honua.fire.claim.v2"] = "honua.fire.claim.v2"
+CLAIM_SCHEMA: Literal["honua.fire.claim.v3"] = "honua.fire.claim.v3"
 REQUIRED_CHECKS = (
     "fit.model",
     "fit.licence",
@@ -100,7 +100,7 @@ class Exposure(_StrictModel):
 
 
 class Claim(_StrictModel):
-    schema_version: Literal["honua.fire.claim.v2"]
+    schema_version: Literal["honua.fire.claim.v3"]
     contract_digest: str
     contract_id: str
     study_id: str
@@ -127,6 +127,10 @@ class Claim(_StrictModel):
     ties: int | None
     worst_cluster: str | None
     worst_difference: float | None
+    leave_one_out_low: float | None
+    leave_one_out_high: float | None
+    sign_flip_p: float | None
+    sign_flip_exact: bool | None
     undefined_clusters: tuple[str, ...]
     checks: tuple[CheckResult, ...]
     wording: str
@@ -179,20 +183,15 @@ def _gaps(contract: Contract, by_name: dict[str, CheckResult], comp: Comparison)
             gaps.append(f"Required check {name} is absent.")
         elif res.status == CheckStatus.NOT_RUN:
             gaps.append(f"Required check {name} was not run: {res.reason}")
-    if comp.n_clusters < contract.inference.min_clusters:
-        req = contract.inference.min_clusters
+    if comp.n_clusters < (req := contract.inference.min_clusters):
         gaps.append(f"Only {comp.n_clusters} defined clusters; minimum required is {req}.")
     n_undef = len(comp.undefined_clusters)
-    allowed = contract.inference.undefined_clusters_allowed
-    if n_undef > allowed:
+    if n_undef > (allowed := contract.inference.undefined_clusters_allowed):
         gaps.append(f"{n_undef} undefined clusters exceed allowed {allowed}.")
     if comp.interval is None or comp.effect is None:
         gaps.append("No deciding interval is available.")
     elif comp.interval.high - comp.interval.low <= 1e-9 * max(1.0, abs(comp.effect)):
-        gaps.append(
-            "Deciding interval has no width; every cluster gave the same difference up to "
-            "rounding, so the spread the interval rests on was not observed."
-        )
+        gaps.append("Deciding interval has no width; spread was not observed across clusters.")
     return gaps
 
 
@@ -248,11 +247,9 @@ def _stamps_and_reasons(
     if contract.exempt:
         exp.append(f"Contract exempts checks: {', '.join(item.check for item in contract.exempt)}.")
     stamps: list[Stamp] = [Stamp.EXPLORATORY if exp else Stamp.CONFIRMATORY]
+    is_syn = contract.synthetic or (comparison is not None and comparison.synthetic) or synthetic
     flags = (
-        (
-            contract.synthetic or (comparison is not None and comparison.synthetic) or synthetic,
-            Stamp.SYNTHETIC,
-        ),
+        (is_syn, Stamp.SYNTHETIC),
         (contract.timing.mode == TimingMode.HINDCAST, Stamp.HINDCAST),
         (any(item.stamp == Stamp.IN_SAMPLE for item in checks), Stamp.IN_SAMPLE),
         (any(item.check == "split.label_canary" for item in contract.exempt), Stamp.NO_LEAK_TEST),
@@ -330,7 +327,8 @@ def build_claim(
     undefined = comparison.undefined_clusters if comparison is not None else ()
     if verdict.value in _REFUSED:
         quoted: tuple[float, float, float, int] | None = None
-        effect = low = high = worst_diff = wins = losses = ties = worst_cluster = None
+        effect = low = high = worst_diff = loo_low = loo_high = sf_p = None
+        wins = losses = ties = worst_cluster = sf_exact = None
     else:
         assert comparison is not None and comparison.interval is not None
         assert comparison.effect is not None
@@ -338,6 +336,8 @@ def build_claim(
         quoted = (effect, low, high, comparison.n_clusters)
         wins, losses, ties = comparison.wins, comparison.losses, comparison.ties
         worst_cluster, worst_diff = comparison.worst_cluster, comparison.worst_difference
+        loo_low, loo_high = comparison.leave_one_out_low, comparison.leave_one_out_high
+        sf_p, sf_exact = comparison.sign_flip_p, comparison.sign_flip_exact
     wording = _render_wording(verdict, stamps, reasons, contract, digest, run_id, quoted)
     return Claim(
         schema_version=CLAIM_SCHEMA,
@@ -367,6 +367,10 @@ def build_claim(
         ties=ties,
         worst_cluster=worst_cluster,
         worst_difference=worst_diff,
+        leave_one_out_low=loo_low,
+        leave_one_out_high=loo_high,
+        sign_flip_p=sf_p,
+        sign_flip_exact=sf_exact,
         undefined_clusters=undefined,
         checks=tuple(checks),
         wording=wording,
