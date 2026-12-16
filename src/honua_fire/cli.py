@@ -11,6 +11,7 @@ from pathlib import Path
 
 from honua_fire import steps
 from honua_fire.contract import canonical_json
+from honua_fire.demo import write_demo
 from honua_fire.policy import Policy, default_policy, load_policy
 from honua_fire.workspace import Workspace, open_workspace
 
@@ -77,6 +78,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_check_report = subparsers.add_parser("check-report", allow_abbrev=False)
     p_check_report.add_argument("text", metavar="TEXT")
     p_check_report.add_argument("bundles", nargs="*", metavar="BUNDLE")
+
+    p_demo = subparsers.add_parser("demo", allow_abbrev=False)
+    p_demo.add_argument("case", metavar="CASE")
 
     return parser
 
@@ -210,10 +214,17 @@ def main(
     args = build_parser().parse_args(None if argv is None else list(argv))
     try:
         session = open_session(args.workspace, args.policy)
-        outcome = _dispatch(session, args, clock)
+        if args.command == "demo":
+            written = write_demo(session.workspace, args.case)
+            payload: dict[str, object] = {"step": "demo", "written": list(written)}
+            code = 0
+        else:
+            outcome = _dispatch(session, args, clock)
+            payload = outcome.model_dump(mode="json")
+            code = _exit_code(outcome)
     except (ValueError, OSError) as exc:
         err = {"error": type(exc).__name__, "message": str(exc)}
         sys.stderr.write(f"{canonical_json(err)}\n")
         return 1
-    sys.stdout.write(f"{canonical_json(outcome.model_dump(mode='json'))}\n")
-    return _exit_code(outcome)
+    sys.stdout.write(f"{canonical_json(payload)}\n")
+    return code

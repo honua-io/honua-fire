@@ -1,20 +1,27 @@
 # honua-fire
 
 `honua-fire` decides what claims an AI agent doing fire-science research may make about a model.
-It does not improve models; it makes a claim trustworthy, or refuses to make one.
+It does not make a model better; it makes a claim about a model trustworthy, or refuses to make one.
 
-This repository is being rebuilt stage by stage; stages 2 to 5b and 5g exist so far.
+## Quickstart
 
-Command line and MCP server (optional extra `honua-fire[mcp]`):
+Run the six steps on the bundled synthetic study from an empty directory (or pass `--workspace DIR` before each command):
 
 ```bash
-honua-fire [--workspace DIR] [--policy FILE] COMMAND ...
-# declare CONTRACT | check-fit CONTRACT PLAN
-# check-run CONTRACT RECORD PREDICTIONS --enrolment FILE | canary RECORD TRUTH OUT
-# evaluate CONTRACT RECORD PREDICTIONS --enrolment FILE [--truth FILE] [--rerun R P]...
-# bundle CONTRACT RECORD PREDICTIONS --enrolment FILE [--truth FILE] [--rerun R P]... --out FILE [--without-truth]
-# replay BUNDLE | report BUNDLE OUT | check-report TEXT [BUNDLE]...
-honua-fire-mcp [--workspace DIR] [--policy FILE]
+honua-fire demo clean
+honua-fire declare contract.json
+honua-fire check-fit contract.json plan.json
+honua-fire check-run contract.json record.json predictions.parquet --enrolment enrolment.parquet
+honua-fire evaluate contract.json record.json predictions.parquet --enrolment enrolment.parquet --truth truth.parquet --rerun rerun_control.json rerun_control.parquet --rerun rerun_mirror.json rerun_mirror.parquet --rerun rerun_draw.json rerun_draw.parquet
+honua-fire bundle contract.json record.json predictions.parquet --enrolment enrolment.parquet --truth truth.parquet --rerun rerun_control.json rerun_control.parquet --rerun rerun_mirror.json rerun_mirror.parquet --rerun rerun_draw.json rerun_draw.parquet --out study.firebundle
+honua-fire replay study.firebundle
+honua-fire report study.firebundle report.md
+honua-fire check-report report.md study.firebundle
 ```
 
-Offline checks (with `UV_OFFLINE=1`): `uv sync --extra dev && uv run pytest -q && uv run ruff check src tests && uv run mypy`
+## References
+
+- MCP server (optional extra `honua-fire[mcp]`): `honua-fire-mcp [--workspace DIR] [--policy FILE]`
+- Agent skill: `skills/honua-fire-study/SKILL.md`
+- Specification: `docs/SPEC.md`
+- Offline checks (with `UV_OFFLINE=1`): `uv sync --extra dev && uv run pytest -q && uv run ruff check src tests && uv run mypy`

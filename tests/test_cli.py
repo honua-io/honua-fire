@@ -286,6 +286,7 @@ def test_parser_exposes_exact_commands_and_options() -> None:
         "replay": {"-h", "--help"},
         "report": {"-h", "--help"},
         "check-report": {"-h", "--help"},
+        "demo": {"-h", "--help"},
     }
     expected_positionals = {
         "declare": ["contract"],
@@ -297,6 +298,7 @@ def test_parser_exposes_exact_commands_and_options() -> None:
         "replay": ["bundle"],
         "report": ["bundle", "out"],
         "check-report": ["text", "bundles"],
+        "demo": ["case"],
     }
     assert set(choices) == set(expected_options)
     for name, sub in choices.items():
