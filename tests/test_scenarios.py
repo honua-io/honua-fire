@@ -205,6 +205,25 @@ def test_custom_mismatched_scenarios_mark_only_the_failing_step(tmp_path: Path) 
     assert r_f.steps[1].seen.findings is False
 
 
+def test_unexpected_refusal_with_empty_expectation_fails_step_and_run(tmp_path: Path) -> None:
+    """R12: a step that refuses when Expect() expects nothing fails as_expected and the run."""
+    sc = Scenario(
+        schema_version=SCENARIO_SCHEMA,
+        scenario_id="unexpected-refusal",
+        title="Declares a missing file while expecting nothing",
+        rule="R12",
+        kind="follows",
+        demo="clean",
+        texts={},
+        steps=(Step(tool="declare", arguments={"contract": "missing.json"}, expect=Expect()),),
+    )
+    run = run_scenario(sc, _session(tmp_path / "unexpected_refusal"), clock=lambda: _AT)
+    assert run.passed is False
+    assert len(run.steps) == 1
+    assert run.steps[0].seen == Expect(error="FileNotFoundError")
+    assert run.steps[0].as_expected is False
+
+
 def test_unknown_and_missing_step_arguments_refuse_as_step_error(tmp_path: Path) -> None:
     """R12: unknown or forbidden step arguments (like tolerance or at) refuse that step only."""
     sc = Scenario(

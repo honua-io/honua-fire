@@ -40,9 +40,10 @@ packages = ["src/honua_fire"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-m 'not slow'"
+addopts = "-m 'not slow and not archive'"
 markers = [
     "slow: long-running statistical calibration checks",
+    "archive: reference study tests requiring FIRE_ARCHIVE",
 ]
 
 [tool.ruff]
