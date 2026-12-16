@@ -324,6 +324,7 @@ def _read_bounded_member(
         RuntimeError,
         NotImplementedError,
         OSError,
+        ValueError,
     ) as exc:
         return None, f"{info.filename}: failed to read member: {exc}"
     if len(data) != stated:

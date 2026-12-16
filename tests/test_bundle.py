@@ -1935,3 +1935,41 @@ def test_unknown_zip_version_needed_returns_problem_receipt_without_raising(tmp_
         assert rcpt.ledger_head is None
         assert rcpt.verdict is None
         assert rcpt.does_not_show == NOT_SHOWN
+
+
+def test_single_byte_flips_in_zip_headers_never_raise(tmp_path: Path) -> None:
+    """R8: flipping bytes in the central directory, EOCD, or header never raises."""
+    fix = _build_fixture(tmp_path, subdir="byte_flip_sweep")
+    raw = fix.bundle_path.read_bytes()
+    sound_verify = verify_bundle(fix.bundle_path)
+    sound_replay = replay_bundle(fix.bundle_path)
+    assert sound_verify.level == Level.L1_INTACT
+    assert sound_verify.problems == ()
+    assert sound_replay.level == Level.L2_RECOMPUTED
+    assert sound_replay.problems == ()
+
+    eocd_pos = raw.rfind(b"PK\x05\x06")
+    assert eocd_pos != -1
+    cd_size, cd_offset, comment_len = struct.unpack_from("<IIH", raw, eocd_pos + 12)
+    assert eocd_pos + 22 + comment_len == len(raw)
+    assert raw[cd_offset : cd_offset + 4] == b"PK\x01\x02"
+
+    positions = sorted(
+        set(range(min(64, len(raw))))
+        | set(range(cd_offset, cd_offset + cd_size))
+        | set(range(eocd_pos, len(raw)))
+    )
+    mut_path = tmp_path / "flipped.firebundle"
+    problem_count = 0
+    for pos in positions:
+        mutated = bytearray(raw)
+        mutated[pos] ^= 0xFF
+        mut_path.write_bytes(mutated)
+        for rcpt in (verify_bundle(mut_path), replay_bundle(mut_path)):
+            if rcpt.problems:
+                problem_count += 1
+            else:
+                assert rcpt.contract_digest == sound_verify.contract_digest
+                assert rcpt.run_id == sound_verify.run_id
+                assert rcpt.ledger_head == sound_verify.ledger_head
+    assert problem_count > 0
