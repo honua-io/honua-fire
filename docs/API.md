@@ -1,7 +1,7 @@
-# honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b, 4c, 5a, 5c, 5d, 5e, 5b, 5g, 5h, 6 and 6b
+# honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b, 4c, 5a, 5c, 5d, 5e, 5b, 5g, 5h, 6, 6b and 6c
 
 Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build.
-Version 16. Text marked **(v16)** is new or changed since version 15; **(v15)** to **(v2)** mark what those versions brought. The last fifteen sections list every change.
+Version 18. Text marked **(v18)** or **(v17)** is new or changed since version 16; **(v16)** to **(v2)** mark what those versions brought. The last sections list every change.
 
 It lists every public name of the modules built so far. Each module sets `__all__` to exactly the names listed for it.
 `tests/standard/test_api.py` checks this, and the values of the public constants. Everything else starts with an underscore.
@@ -255,7 +255,7 @@ A claim whose verdict comes from steps 1 to 3 has no result to quote: its `effec
 
 Stamps, in this order:
 
-1. `CONFIRMATORY` when the contract's status is `confirmatory`, `exposure.declared_before_look` is true, `exposure.clusters_seen_before` is empty and the contract has no exemption. Otherwise `EXPLORATORY`, and each failing condition is added to `reasons`.
+1. `CONFIRMATORY` when the contract's status is `confirmatory`, `exposure.declared_before_look` is true, `exposure.clusters_seen_before` is empty and the contract has no exemption. Otherwise `EXPLORATORY`, and each failing condition is added to `reasons`. **(v18)** The reason that names the exempted checks holds, for each one, the check's name and the exemption's `reason`, unchanged: so the owner's reason for an exemption is in the claim and in every report of it.
 2. `SYNTHETIC` when the contract or the comparison is marked synthetic, **(v9)** or `synthetic` is true: a forecast made from synthetic predictions is stamped before any truth exists. `synthetic` must be a boolean.
 3. `HINDCAST` when the timing mode is `hindcast`.
 4. `IN_SAMPLE` when a check carries that stamp.
@@ -1539,3 +1539,7 @@ report.py: the report prints the three numbers; they are values of a claim for `
 bundle.py: `NOT_SHOWN` has a fourth entry. A bundle written before this version holds a claim of schema v2 and does not replay: write it again.
 The reference study: the reason of the exemption in the three contracts says that the result is imported; the README says so too.
 No ceiling moves.
+
+## Changes in version 18
+
+Two faults of version 17, found by the builder. `tests/standard/scope.toml` did not list the fourth entry of `NOT_SHOWN`. And version 17 said that the reason of an exemption is printed in every report, while nothing carried it there: claims.py now puts it into `reasons`.
