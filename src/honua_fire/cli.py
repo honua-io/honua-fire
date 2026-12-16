@@ -1,0 +1,214 @@
+"""Command-line shell over the nine workflow functions of steps.py (rule R12)."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+
+from honua_fire import steps
+from honua_fire.contract import canonical_json
+from honua_fire.policy import Policy, default_policy, load_policy
+from honua_fire.workspace import Workspace, open_workspace
+
+__all__ = ["build_parser", "main"]
+
+
+def _add_run_positionals(sub: argparse.ArgumentParser) -> None:
+    sub.add_argument("contract", metavar="CONTRACT")
+    sub.add_argument("record", metavar="RECORD")
+    sub.add_argument("predictions", metavar="PREDICTIONS")
+    sub.add_argument("--enrolment", required=True, metavar="FILE")
+
+
+def _add_eval_options(sub: argparse.ArgumentParser) -> None:
+    sub.add_argument("--truth", default=None, metavar="FILE")
+    sub.add_argument(
+        "--rerun",
+        nargs=2,
+        action="append",
+        default=[],
+        metavar=("RECORD", "PREDICTIONS"),
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the argument parser for the honua-fire command line."""
+    parser = argparse.ArgumentParser(prog="honua-fire", allow_abbrev=False)
+    parser.add_argument("--workspace", default=".", metavar="DIR")
+    parser.add_argument("--policy", default=None, metavar="FILE")
+    subparsers = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    p_declare = subparsers.add_parser("declare", allow_abbrev=False)
+    p_declare.add_argument("contract", metavar="CONTRACT")
+
+    p_check_fit = subparsers.add_parser("check-fit", allow_abbrev=False)
+    p_check_fit.add_argument("contract", metavar="CONTRACT")
+    p_check_fit.add_argument("plan", metavar="PLAN")
+
+    p_check_run = subparsers.add_parser("check-run", allow_abbrev=False)
+    _add_run_positionals(p_check_run)
+
+    p_canary = subparsers.add_parser("canary", allow_abbrev=False)
+    p_canary.add_argument("record", metavar="RECORD")
+    p_canary.add_argument("truth", metavar="TRUTH")
+    p_canary.add_argument("out", metavar="OUT")
+
+    p_evaluate = subparsers.add_parser("evaluate", allow_abbrev=False)
+    _add_run_positionals(p_evaluate)
+    _add_eval_options(p_evaluate)
+
+    p_bundle = subparsers.add_parser("bundle", allow_abbrev=False)
+    _add_run_positionals(p_bundle)
+    _add_eval_options(p_bundle)
+    p_bundle.add_argument("--out", required=True, metavar="FILE")
+    p_bundle.add_argument("--without-truth", action="store_true", default=False)
+
+    p_replay = subparsers.add_parser("replay", allow_abbrev=False)
+    p_replay.add_argument("bundle", metavar="BUNDLE")
+
+    p_report = subparsers.add_parser("report", allow_abbrev=False)
+    p_report.add_argument("bundle", metavar="BUNDLE")
+    p_report.add_argument("out", metavar="OUT")
+
+    p_check_report = subparsers.add_parser("check-report", allow_abbrev=False)
+    p_check_report.add_argument("text", metavar="TEXT")
+    p_check_report.add_argument("bundles", nargs="*", metavar="BUNDLE")
+
+    return parser
+
+
+def _policy_inside_workspace(policy_path: Path, workspace: Workspace) -> bool:
+    root = workspace.root
+    resolved = Path(os.path.realpath(policy_path, strict=False))
+    if resolved.is_relative_to(root):
+        return True
+    parent_resolved = Path(os.path.realpath(policy_path.parent, strict=False))
+    if policy_path.name and (parent_resolved / policy_path.name).is_relative_to(root):
+        return True
+    cur = (
+        Path(policy_path.anchor)
+        if policy_path.is_absolute()
+        else Path(os.path.realpath(".", strict=False))
+    )
+    parts = policy_path.parts[1:] if policy_path.is_absolute() else policy_path.parts
+    for part in parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cur = cur.parent
+            continue
+        nxt = cur / part
+        if nxt.is_symlink() and nxt.is_relative_to(root):
+            return True
+        cur = Path(os.path.realpath(nxt, strict=False)) if nxt.is_symlink() else nxt
+    return False
+
+
+def _load_session_policy(policy_arg: str | None, workspace: Workspace) -> Policy:
+    if policy_arg is None:
+        return default_policy()
+    if not policy_arg.strip():
+        raise ValueError("policy path must not be empty")
+    policy_path = Path(policy_arg)
+    if _policy_inside_workspace(policy_path, workspace):
+        raise ValueError(f"policy file must lie outside workspace: {policy_arg!r}")
+    return load_policy(policy_path)
+
+
+def _open_session(workspace_arg: str, policy_arg: str | None) -> steps.Session:
+    if not workspace_arg.strip():
+        raise ValueError("workspace path must not be empty")
+    workspace = open_workspace(Path(workspace_arg))
+    policy = _load_session_policy(policy_arg, workspace)
+    return steps.Session(workspace=workspace, policy=policy)
+
+
+def _now(clock: Callable[[], datetime] | None) -> datetime:
+    if clock is None:
+        return datetime.now(UTC)
+    return clock()
+
+
+def _reruns_arg(raw: list[list[str]]) -> tuple[tuple[str, str], ...]:
+    return tuple((rec, pred) for rec, pred in raw)
+
+
+def _dispatch(
+    session: steps.Session,
+    args: argparse.Namespace,
+    clock: Callable[[], datetime] | None,
+) -> steps.Outcome:
+    cmd: str = args.command
+    if cmd == "declare":
+        return steps.declare(session, args.contract, at=_now(clock))
+    if cmd == "check-fit":
+        return steps.check_fit(session, args.contract, args.plan)
+    if cmd == "check-run":
+        return steps.check_run(
+            session, args.contract, args.record, args.predictions, enrolment=args.enrolment
+        )
+    if cmd == "canary":
+        return steps.canary(session, args.record, args.truth, args.out)
+    if cmd == "evaluate":
+        return steps.evaluate(
+            session,
+            args.contract,
+            args.record,
+            args.predictions,
+            enrolment=args.enrolment,
+            truth=args.truth,
+            reruns=_reruns_arg(args.rerun),
+            at=_now(clock),
+        )
+    if cmd == "bundle":
+        return steps.bundle(
+            session,
+            args.contract,
+            args.record,
+            args.predictions,
+            enrolment=args.enrolment,
+            truth=args.truth,
+            reruns=_reruns_arg(args.rerun),
+            out=args.out,
+            include_truth=not args.without_truth,
+        )
+    if cmd == "replay":
+        return steps.replay(session, args.bundle)
+    if cmd == "report":
+        return steps.report(session, args.bundle, args.out)
+    if cmd == "check-report":
+        return steps.check_report(session, args.text, tuple(args.bundles))
+    raise ValueError(f"unknown command: {cmd!r}")
+
+
+def _exit_code(outcome: steps.Outcome) -> int:
+    has_fail = any(check.status.value == "FAIL" for check in outcome.checks)
+    has_problems = outcome.receipt is not None and bool(outcome.receipt.problems)
+    has_findings = bool(outcome.findings)
+    return 3 if (has_fail or has_problems or has_findings) else 0
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    clock: Callable[[], datetime] | None = None,
+) -> int:
+    """Run one honua-fire workflow command, writing JSON to stdout or stderr."""
+    if argv is not None and (isinstance(argv, str | bytes) or not isinstance(argv, Sequence)):
+        raise ValueError("argv must be a sequence of strings or None")
+    if clock is not None and not callable(clock):
+        raise ValueError("clock must be callable or None")
+    args = build_parser().parse_args(None if argv is None else list(argv))
+    try:
+        session = _open_session(args.workspace, args.policy)
+        outcome = _dispatch(session, args, clock)
+    except (ValueError, OSError) as exc:
+        err = {"error": type(exc).__name__, "message": str(exc)}
+        sys.stderr.write(f"{canonical_json(err)}\n")
+        return 1
+    sys.stdout.write(f"{canonical_json(outcome.model_dump(mode='json'))}\n")
+    return _exit_code(outcome)

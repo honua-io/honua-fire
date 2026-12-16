@@ -186,12 +186,12 @@ def _gaps(contract: Contract, by_name: dict[str, CheckResult], comp: Comparison)
     allowed = contract.inference.undefined_clusters_allowed
     if n_undef > allowed:
         gaps.append(f"{n_undef} undefined clusters exceed allowed {allowed}.")
-    if comp.interval is None:
+    if comp.interval is None or comp.effect is None:
         gaps.append("No deciding interval is available.")
-    elif comp.interval.low == comp.interval.high:
+    elif comp.interval.high - comp.interval.low <= 1e-9 * max(1.0, abs(comp.effect)):
         gaps.append(
-            "Deciding interval has zero width; every cluster gave the same difference, "
-            "so the spread the interval rests on was not observed."
+            "Deciding interval has no width; every cluster gave the same difference up to "
+            "rounding, so the spread the interval rests on was not observed."
         )
     return gaps
 

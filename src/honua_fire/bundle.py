@@ -336,7 +336,7 @@ def _read_bounded_member(
 def _read_zip_members(raw: bytes) -> tuple[dict[str, bytes] | None, list[str]]:
     try:
         zf = zipfile.ZipFile(io.BytesIO(raw), mode="r")
-    except (zipfile.BadZipFile, OSError, ValueError, EOFError) as exc:
+    except (zipfile.BadZipFile, OSError, ValueError, EOFError, NotImplementedError) as exc:
         return None, [f"bundle is not a valid zip archive: {exc}"]
     with zf:
         infos = zf.infolist()
