@@ -1,7 +1,7 @@
 # honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b, 4c, 5a, 5c, 5d, 5e, 5b, 5g, 5h, 6, 6b, 6c and 6d
 
 Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build.
-Version 19. Text marked **(v19)** is new since version 18, **(v18)** or **(v17)** since version 16; **(v16)** to **(v2)** mark what those versions brought. The last sections list every change.
+Version 20. Text marked **(v20)** is new since version 19, **(v19)** since version 18, **(v18)** or **(v17)** since version 16; **(v16)** to **(v2)** mark what those versions brought. The last sections list every change.
 
 It lists every public name of the modules built so far. Each module sets `__all__` to exactly the names listed for it.
 `tests/standard/test_api.py` checks this, and the values of the public constants. Everything else starts with an underscore.
@@ -956,10 +956,12 @@ with `read_ledger` and never add a line.
 - `anchor OUT` writes `anchor_statement(entries)` to `workspace.resolve(OUT)`, prints
   `canonical_json({"step": "anchor", "written": [OUT], "sha256": <sha256 of the statement's bytes>})` and returns 0.
 - `check-anchor STATEMENT` reads the file `workspace.resolve(STATEMENT)`, prints
-  `canonical_json({"step": "check-anchor", "check": <the CheckResult as model_dump(mode="json")>})`, and returns 0 for
+  `canonical_json({"step": "check-anchor", "check": <the AnchorCheck as model_dump(mode="json")>})`, and returns 0 for
   `PASS` and 3 for `FAIL`.
 
-A refusal is reported like any other. The MCP server has no such tools in this version.
+A refusal is reported like any other. The MCP server has no such tools in this version. **(v20)** `OUT` may name a
+file that exists, which is then replaced; `OUT` that names the ledger of the workspace is refused with `ValueError`.
+`questions` prints no `written` key.
 
 ## mcp.py (the same nine steps as MCP tools; rule R12) **(v13)**
 
@@ -1126,7 +1128,9 @@ class Question(BaseModel):
 def register(entries: Sequence[Entry]) -> tuple[Question, ...]
 def render_register(entries: Sequence[Entry]) -> str
 def anchor_statement(entries: Sequence[Entry]) -> bytes
-def check_anchor(entries: Sequence[Entry], statement: bytes) -> CheckResult
+class AnchorCheck(BaseModel):   check: Literal["ledger.anchor"]; status: CheckStatus; reason: str      # (v20) frozen, no other field
+
+def check_anchor(entries: Sequence[Entry], statement: bytes) -> AnchorCheck      # (v20)
 ```
 
 Each function refuses `entries` that is not a list or tuple of `Entry` (`LedgerError`). The entries are those
@@ -1167,8 +1171,10 @@ The statement holds no time and no name: the time is the service's to give. This
 does not read the service's reply: whoever relies on the reply checks it with the service's own tool. What it can do
 is say whether a ledger is the one a statement was made of.
 
-`check_anchor(entries, statement)` returns the check `ledger.anchor`, `PASS` or `FAIL` with a reason, never another
-status and no stamp. `FAIL` when the statement is not exactly `canonical_json` of a document with those four keys and
+`check_anchor(entries, statement)` returns an `AnchorCheck`, `PASS` or `FAIL` with a reason, never another status.
+**(v20)** Version 19 asked for a `CheckResult`, which cannot carry this name: a `CheckResult` is one of the checks of a
+claim, and this is not one. `AnchorCheck` is built by validation like every other model here (no `model_construct`),
+and a status other than `PASS` or `FAIL` is refused. `FAIL` when the statement is not exactly `canonical_json` of a document with those four keys and
 a newline, when its schema is another, when `entries` in it is larger than the number of entries given, when the
 entry at that position does not have the hash `head` (`GENESIS` for 0), or when the SHA-256 of the first that many
 lines is not `ledger_sha256`. `PASS` otherwise: the ledger given begins with the ledger the statement was made of, so
@@ -1643,3 +1649,8 @@ Stage 6d, from a survey of how results of research agents are checked elsewhere:
 of questions, the anchor statement and its check) and the commands `questions`, `anchor` and `check-anchor`. Ceilings
 moved, the total unchanged: `audit.py` 260 and `cli.py` 280 (was 250), paid for by `physics/` 400 (was 600),
 `__init__.py` 40 (was 100) and `workspace.py` 90 (was 120). SPEC: one sentence in R7 and items 14 and 15 of section 11.
+
+## Changes in version 20
+
+Stage 6d, fix 1: `check_anchor` returns the new `AnchorCheck` (a `CheckResult` cannot carry the name `ledger.anchor`);
+`OUT` of `questions` and `anchor` may be replaced and may not be the ledger.
