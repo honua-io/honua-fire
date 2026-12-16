@@ -547,3 +547,21 @@ def test_humidity_dewpoint_refusal_names_dewpoint_and_docstrings_cite_table_ii()
         doc = fn.__doc__ or ""
         assert "Alduchov" in doc and "Table II" in doc
         assert "eq " not in doc.lower() and "equation" not in doc.lower()
+
+
+def test_relative_humidity_exact_100_at_saturation_and_vpd_accepts() -> None:
+    """R10: relative_humidity_pct returns exact 100.0 at saturation and VPD accepts it."""
+    for temp in (-40.0, -40, -15.3, 0.0, 0, 18.7, 25.0, 50.0, 50):
+        rh = relative_humidity_pct(temp, temp)
+        assert type(rh) is float
+        assert rh == 100.0
+        vpd = vapour_pressure_deficit_hpa(temp, rh)
+        assert type(vpd) is float
+        assert vpd == 0.0
+
+    for temp in (-40.0, -25.0, 0.0, 20.0, 50.0):
+        td_below = math.nextafter(temp, -math.inf)
+        if td_below >= -40.0:
+            rh_sub = relative_humidity_pct(temp, td_below)
+            assert rh_sub <= 100.0
+            assert vapour_pressure_deficit_hpa(temp, rh_sub) >= 0.0

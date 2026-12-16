@@ -214,11 +214,10 @@ def test_sign_flip_exact_enumeration_speed_and_monte_carlo() -> None:
         p, exact = sign_flip_p_value(sample)
         assert exact is True
         obs = abs(sum(sample))
-        tol = 1e-12 * max(1.0, obs)
         hits = sum(
             1
             for signs in itertools.product((-1.0, 1.0), repeat=len(sample))
-            if abs(sum(s * v for s, v in zip(signs, sample, strict=True))) >= obs - tol
+            if abs(sum(s * v for s, v in zip(signs, sample, strict=True))) >= obs
         )
         assert p == pytest.approx(hits / (2 ** len(sample)), abs=1e-15)
 
@@ -242,7 +241,7 @@ def test_sign_flip_exact_enumeration_speed_and_monte_carlo() -> None:
     rng = np.random.default_rng(20261214)
     signs = rng.choice([-1.0, 1.0], size=(100_000, len(d25)))
     obs = abs(float(np.sum(d25)))
-    tol = 1e-12 * max(1.0, obs)
+    tol = 1e-12 * obs
     expected_p = (1 + int(np.count_nonzero(np.abs(signs @ d25) >= obs - tol))) / (1 + 100_000)
     assert p_mc == pytest.approx(expected_p, abs=1e-15)
 
@@ -488,10 +487,41 @@ def test_public_constants_and_default_bootstrap_replay() -> None:
 
 
 def test_sign_flip_tolerance_boundary_cases() -> None:
-    """R5: sign_flip_p_value applies tol = 1e-12 * max(1.0, abs(S)) at both scales."""
+    """R5: sign_flip_p_value applies relative tolerance 1e-12 * abs(S) at small and large scales."""
     assert sign_flip_p_value([0.9, 0.6e-12]) == (0.5, True)
     assert sign_flip_p_value([9e5, 6e-8]) == (1.0, True)
-    assert sign_flip_p_value([0.1, 4e-13]) == (1.0, True)
+    assert sign_flip_p_value([0.1, 4e-13]) == (0.5, True)
+    assert sign_flip_p_value([0.1, 4e-14]) == (1.0, True)
+    assert sign_flip_p_value([1e-14, 6e-27]) == (0.5, True)
+    assert sign_flip_p_value([1e-14, 4e-27]) == (1.0, True)
+
+
+def test_sign_flip_scale_invariance_equal_diffs_and_zeros() -> None:
+    """R5: sign_flip_p_value is scale invariant in both branches, 0.03125 for 6 equal, 1 for 0s."""
+    exact_diffs = [1.0, -0.5, 2.0, 0.5, 1.5, -0.25]
+    obs = abs(sum(exact_diffs))
+    brute_hits = sum(
+        1
+        for signs in itertools.product((-1.0, 1.0), repeat=len(exact_diffs))
+        if abs(sum(s * v for s, v in zip(signs, exact_diffs, strict=True))) >= obs
+    )
+    expected_exact = brute_hits / (2 ** len(exact_diffs))
+    assert sign_flip_p_value(exact_diffs) == (expected_exact, True)
+    for scale in (1e-14, 1e9):
+        assert sign_flip_p_value([v * scale for v in exact_diffs]) == (expected_exact, True)
+
+    sampled_diffs = [(-1.0 if i % 4 == 0 else 1.0) * (i + 1) * 0.25 for i in range(25)]
+    base_mc, is_exact = sign_flip_p_value(sampled_diffs)
+    assert is_exact is False
+    for scale in (1e-14, 1e9):
+        assert sign_flip_p_value([v * scale for v in sampled_diffs]) == (base_mc, False)
+
+    for scale in (1e-14, 1e-6, 1.0, 1e9, -1e-14):
+        assert sign_flip_p_value([scale] * 6) == (0.03125, True)
+
+    assert sign_flip_p_value([0.0]) == (1.0, True)
+    assert sign_flip_p_value([0.0] * 6) == (1.0, True)
+    assert sign_flip_p_value([0.0] * 25) == (1.0, False)
 
 
 def test_interval_direct_validation_refusals() -> None:

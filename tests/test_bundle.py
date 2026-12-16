@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 import honua_fire
+from honua_fire import steps
 from honua_fire.bundle import (
     BUNDLE_SCHEMA,
     MAX_BUNDLE_BYTES,
@@ -60,6 +61,7 @@ from honua_fire.ledger import (
     record_look,
     record_result,
 )
+from honua_fire.policy import default_policy
 from honua_fire.predictions import (
     PredictionSet,
     TruthSet,
@@ -1973,3 +1975,79 @@ def test_single_byte_flips_in_zip_headers_never_raise(tmp_path: Path) -> None:
                 assert rcpt.run_id == sound_verify.run_id
                 assert rcpt.ledger_head == sound_verify.ledger_head
     assert problem_count > 0
+
+
+def test_replay_truth_omitted_detects_tampered_claim_record_and_look_digests(
+    tmp_path: Path,
+) -> None:
+    """R8: truth-omitted bundle checks ledger before receipt and blocks tampered report."""
+    fix = _build_fixture(tmp_path, with_truth=True, include_truth=False, subdir="omit_v16")
+    base_members = _read_zip_members(fix.bundle_path)
+    ws_dir = tmp_path / "report_ws"
+    ws_dir.mkdir()
+    sess = steps.Session(workspace=open_workspace(ws_dir), policy=default_policy())
+
+    unchanged = ws_dir / "unchanged.firebundle"
+    unchanged.write_bytes(fix.bundle_path.read_bytes())
+    rcpt_ok = replay_bundle(unchanged)
+    assert rcpt_ok.level == Level.L1_INTACT
+    assert rcpt_ok.problems == ()
+    assert rcpt_ok.verdict == fix.claim.verdict
+    assert len(rcpt_ok.notes) == 1
+    assert steps.report(sess, "unchanged.firebundle", "ok.md").written == ("ok.md",)
+
+    claim_verdict = fix.claim.model_copy(update={"verdict": Verdict.INFERIOR})
+    assert fix.claim.effect is not None
+    claim_effect = fix.claim.model_copy(update={"effect": fix.claim.effect + 0.5})
+    altered_rec = fix.run_record.model_copy(update={"seed": 999})
+    other_preds_buf = io.BytesIO()
+    write_predictions(_make_preds(cand_bias=0.25, base_bias=1.0), other_preds_buf)
+
+    cases: tuple[tuple[str, dict[str, bytes] | None, dict[str, Any] | None, str], ...] = (
+        (
+            "verdict",
+            {"claims.json": _indep_json(claim_verdict.model_dump(mode="json")).encode("utf-8")},
+            None,
+            "ledger_excerpt.jsonl",
+        ),
+        (
+            "effect",
+            {"claims.json": _indep_json(claim_effect.model_dump(mode="json")).encode("utf-8")},
+            None,
+            "ledger_excerpt.jsonl",
+        ),
+        (
+            "record",
+            {"run_record.json": _indep_json(altered_rec.model_dump(mode="json")).encode("utf-8")},
+            None,
+            "run_record.json",
+        ),
+        (
+            "predictions",
+            {"predictions.parquet": other_preds_buf.getvalue()},
+            None,
+            "predictions.parquet",
+        ),
+        (
+            "truth_digest",
+            None,
+            {"truth_digest": "f" * 64},
+            "manifest.json",
+        ),
+    )
+    for label, replacements, manifest_updates, expected_member in cases:
+        rel_bundle = f"tampered_{label}.firebundle"
+        rel_md = f"tampered_{label}.md"
+        tampered = _write_rehashed_bundle(
+            base_members,
+            ws_dir / rel_bundle,
+            replacements=replacements,
+            manifest_updates=manifest_updates,
+        )
+        rcpt = replay_bundle(tampered)
+        assert rcpt.level == Level.L1_INTACT
+        assert rcpt.notes == ()
+        assert any(expected_member in msg for msg in rcpt.problems), (label, rcpt.problems)
+        with pytest.raises(ValueError):
+            steps.report(sess, rel_bundle, rel_md)
+        assert not (ws_dir / rel_md).exists()

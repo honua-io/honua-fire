@@ -162,6 +162,8 @@ def test_build_writes_deterministic_files_matching_contract_digests(tmp_path: Pa
     assert preds.digest() == read_predictions(ws2_dir / "predictions.parquet").digest()
     assert truth.digest() == read_truth(ws2_dir / "truth.parquet").digest()
     assert rec.digest() == load_run_record(ws2_dir / "record.json").digest()
+    assert rec.started_at == datetime(2026, 12, 13, 21, 39, 0, tzinfo=UTC)
+    assert rec.finished_at == datetime(2026, 12, 13, 22, 0, 6, tzinfo=UTC)
     assert plan.input_sources == ("gridmet", "hrrr")
 
     c_digest = cluster_digest(enr.table.column("cluster_id").to_pylist())
@@ -286,6 +288,43 @@ def test_build_refuses_missing_columns_non_finite_values_and_duplicate_units(
     with pytest.raises(ValueError):
         build(case_dup, open_workspace(ws_dup))
     assert list(ws_dup.iterdir()) == []
+
+
+def test_build_refuses_empty_ids_naive_time_and_non_gzip_predictions(tmp_path: Path) -> None:
+    """R8: empty episode/station/time, timezone-naive time, and non-gzip CSV raise ValueError."""
+    archive = _study_archive()
+    build = _build_fn()
+
+    for idx, (col, bad_val) in enumerate(
+        (
+            ("episode_id", ""),
+            ("episode_id", "   "),
+            ("station_id", ""),
+            ("station_id", "   "),
+            ("time_utc", ""),
+            ("time_utc", "   "),
+            ("time_utc", "2024-07-01T12:00:00"),
+        )
+    ):
+        case_dir = _make_small_archive(archive, tmp_path / f"bad_id_time_{idx}")
+        csv_path = case_dir / "data" / "loeo_predictions_hourly_hrrr.csv.gz"
+        fields, rows = _read_gz_csv(csv_path)
+        rows[0][col] = bad_val
+        _write_gz_csv(csv_path, fields, rows)
+        ws_dir = tmp_path / f"ws_bad_id_time_{idx}"
+        ws_dir.mkdir()
+        with pytest.raises(ValueError):
+            build(case_dir, open_workspace(ws_dir))
+        assert list(ws_dir.iterdir()) == []
+
+    case_plain = _make_small_archive(archive, tmp_path / "plain_not_gzip")
+    plain_path = case_plain / "data" / "loeo_predictions_hourly_hrrr.csv.gz"
+    plain_path.write_bytes(b"episode_id,station_id,time_utc\n1,A,2024-07-01T00:00:00Z\n")
+    ws_plain = tmp_path / "ws_plain_not_gzip"
+    ws_plain.mkdir()
+    with pytest.raises(ValueError):
+        build(case_plain, open_workspace(ws_plain))
+    assert list(ws_plain.iterdir()) == []
 
 
 def test_evaluate_all_three_contracts_matches_independent_episode_rmse(tmp_path: Path) -> None:

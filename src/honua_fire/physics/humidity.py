@@ -25,7 +25,7 @@ def relative_humidity_pct(temp_c: float, dewpoint_c: float) -> float:
     td = _check_range("dewpoint_c", dewpoint_c, -40.0, 50.0)
     if td > t:
         raise ValueError("dewpoint_c must not exceed temp_c")
-    return 100.0 * saturation_vapour_pressure_hpa(td) / saturation_vapour_pressure_hpa(t)
+    return 100.0 * (saturation_vapour_pressure_hpa(td) / saturation_vapour_pressure_hpa(t))
 
 
 def vapour_pressure_deficit_hpa(temp_c: float, rh_pct: float) -> float:

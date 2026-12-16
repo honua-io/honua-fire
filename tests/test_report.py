@@ -42,6 +42,7 @@ from honua_fire.contract import (
     cluster_digest,
     sha256_hex,
 )
+from honua_fire.demo import DEMO_CASES, write_demo
 from honua_fire.enrolment import make_enrolment, write_enrolment
 from honua_fire.policy import default_policy
 from honua_fire.predictions import make_predictions, make_truth, write_predictions, write_truth
@@ -54,7 +55,15 @@ from honua_fire.report import (
 )
 from honua_fire.run import Fold, InputUse, RunPlan, RunRecord
 from honua_fire.stats import compare
-from honua_fire.steps import Session, bundle, canary, declare, evaluate
+from honua_fire.steps import (
+    Session,
+    bundle,
+    canary,
+    check_report,
+    declare,
+    evaluate,
+    report,
+)
 from honua_fire.workspace import open_workspace
 
 _AT = datetime(2026, 7, 1, 12, 0, tzinfo=UTC)
@@ -953,3 +962,61 @@ def test_check_numbers_worst_cluster_id_with_number_is_backed(tmp_path: Path) ->
     assert check_numbers(report_text, [claim]) == ()
     assert check_numbers("Worst episode was 847.", [claim]) == ()
     assert check_numbers("Unrelated episode 848.", [claim]) == (Finding(line=1, text="848"),)
+
+
+def test_check_numbers_leading_dot_short_units_and_demo_reports(tmp_path: Path) -> None:
+    """R13: leading-dot and short-unit numbers match; digests/ids do not; demo reports pass."""
+    found = check_numbers("Measured .987, -.25, 99ms, 3km, and 12.5K.", ())
+    assert found == (
+        Finding(line=1, text=".987"),
+        Finding(line=1, text="-.25"),
+        Finding(line=1, text="99"),
+        Finding(line=1, text="3"),
+        Finding(line=1, text="12.5"),
+    )
+
+    ignored = "Ignored tokens: 4ce1ba8c71a0, v1.987, hrrr_f01, 7abcd, 5ab1, and 5ab_."
+    assert check_numbers(ignored, ()) == ()
+    assert check_numbers("Three letters match: 5abc.", ()) == (Finding(line=1, text="5"),)
+
+    claim = _make_sample_claim(effect=0.987, worst=-0.25).model_copy(
+        update={"wording": "SUPERIOR: plain", "reasons": ("plain",), "does_not_show": ("plain",)}
+    )
+    assert check_numbers("Backed .987 and -.25.", [claim]) == ()
+    assert check_numbers("Wrong sign +.25.", [claim]) == (Finding(line=1, text="+.25"),)
+
+    reruns = (
+        ("rerun_control.json", "rerun_control.parquet"),
+        ("rerun_mirror.json", "rerun_mirror.parquet"),
+        ("rerun_draw.json", "rerun_draw.parquet"),
+    )
+    for case in DEMO_CASES:
+        ws_dir = tmp_path / f"demo_{case}"
+        ws_dir.mkdir()
+        ws = open_workspace(ws_dir)
+        write_demo(ws, case)
+        sess = Session(workspace=ws, policy=default_policy())
+        declare(sess, "contract.json", at=_AT)
+        evaluate(
+            sess,
+            "contract.json",
+            "record.json",
+            "predictions.parquet",
+            enrolment="enrolment.parquet",
+            truth="truth.parquet",
+            reruns=reruns,
+            at=_AT,
+        )
+        bundle(
+            sess,
+            "contract.json",
+            "record.json",
+            "predictions.parquet",
+            enrolment="enrolment.parquet",
+            truth="truth.parquet",
+            reruns=reruns,
+            out="study.firebundle",
+        )
+        report(sess, "study.firebundle", "report.md")
+        chk = check_report(sess, "report.md", ("study.firebundle",))
+        assert chk.findings == ()

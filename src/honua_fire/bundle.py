@@ -762,15 +762,16 @@ def _replay_step5_look(parsed: _ParsedBundle, manifest: Manifest) -> tuple[Entry
         return None, ["ledger_excerpt.jsonl: result line names a missing look entry"]
     problems: list[str] = []
     lp = look.payload
-    truth_digest = None if parsed.truth is None else parsed.truth.digest()
+    truth_digest = manifest.truth_digest if parsed.truth is None else parsed.truth.digest()
     if lp["predictions_digest"] != parsed.predictions.digest():
         problems.append(
             "predictions.parquet: digest does not match look predictions_digest in "
             "ledger_excerpt.jsonl"
         )
     if lp["truth_digest"] != truth_digest:
+        truth_member = "manifest.json" if parsed.truth is None else "truth.parquet"
         problems.append(
-            "truth.parquet: digest does not match look truth_digest in ledger_excerpt.jsonl"
+            f"{truth_member}: digest does not match look truth_digest in ledger_excerpt.jsonl"
         )
     if lp["record_digest"] != parsed.run_record.digest():
         problems.append(
@@ -791,22 +792,22 @@ def replay_bundle(path: Path) -> Receipt:
             bundle_sha256, Level.L1_INTACT, problems=step3_problems, manifest=manifest
         )
 
-    if manifest.truth_digest is not None and parsed.truth is None:
-        note = "truth.parquet is absent from the bundle; results and claim cannot be recomputed."
-        return _make_receipt(
-            bundle_sha256,
-            Level.L1_INTACT,
-            notes=[note],
-            manifest=manifest,
-            verdict=parsed.claim.verdict,
-        )
-
     look, step5_problems = _replay_step5_look(parsed, manifest)
     if step5_problems or look is None:
         return _make_receipt(
             bundle_sha256,
             Level.L1_INTACT,
             problems=step5_problems,
+            manifest=manifest,
+            verdict=parsed.claim.verdict,
+        )
+
+    if manifest.truth_digest is not None and parsed.truth is None:
+        note = "truth.parquet is absent from the bundle; results and claim cannot be recomputed."
+        return _make_receipt(
+            bundle_sha256,
+            Level.L1_INTACT,
+            notes=[note],
             manifest=manifest,
             verdict=parsed.claim.verdict,
         )

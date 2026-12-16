@@ -239,7 +239,7 @@ def sign_flip_p_value(differences: Sequence[float]) -> tuple[float, bool]:
     if n < 1:
         raise ValueError("sign_flip_p_value requires at least 1 finite value")
     observed = abs(float(np.sum(d)))
-    threshold = observed - _SIGN_FLIP_TOL_SCALE * max(1.0, observed)
+    threshold = observed - _SIGN_FLIP_TOL_SCALE * observed
     if n <= SIGN_FLIP_EXACT_MAX:
         buf = np.empty(1 << (n - 1), dtype=np.float64)
         buf[0] = d[0]
