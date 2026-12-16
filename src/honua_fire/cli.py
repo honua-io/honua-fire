@@ -10,8 +10,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from honua_fire import steps
-from honua_fire.contract import canonical_json
+from honua_fire.audit import anchor_statement, check_anchor, register, render_register
+from honua_fire.claims import CheckStatus
+from honua_fire.contract import canonical_json, sha256_hex
 from honua_fire.demo import write_demo
+from honua_fire.ledger import read_ledger
 from honua_fire.policy import Policy, default_policy, load_policy
 from honua_fire.workspace import Workspace, open_workspace
 
@@ -81,6 +84,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_demo = subparsers.add_parser("demo", allow_abbrev=False)
     p_demo.add_argument("case", metavar="CASE")
+
+    p_questions = subparsers.add_parser("questions", allow_abbrev=False)
+    p_questions.add_argument("out", nargs="?", default=None, metavar="OUT")
+
+    p_anchor = subparsers.add_parser("anchor", allow_abbrev=False)
+    p_anchor.add_argument("out", metavar="OUT")
+
+    p_check_anchor = subparsers.add_parser("check-anchor", allow_abbrev=False)
+    p_check_anchor.add_argument("statement", metavar="STATEMENT")
 
     return parser
 
@@ -201,6 +213,30 @@ def _exit_code(outcome: steps.Outcome) -> int:
     return 3 if (has_fail or has_problems or has_findings) else 0
 
 
+def _write_target(workspace: Workspace, raw: str, data: bytes) -> None:
+    out_path = workspace.resolve(raw)
+    if out_path == workspace.ledger_path:
+        raise ValueError("cannot overwrite the workspace ledger")
+    out_path.write_bytes(data)
+
+
+def _run_audit(workspace: Workspace, args: argparse.Namespace) -> tuple[dict[str, object], int]:
+    entries = read_ledger(workspace.ledger_path)
+    if args.command == "questions":
+        qs = [item.model_dump(mode="json") for item in register(entries)]
+        if args.out is not None:
+            _write_target(workspace, args.out, render_register(entries).encode("utf-8"))
+        return {"step": "questions", "questions": qs}, 0
+    if args.command == "anchor":
+        stmt = anchor_statement(entries)
+        _write_target(workspace, args.out, stmt)
+        return {"step": "anchor", "written": [args.out], "sha256": sha256_hex(stmt)}, 0
+    stmt_bytes = workspace.resolve(args.statement).read_bytes()
+    res = check_anchor(entries, stmt_bytes)
+    code = 0 if res.status == CheckStatus.PASS else 3
+    return {"step": "check-anchor", "check": res.model_dump(mode="json")}, code
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -218,6 +254,8 @@ def main(
             written = write_demo(session.workspace, args.case)
             payload: dict[str, object] = {"step": "demo", "written": list(written)}
             code = 0
+        elif args.command in ("questions", "anchor", "check-anchor"):
+            payload, code = _run_audit(session.workspace, args)
         else:
             outcome = _dispatch(session, args, clock)
             payload = outcome.model_dump(mode="json")

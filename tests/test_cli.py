@@ -287,6 +287,9 @@ def test_parser_exposes_exact_commands_and_options() -> None:
         "report": {"-h", "--help"},
         "check-report": {"-h", "--help"},
         "demo": {"-h", "--help"},
+        "questions": {"-h", "--help"},
+        "anchor": {"-h", "--help"},
+        "check-anchor": {"-h", "--help"},
     }
     expected_positionals = {
         "declare": ["contract"],
@@ -299,6 +302,9 @@ def test_parser_exposes_exact_commands_and_options() -> None:
         "report": ["bundle", "out"],
         "check-report": ["text", "bundles"],
         "demo": ["case"],
+        "questions": ["out"],
+        "anchor": ["out"],
+        "check-anchor": ["statement"],
     }
     assert set(choices) == set(expected_options)
     for name, sub in choices.items():
@@ -964,3 +970,117 @@ def test_open_session_accepts_outside_policy_and_outside_symlink_and_refuses_bad
     for bad_pol in (outside_policy, 123, False, ["policy.json"]):
         with pytest.raises(ValueError):
             open_session(str(ws), bad_pol)  # type: ignore[arg-type]
+
+
+def test_cli_questions_anchor_and_check_anchor_commands(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R1, R7: CLI questions, anchor, and check-anchor read ledger and return exact exit codes."""
+    from honua_fire.audit import anchor_statement, render_register
+    from honua_fire.contract import sha256_hex
+    from honua_fire.ledger import read_ledger
+
+    ws = tmp_path / "ws_audit_cli"
+    _build_study(ws, fitted=False)
+    w_flag = ["--workspace", str(ws)]
+
+    # Empty ledger: questions without OUT returns empty list and does not create ledger
+    code, out, err = _run_cli(capsys, [*w_flag, "questions"])
+    assert code == 0 and err == ""
+    assert json.loads(out) == {"step": "questions", "questions": []}
+    assert not (ws / LEDGER_NAME).exists()
+
+    # Empty ledger: anchor writes empty statement and check-anchor passes with exit 0
+    code, out, err = _run_cli(capsys, [*w_flag, "anchor", "anchor_empty.json"])
+    assert code == 0 and err == ""
+    empty_bytes = (ws / "anchor_empty.json").read_bytes()
+    assert empty_bytes == anchor_statement(())
+    assert json.loads(out) == {
+        "step": "anchor",
+        "written": ["anchor_empty.json"],
+        "sha256": sha256_hex(empty_bytes),
+    }
+
+    # Declare, anchor, then evaluate so ledger grows after the anchor
+    code, _, err = _run_cli(
+        capsys, [*w_flag, "declare", "contract.json"], clock=lambda: _AT_DECLARE
+    )
+    assert code == 0 and err == ""
+    ledger_before_anchor = (ws / LEDGER_NAME).read_bytes()
+
+    code, out, err = _run_cli(capsys, [*w_flag, "anchor", "anchor_declared.json"])
+    assert code == 0 and err == ""
+    decl_stmt = (ws / "anchor_declared.json").read_bytes()
+    assert json.loads(out) == {
+        "step": "anchor",
+        "written": ["anchor_declared.json"],
+        "sha256": sha256_hex(decl_stmt),
+    }
+    assert (ws / LEDGER_NAME).read_bytes() == ledger_before_anchor
+
+    code, _, err = _run_cli(
+        capsys,
+        [
+            *w_flag,
+            "evaluate",
+            "contract.json",
+            "record.json",
+            "preds.parquet",
+            "--enrolment",
+            "enrolment.parquet",
+            "--truth",
+            "truth.parquet",
+        ],
+        clock=lambda: _AT_EVAL,
+    )
+    assert code == 0 and err == ""
+    ledger_after_eval = (ws / LEDGER_NAME).read_bytes()
+
+    # questions with OUT prints JSON and writes Markdown register without touching ledger
+    code, out, err = _run_cli(capsys, [*w_flag, "questions", "register.md"])
+    assert code == 0 and err == ""
+    q_doc = json.loads(out)
+    assert q_doc["step"] == "questions"
+    assert len(q_doc["questions"]) == 1
+    assert q_doc["questions"][0]["contract_id"] == "c_cli"
+    assert q_doc["questions"][0]["looks_with_truth"] == 1
+    assert q_doc["questions"][0]["reported"] is True
+    assert (ws / "register.md").read_text(encoding="utf-8") == render_register(
+        read_ledger(ws / LEDGER_NAME)
+    )
+    assert (ws / LEDGER_NAME).read_bytes() == ledger_after_eval
+
+    # check-anchor passes (exit 0) for earlier anchor after lines were added
+    code, out, err = _run_cli(capsys, [*w_flag, "check-anchor", "anchor_declared.json"])
+    assert code == 0 and err == ""
+    chk_pass = json.loads(out)
+    assert chk_pass["step"] == "check-anchor"
+    assert chk_pass["check"]["check"] == "ledger.anchor"
+    assert chk_pass["check"]["status"] == "PASS"
+    assert chk_pass["check"]["stamp"] is None
+    assert (ws / LEDGER_NAME).read_bytes() == ledger_after_eval
+
+    # check-anchor fails (exit 3) for a statement with an extra key
+    bad_doc = {**json.loads(decl_stmt.decode("utf-8")), "extra": 1}
+    (ws / "bad_anchor.json").write_bytes((canonical_json(bad_doc) + "\n").encode("utf-8"))
+    code, out, err = _run_cli(capsys, [*w_flag, "check-anchor", "bad_anchor.json"])
+    assert code == 3 and err == ""
+    chk_fail = json.loads(out)
+    assert chk_fail["step"] == "check-anchor"
+    assert chk_fail["check"]["check"] == "ledger.anchor"
+    assert chk_fail["check"]["status"] == "FAIL"
+    assert chk_fail["check"]["reason"]
+
+    # Refusals (missing file, outside workspace, overwriting ledger) return exit 1 to stderr
+    for argv in (
+        [*w_flag, "check-anchor", "missing.json"],
+        [*w_flag, "check-anchor", "../outside.json"],
+        [*w_flag, "anchor", "../escape.json"],
+        [*w_flag, "questions", "../escape.md"],
+        [*w_flag, "anchor", LEDGER_NAME],
+        [*w_flag, "questions", LEDGER_NAME],
+    ):
+        code, out, err = _run_cli(capsys, argv)
+        assert code == 1 and out == "", argv
+        assert "error" in json.loads(err), argv
+    assert (ws / LEDGER_NAME).read_bytes() == ledger_after_eval
