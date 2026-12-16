@@ -245,7 +245,8 @@ def _stamps_and_reasons(
         seen = ", ".join(sorted(set(exposure.clusters_seen_before)))
         exp.append(f"Clusters were seen in prior ledger entries: {seen}.")
     if contract.exempt:
-        exp.append(f"Contract exempts checks: {', '.join(item.check for item in contract.exempt)}.")
+        desc = "; ".join(f"{item.check} ({item.reason})" for item in contract.exempt)
+        exp.append(f"Contract exempts checks: {desc}.")
     stamps: list[Stamp] = [Stamp.EXPLORATORY if exp else Stamp.CONFIRMATORY]
     is_syn = contract.synthetic or (comparison is not None and comparison.synthetic) or synthetic
     flags = (
