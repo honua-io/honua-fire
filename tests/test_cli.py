@@ -1,0 +1,888 @@
+"""Tests for the honua-fire command-line shell over steps.py (rule R12)."""
+
+from __future__ import annotations
+
+import argparse
+import importlib.metadata
+import json
+import sys
+import zipfile
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from honua_fire import steps
+from honua_fire.cli import build_parser, main
+from honua_fire.contract import (
+    Arms,
+    Contract,
+    Decision,
+    Entity,
+    Inference,
+    Metric,
+    MetricSpec,
+    Rule,
+    Shape,
+    Split,
+    SplitKind,
+    Status,
+    Timing,
+    TimingMode,
+    canonical_json,
+    cluster_digest,
+)
+from honua_fire.enrolment import make_enrolment, write_enrolment
+from honua_fire.modelcards import load_model_cards
+from honua_fire.policy import default_policy
+from honua_fire.predictions import (
+    make_predictions,
+    make_truth,
+    read_truth,
+    write_predictions,
+    write_truth,
+)
+from honua_fire.run import Area, Fold, InputUse, RunPlan, RunRecord
+from honua_fire.workspace import LEDGER_NAME, open_workspace
+
+_AT_DECLARE = datetime(2026, 7, 1, 10, 0, 1, 123456, tzinfo=UTC)
+_AT_EVAL = datetime(2026, 7, 1, 12, 30, 5, 654321, tzinfo=UTC)
+_VALID = datetime(2026, 7, 1, 18, 0, tzinfo=UTC)
+_ISSUED = datetime(2026, 7, 1, 12, 0, tzinfo=UTC)
+_DATA_FROM = datetime(2026, 7, 1, 0, 0, tzinfo=UTC)
+_DATA_TO = datetime(2026, 7, 1, 6, 0, tzinfo=UTC)
+_LABELS_UNTIL = datetime(2026, 6, 30, 0, 0, tzinfo=UTC)
+_HEX_A = "a" * 64
+_HEX_B = "b" * 64
+
+
+def _write_json(path: Path, doc: dict[str, Any]) -> None:
+    path.write_text(canonical_json(doc) + "\n", encoding="utf-8")
+
+
+def _snapshot_tree(root: Path) -> dict[str, bytes | str]:
+    snap: dict[str, bytes | str] = {}
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            snap[rel] = f"symlink:{path.readlink()}"
+        elif path.is_dir():
+            snap[rel] = "dir"
+        else:
+            snap[rel] = path.read_bytes()
+    return snap
+
+
+def _build_study(
+    ws_dir: Path,
+    *,
+    fitted: bool = False,
+    cand_offset: float = 0.1,
+    base_offsets: list[float] | None = None,
+    bar: float = 0.2,
+    null_shape: Shape = Shape.NORMAL,
+    plan_model_card: str | None = None,
+) -> dict[str, Any]:
+    """Write a complete, valid study into ws_dir for CLI and steps.py comparisons."""
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    clusters = [f"fire:c{i:02d}" for i in range(6)]
+    if base_offsets is None:
+        base_offsets = [1.0 + 0.05 * i for i in range(6)]
+    unit_ids: list[str] = []
+    cluster_ids: list[str] = []
+    truth_vals: list[float] = []
+    cand_preds: list[float] = []
+    base_preds: list[float] = []
+    for i, cid in enumerate(clusters):
+        for j in range(2):
+            unit_ids.append(f"u:{i}_{j}")
+            cluster_ids.append(cid)
+            t_val = float(10 + i + j)
+            truth_vals.append(t_val)
+            cand_preds.append(t_val + cand_offset)
+            base_preds.append(t_val + base_offsets[i])
+
+    enrolment = make_enrolment(
+        {
+            "unit_id": unit_ids,
+            "cluster_id": cluster_ids,
+            "valid_at": [_VALID] * len(unit_ids),
+            "decide_by": [_ISSUED] * len(unit_ids),
+        }
+    )
+    contract = Contract(
+        schema_version="honua.fire.contract.v4",
+        contract_id="c_cli",
+        study_id="study_cli",
+        question="Does cand reduce MAE compared with base on fuel moisture?",
+        unit=Entity(namespace="u", description="station hour"),
+        cluster=Entity(namespace="fire", description="wildfire episode"),
+        arms=Arms(candidate="cand", baseline="base"),
+        metric=MetricSpec(name=Metric.MAE, units="pct"),
+        decision=Decision(rule=Rule.DIRECTIONAL, minimum_meaningful_effect=bar),
+        inference=Inference(alpha=0.05, family_size=1, min_clusters=6, null_shape=null_shape),
+        timing=Timing(mode=TimingMode.FORECAST),
+        split=Split(
+            kind=SplitKind.HOLDOUT,
+            scored_clusters_digest=cluster_digest(clusters),
+            enrolment_digest=enrolment.digest(),
+        ),
+        status=Status.CONFIRMATORY,
+    )
+    if plan_model_card is None:
+        plan = RunPlan(
+            model_card=None,
+            model_inputs=(),
+            input_sources=("gfs",),
+            variables=(),
+            area=None,
+            lead_hours=(),
+            valid_from=_VALID,
+            valid_to=_VALID,
+        )
+        weights_sha = None
+        weights_lic = None
+    else:
+        card = load_model_cards()[plan_model_card]
+        plan = RunPlan(
+            model_card=plan_model_card,
+            model_inputs=tuple(inp.source for inp in card.inputs),
+            input_sources=tuple(inp.source for inp in card.inputs),
+            variables=(card.outputs.variables[0],),
+            area=Area(west=-120.0, south=35.0, east=-115.0, north=40.0),
+            lead_hours=(6,) if card.lead is not None else (),
+            valid_from=_VALID,
+            valid_to=_VALID,
+        )
+        weights_sha = card.weights.sha256 or _HEX_A
+        weights_lic = card.licence
+
+    folds = (
+        Fold(
+            scored=tuple(clusters),
+            fitted_on=("fire:train0",) if fitted else (),
+            labels_until=_LABELS_UNTIL if fitted else None,
+        ),
+    )
+    inputs = tuple(
+        InputUse(
+            source=src,
+            data_from=_DATA_FROM,
+            data_to=_DATA_TO,
+            latest_offset_hours=-6.0,
+            digest=_HEX_B,
+        )
+        for src in plan.input_sources
+    )
+    record = RunRecord(
+        schema_version="honua.fire.run.v2",
+        run_id="run_cli",
+        plan=plan,
+        started_at=_DATA_TO,
+        finished_at=_ISSUED,
+        code_version="0.1.0",
+        code_digest=_HEX_A,
+        weights_sha256=weights_sha,
+        weights_licence=weights_lic,
+        fitted=fitted,
+        label_version="lbl_v1" if fitted else None,
+        folds=folds,
+        inputs=inputs,
+        seed=7,
+        device="cpu",
+        synthetic=False,
+        cost=None,
+    )
+    preds = make_predictions(
+        {
+            "unit_id": unit_ids + unit_ids,
+            "cluster_id": cluster_ids + cluster_ids,
+            "arm": ["cand"] * len(unit_ids) + ["base"] * len(unit_ids),
+            "valid_at": [_VALID] * (2 * len(unit_ids)),
+            "issued_at": [_ISSUED] * (2 * len(unit_ids)),
+            "prediction": cand_preds + base_preds,
+        },
+        units="pct",
+        synthetic=False,
+        run_id="run_cli",
+    )
+    truth = make_truth(
+        {"unit_id": unit_ids, "cluster_id": cluster_ids, "truth": truth_vals},
+        units="pct",
+        synthetic=False,
+        label_version="lbl_v1",
+    )
+    _write_json(ws_dir / "contract.json", contract.model_dump(mode="json"))
+    _write_json(ws_dir / "plan.json", plan.model_dump(mode="json"))
+    _write_json(ws_dir / "record.json", record.model_dump(mode="json"))
+    write_enrolment(enrolment, ws_dir / "enrolment.parquet")
+    write_predictions(preds, ws_dir / "preds.parquet")
+    write_truth(truth, ws_dir / "truth.parquet")
+    return {"contract": contract, "plan": plan, "record": record, "preds": preds, "truth": truth}
+
+
+def _add_clean_reruns(ws_dir: Path, study: dict[str, Any], canary_dir: Path) -> list[list[str]]:
+    """Create a control rerun and answer reruns matching every canary truth file."""
+    record: RunRecord = study["record"]
+    preds = study["preds"]
+    pairs: list[list[str]] = []
+
+    def _write_rerun(rid: str, label_ver: str) -> list[str]:
+        r_rec = record.model_copy(update={"run_id": rid, "label_version": label_ver})
+        cols = {name: preds.table[name].to_pylist() for name in preds.table.column_names}
+        r_preds = make_predictions(cols, units=preds.units, synthetic=False, run_id=rid)
+        rec_name = f"{rid}.json"
+        pred_name = f"{rid}.parquet"
+        _write_json(ws_dir / rec_name, r_rec.model_dump(mode="json"))
+        write_predictions(r_preds, ws_dir / pred_name)
+        return [rec_name, pred_name]
+
+    pairs.append(_write_rerun("rerun_control", study["truth"].label_version))
+    for idx, truth_file in enumerate(sorted(canary_dir.glob("*.parquet"))):
+        t_obj = read_truth(truth_file)
+        pairs.append(_write_rerun(f"rerun_ans_{idx}", t_obj.label_version))
+    return pairs
+
+
+def _run_cli(
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+    *,
+    clock: Any = None,
+) -> tuple[int, str, str]:
+    code = main(argv, clock=clock)
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def test_parser_exposes_exact_commands_and_options() -> None:
+    """R12: build_parser exposes exactly the nine commands and options of docs/API.md."""
+    parser = build_parser()
+    assert isinstance(parser, argparse.ArgumentParser)
+    top_opts = {opt for action in parser._actions for opt in action.option_strings}
+    assert top_opts == {"-h", "--help", "--workspace", "--policy"}
+    assert parser.get_default("workspace") == "."
+    assert parser.get_default("policy") is None
+
+    sub_actions = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
+    assert len(sub_actions) == 1
+    choices = sub_actions[0].choices
+    expected_options = {
+        "declare": {"-h", "--help"},
+        "check-fit": {"-h", "--help"},
+        "check-run": {"-h", "--help", "--enrolment"},
+        "canary": {"-h", "--help"},
+        "evaluate": {"-h", "--help", "--enrolment", "--truth", "--rerun"},
+        "bundle": {
+            "-h",
+            "--help",
+            "--enrolment",
+            "--truth",
+            "--rerun",
+            "--out",
+            "--without-truth",
+        },
+        "replay": {"-h", "--help"},
+        "report": {"-h", "--help"},
+        "check-report": {"-h", "--help"},
+    }
+    expected_positionals = {
+        "declare": ["contract"],
+        "check-fit": ["contract", "plan"],
+        "check-run": ["contract", "record", "predictions"],
+        "canary": ["record", "truth", "out"],
+        "evaluate": ["contract", "record", "predictions"],
+        "bundle": ["contract", "record", "predictions"],
+        "replay": ["bundle"],
+        "report": ["bundle", "out"],
+        "check-report": ["text", "bundles"],
+    }
+    assert set(choices) == set(expected_options)
+    for name, sub in choices.items():
+        opts = {opt for action in sub._actions for opt in action.option_strings}
+        pos = [action.dest for action in sub._actions if not action.option_strings]
+        assert opts == expected_options[name], f"{name}: options {opts}"
+        assert pos == expected_positionals[name], f"{name}: positionals {pos}"
+
+
+def test_all_nine_commands_match_steps_py_and_clock_timestamps(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R12: every CLI command matches steps.py JSON and writes the clock time to the ledger."""
+    ws_cli = tmp_path / "ws_cli"
+    ws_direct = tmp_path / "ws_direct"
+    study_cli = _build_study(ws_cli, fitted=True)
+    study_direct = _build_study(ws_direct, fitted=True)
+    sess = steps.Session(workspace=open_workspace(ws_direct), policy=default_policy())
+    w_flag = ["--workspace", str(ws_cli)]
+
+    # 1. declare
+    code, out, err = _run_cli(
+        capsys, [*w_flag, "declare", "contract.json"], clock=lambda: _AT_DECLARE
+    )
+    direct = steps.declare(sess, "contract.json", at=_AT_DECLARE)
+    assert code == 0 and err == ""
+    assert out == canonical_json(direct.model_dump(mode="json")) + "\n"
+    assert json.loads(out) == direct.model_dump(mode="json")
+
+    # 2. check-fit
+    code, out, err = _run_cli(capsys, [*w_flag, "check-fit", "contract.json", "plan.json"])
+    direct = steps.check_fit(sess, "contract.json", "plan.json")
+    assert code == 0 and err == ""
+    assert json.loads(out) == direct.model_dump(mode="json")
+
+    # 3. check-run
+    code, out, err = _run_cli(
+        capsys,
+        [
+            *w_flag,
+            "check-run",
+            "contract.json",
+            "record.json",
+            "preds.parquet",
+            "--enrolment",
+            "enrolment.parquet",
+        ],
+    )
+    direct = steps.check_run(
+        sess, "contract.json", "record.json", "preds.parquet", enrolment="enrolment.parquet"
+    )
+    assert code == 0 and err == ""
+    assert json.loads(out) == direct.model_dump(mode="json")
+
+    # 4. canary
+    code, out, err = _run_cli(
+        capsys, [*w_flag, "canary", "record.json", "truth.parquet", "canaries"]
+    )
+    direct = steps.canary(sess, "record.json", "truth.parquet", "canaries")
+    assert code == 0 and err == ""
+    assert json.loads(out) == direct.model_dump(mode="json")
+
+    reruns_cli = _add_clean_reruns(ws_cli, study_cli, ws_cli / "canaries")
+    reruns_direct = _add_clean_reruns(ws_direct, study_direct, ws_direct / "canaries")
+    rerun_flags = [arg for pair in reruns_cli for arg in ("--rerun", pair[0], pair[1])]
+    rerun_tuples = tuple((r, p) for r, p in reruns_direct)
+
+    # 5. evaluate
+    code, out, err = _run_cli(
+        capsys,
+        [
+            *w_flag,
+            "evaluate",
+            "contract.json",
+            "record.json",
+            "preds.parquet",
+            "--enrolment",
+            "enrolment.parquet",
+            "--truth",
+            "truth.parquet",
+            *rerun_flags,
+        ],
+        clock=lambda: _AT_EVAL,
+    )
+    direct = steps.evaluate(
+        sess,
+        "contract.json",
+        "record.json",
+        "preds.parquet",
+        enrolment="enrolment.parquet",
+        truth="truth.parquet",
+        reruns=rerun_tuples,
+        at=_AT_EVAL,
+    )
+    assert code == 0 and err == ""
+    assert json.loads(out) == direct.model_dump(mode="json")
+
+    # Ledger timestamps come from the supplied clock
+    ledger_lines = [
+        json.loads(line) for line in (ws_cli / LEDGER_NAME).read_text(encoding="utf-8").splitlines()
+    ]
+    assert [entry["kind"] for entry in ledger_lines] == ["declare", "look", "result"]
+    assert ledger_lines[0]["ts"] == "2026-07-01T10:00:01.123456Z"
+    assert ledger_lines[1]["ts"] == "2026-07-01T12:30:05.654321Z"
+    assert ledger_lines[2]["ts"] == "2026-07-01T12:30:05.654321Z"
+
+    # 6. bundle
+    code, out, err = _run_cli(
+        capsys,
+        [
+            *w_flag,
+            "bundle",
+            "contract.json",
+            "record.json",
+            "preds.parquet",
+            "--enrolment",
+            "enrolment.parquet",
+            "--truth",
+            "truth.parquet",
+            *rerun_flags,
+            "--out",
+            "study.firebundle",
+        ],
+    )
+    direct = steps.bundle(
+        sess,
+        "contract.json",
+        "record.json",
+        "preds.parquet",
+        enrolment="enrolment.parquet",
+        truth="truth.parquet",
+        reruns=rerun_tuples,
+        out="study.firebundle",
+    )
+    assert code == 0 and err == ""
+    assert json.loads(out) == direct.model_dump(mode="json")
+
+    # 7. replay
+    code, out, err = _run_cli(capsys, [*w_flag, "replay", "study.firebundle"])
+    direct = steps.replay(sess, "study.firebundle")
+    assert code == 0 and err == ""
+    # Bundle bytes may differ in zip timestamps, so compare structural fields and ledger head
+    cli_replay = json.loads(out)
+    direct_replay = direct.model_dump(mode="json")
+    assert cli_replay["receipt"]["bundle_sha256"] == direct_replay["receipt"]["bundle_sha256"]
+    assert cli_replay == direct_replay
+
+    # 8. report
+    code, out, err = _run_cli(capsys, [*w_flag, "report", "study.firebundle", "report.md"])
+    direct = steps.report(sess, "study.firebundle", "report.md")
+    assert code == 0 and err == ""
+    assert json.loads(out) == direct.model_dump(mode="json")
+
+    # 9. check-report
+    code, out, err = _run_cli(capsys, [*w_flag, "check-report", "report.md", "study.firebundle"])
+    direct = steps.check_report(sess, "report.md", ("study.firebundle",))
+    assert code == 0 and err == ""
+    assert json.loads(out) == direct.model_dump(mode="json")
+
+
+def test_full_cli_only_chain_without_direct_steps_calls(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R12: full study chain declare through check-report runs via CLI with default workspace."""
+    ws = tmp_path / "chain_ws"
+    _build_study(ws, fitted=False)
+    monkeypatch.chdir(ws)
+
+    assert _run_cli(capsys, ["declare", "contract.json"], clock=lambda: _AT_DECLARE)[0] == 0
+    assert _run_cli(capsys, ["check-fit", "contract.json", "plan.json"])[0] == 0
+    assert (
+        _run_cli(
+            capsys,
+            [
+                "check-run",
+                "contract.json",
+                "record.json",
+                "preds.parquet",
+                "--enrolment",
+                "enrolment.parquet",
+            ],
+        )[0]
+        == 0
+    )
+    code, out, err = _run_cli(
+        capsys,
+        [
+            "evaluate",
+            "contract.json",
+            "record.json",
+            "preds.parquet",
+            "--enrolment",
+            "enrolment.parquet",
+            "--truth",
+            "truth.parquet",
+        ],
+        clock=lambda: _AT_EVAL,
+    )
+    assert code == 0 and err == ""
+    assert json.loads(out)["claim"]["verdict"] == "SUPERIOR"
+    assert (
+        _run_cli(
+            capsys,
+            [
+                "bundle",
+                "contract.json",
+                "record.json",
+                "preds.parquet",
+                "--enrolment",
+                "enrolment.parquet",
+                "--truth",
+                "truth.parquet",
+                "--out",
+                "out.firebundle",
+            ],
+        )[0]
+        == 0
+    )
+    code, out, _ = _run_cli(capsys, ["replay", "out.firebundle"])
+    assert code == 0
+    assert json.loads(out)["receipt"]["level"] == "L2_RECOMPUTED"
+    assert _run_cli(capsys, ["report", "out.firebundle", "summary.md"])[0] == 0
+    code, out, _ = _run_cli(capsys, ["check-report", "summary.md", "out.firebundle"])
+    assert code == 0
+    assert json.loads(out)["findings"] == []
+
+
+def test_exit_code_3_for_failed_check_bad_bundle_and_unbacked_report_number(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R12: exit code 3 on failed check, bundle with problem, or report with unbacked number."""
+    ws = tmp_path / "ws_exit3"
+    _build_study(ws, fitted=False, plan_model_card="corrdiff_us_gefs_hrrr")
+    w = ["--workspace", str(ws)]
+
+    # Failed check in check-fit (nvidia-ai-foundation-models-community not in DEFAULT_LICENCES)
+    code, out, err = _run_cli(capsys, [*w, "check-fit", "contract.json", "plan.json"])
+    assert code == 3 and err == ""
+    parsed = json.loads(out)
+    assert any(c["check"] == "fit.licence" and c["status"] == "FAIL" for c in parsed["checks"])
+
+    # Failed check in evaluate (INVALID_EVALUATION because fit.licence fails)
+    assert _run_cli(capsys, [*w, "declare", "contract.json"], clock=lambda: _AT_DECLARE)[0] == 0
+    code, out, err = _run_cli(
+        capsys,
+        [
+            *w,
+            "evaluate",
+            "contract.json",
+            "record.json",
+            "preds.parquet",
+            "--enrolment",
+            "enrolment.parquet",
+            "--truth",
+            "truth.parquet",
+        ],
+        clock=lambda: _AT_EVAL,
+    )
+    assert code == 3 and err == ""
+    assert json.loads(out)["claim"]["verdict"] == "INVALID_EVALUATION"
+
+    # Bundle with a problem in replay
+    (ws / "corrupt.firebundle").write_bytes(b"not a zip")
+    code, out, err = _run_cli(capsys, [*w, "replay", "corrupt.firebundle"])
+    assert code == 3 and err == ""
+    assert json.loads(out)["receipt"]["problems"]
+
+    # Report with a number the bundle does not hold
+    assert (
+        _run_cli(
+            capsys,
+            [
+                *w,
+                "bundle",
+                "contract.json",
+                "record.json",
+                "preds.parquet",
+                "--enrolment",
+                "enrolment.parquet",
+                "--truth",
+                "truth.parquet",
+                "--out",
+                "valid.firebundle",
+            ],
+        )[0]
+        == 0
+    )
+    (ws / "bad_prose.md").write_text("The model improved accuracy by 42.5%.\n", encoding="utf-8")
+    code, out, err = _run_cli(capsys, [*w, "check-report", "bad_prose.md", "valid.firebundle"])
+    assert code == 3 and err == ""
+    assert any(f["text"] == "42.5%" for f in json.loads(out)["findings"])
+
+
+def test_inconclusive_inferior_and_insufficient_evidence_return_zero(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R12: INCONCLUSIVE, INFERIOR, and INSUFFICIENT_EVIDENCE without FAIL checks return 0."""
+    cases = (
+        ("inc", 0.1, [0.1, 0.2, 0.3, 0.05, 0.25, 0.15], 0.5, False, "INCONCLUSIVE"),
+        ("inf", 1.5, [0.1, 0.2, 0.15, 0.3, 0.25, 0.05], 0.2, False, "INFERIOR"),
+        ("insuff", 0.1, [1.0, 1.05, 1.1, 1.15, 1.2, 1.25], 0.2, True, "INSUFFICIENT_EVIDENCE"),
+    )
+    for tag, cand_off, offsets, bar, fitted, expected_verdict in cases:
+        ws = tmp_path / f"ws_{tag}"
+        _build_study(ws, fitted=fitted, cand_offset=cand_off, base_offsets=offsets, bar=bar)
+        w = ["--workspace", str(ws)]
+        assert _run_cli(capsys, [*w, "declare", "contract.json"], clock=lambda: _AT_DECLARE)[0] == 0
+        # For fitted=True with no reruns, split.label_canary is NOT_RUN -> INSUFFICIENT_EVIDENCE
+        code, out, err = _run_cli(
+            capsys,
+            [
+                *w,
+                "evaluate",
+                "contract.json",
+                "record.json",
+                "preds.parquet",
+                "--enrolment",
+                "enrolment.parquet",
+                "--truth",
+                "truth.parquet",
+            ],
+            clock=lambda: _AT_EVAL,
+        )
+        assert code == 0 and err == ""
+        assert json.loads(out)["claim"]["verdict"] == expected_verdict
+
+
+def test_refusals_return_1_write_stderr_json_and_leave_workspace_unchanged(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R12: refusals return 1 with stderr JSON, empty stdout, and unchanged workspace and ledger."""
+    ws = tmp_path / "ws_refuse"
+    _build_study(ws, fitted=False)
+    outside = tmp_path / "outside_contract.json"
+    outside.write_text((ws / "contract.json").read_text(encoding="utf-8"), encoding="utf-8")
+    (ws / "bad_contract.json").write_text('{"schema_version":"bad"}\n', encoding="utf-8")
+    w = ["--workspace", str(ws)]
+
+    refusal_cases = (
+        ("missing_file", [*w, "declare", "does_not_exist.json"], "FileNotFoundError"),
+        ("outside_place", [*w, "declare", "../outside_contract.json"], "StepError"),
+        ("bad_contract", [*w, "declare", "bad_contract.json"], "ValidationError"),
+        (
+            "eval_before_declare",
+            [
+                *w,
+                "evaluate",
+                "contract.json",
+                "record.json",
+                "preds.parquet",
+                "--enrolment",
+                "enrolment.parquet",
+                "--truth",
+                "truth.parquet",
+            ],
+            "LedgerError",
+        ),
+        (
+            "missing_workspace",
+            ["--workspace", str(tmp_path / "no_such_dir"), "declare", "contract.json"],
+            "ValueError",
+        ),
+    )
+    for label, argv, expected_error in refusal_cases:
+        before = _snapshot_tree(ws)
+        code, out, err = _run_cli(capsys, argv, clock=lambda: _AT_EVAL)
+        assert code == 1, label
+        assert out == "", label
+        doc = json.loads(err)
+        assert err == canonical_json(doc) + "\n", label
+        assert set(doc) == {"error", "message"}, label
+        assert doc["error"] == expected_error, (label, doc)
+        assert doc["message"], label
+        assert _snapshot_tree(ws) == before, label
+
+
+@pytest.mark.parametrize(
+    "bad_argv",
+    [
+        [],
+        ["unknown-command"],
+        ["declare", "contract.json", "--unknown-option"],
+        ["check-run", "contract.json", "record.json", "preds.parquet"],
+        ["evaluate", "contract.json", "record.json", "preds.parquet"],
+        ["bundle", "contract.json", "record.json", "preds.parquet", "--out", "b.firebundle"],
+        ["bundle", "contract.json", "record.json", "preds.parquet", "--enrolment", "e.parquet"],
+        ["declare", "contract.json", "--workspace", "."],
+        ["--work", ".", "declare", "contract.json"],
+    ],
+)
+def test_bad_command_line_raises_system_exit_2(
+    bad_argv: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R12: unknown command, unknown option, or missing required flag raises SystemExit(2)."""
+    with pytest.raises(SystemExit) as exc_info:
+        main(bad_argv)
+    assert exc_info.value.code == 2
+    capsys.readouterr()
+
+
+def test_rerun_order_and_without_truth_flag(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R12: repeated --rerun preserves argument order and --without-truth omits truth.parquet."""
+    parsed = build_parser().parse_args(
+        [
+            "evaluate",
+            "c.json",
+            "r.json",
+            "p.parquet",
+            "--enrolment",
+            "e.parquet",
+            "--rerun",
+            "r1.json",
+            "p1.parquet",
+            "--rerun",
+            "r2.json",
+            "p2.parquet",
+        ]
+    )
+    assert parsed.rerun == [["r1.json", "p1.parquet"], ["r2.json", "p2.parquet"]]
+
+    ws = tmp_path / "ws_no_truth"
+    _build_study(ws, fitted=False)
+    w = ["--workspace", str(ws)]
+    assert _run_cli(capsys, [*w, "declare", "contract.json"], clock=lambda: _AT_DECLARE)[0] == 0
+    assert (
+        _run_cli(
+            capsys,
+            [
+                *w,
+                "evaluate",
+                "contract.json",
+                "record.json",
+                "preds.parquet",
+                "--enrolment",
+                "enrolment.parquet",
+                "--truth",
+                "truth.parquet",
+            ],
+            clock=lambda: _AT_EVAL,
+        )[0]
+        == 0
+    )
+    code, out, err = _run_cli(
+        capsys,
+        [
+            *w,
+            "bundle",
+            "contract.json",
+            "record.json",
+            "preds.parquet",
+            "--enrolment",
+            "enrolment.parquet",
+            "--truth",
+            "truth.parquet",
+            "--out",
+            "redacted.firebundle",
+            "--without-truth",
+        ],
+    )
+    assert code == 0 and err == ""
+    assert json.loads(out)["written"] == ["redacted.firebundle"]
+    with zipfile.ZipFile(ws / "redacted.firebundle", "r") as zf:
+        names = set(zf.namelist())
+        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+    assert "truth.parquet" not in names
+    assert manifest["truth_included"] is False
+    assert manifest["truth_digest"] is not None
+
+    code, out, err = _run_cli(capsys, [*w, "replay", "redacted.firebundle"])
+    assert code == 0 and err == ""
+    replay_doc = json.loads(out)
+    assert replay_doc["receipt"]["level"] == "L1_INTACT"
+    assert replay_doc["receipt"]["problems"] == []
+    assert replay_doc["receipt"]["notes"]
+
+
+def test_policy_outside_workspace_allowed_and_inside_or_linked_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R12: --policy outside workspace turns fit.licence to PASS; inside or symlink is refused."""
+    ws = tmp_path / "ws_policy"
+    _build_study(ws, fitted=False, plan_model_card="corrdiff_us_gefs_hrrr")
+    policy_doc = {
+        "licences_allowed": ["noaa-nodd", "nvidia-ai-foundation-models-community"],
+        "network_hosts": [],
+        "spend_cap_usd": 0.0,
+    }
+    out_dir = tmp_path / "outside_pol"
+    out_dir.mkdir()
+    outside_policy = out_dir / "policy.json"
+    _write_json(outside_policy, policy_doc)
+
+    # Under default policy, corrdiff_us_gefs_hrrr fails fit.licence (exit 3)
+    code, out, err = _run_cli(
+        capsys, ["--workspace", str(ws), "check-fit", "contract.json", "plan.json"]
+    )
+    assert code == 3 and err == ""
+    assert any(
+        c["check"] == "fit.licence" and c["status"] == "FAIL" for c in json.loads(out)["checks"]
+    )
+
+    # Under --policy outside workspace, fit.licence turns to PASS (exit 0)
+    code, out, err = _run_cli(
+        capsys,
+        [
+            "--workspace",
+            str(ws),
+            "--policy",
+            str(outside_policy),
+            "check-fit",
+            "contract.json",
+            "plan.json",
+        ],
+    )
+    assert code == 0 and err == ""
+    assert all(c["status"] == "PASS" for c in json.loads(out)["checks"])
+
+    # Same policy file inside the workspace -> refused with exit 1
+    inside_policy = ws / "policy.json"
+    _write_json(inside_policy, policy_doc)
+    # Symlink inside workspace pointing to outside policy -> refused with exit 1
+    link_inside_to_outside = ws / "link_out_policy.json"
+    link_inside_to_outside.symlink_to(outside_policy)
+    # Symlink outside workspace pointing to inside policy -> refused with exit 1
+    link_outside_to_inside = out_dir / "link_in_policy.json"
+    link_outside_to_inside.symlink_to(inside_policy)
+    # Directory symlink inside workspace pointing to outside dir -> refused with exit 1
+    dir_link_inside = ws / "pol_dir_link"
+    dir_link_inside.symlink_to(out_dir)
+
+    for bad_policy in (
+        inside_policy,
+        link_inside_to_outside,
+        link_outside_to_inside,
+        dir_link_inside / "policy.json",
+    ):
+        before = _snapshot_tree(ws)
+        code, out, err = _run_cli(
+            capsys,
+            [
+                "--workspace",
+                str(ws),
+                "--policy",
+                str(bad_policy),
+                "check-fit",
+                "contract.json",
+                "plan.json",
+            ],
+        )
+        assert code == 1, bad_policy
+        assert out == "", bad_policy
+        doc = json.loads(err)
+        assert doc["error"] == "ValueError", doc
+        assert _snapshot_tree(ws) == before
+
+
+def test_installed_console_script_entry_point_help_exits_zero(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R12: installed honua-fire console_scripts entry point exits 0 on --help."""
+    matches = [
+        ep
+        for ep in importlib.metadata.entry_points(group="console_scripts")
+        if ep.name == "honua-fire"
+    ]
+    assert len(matches) == 1
+    assert matches[0].value == "honua_fire.cli:main"
+    entry_fn = matches[0].load()
+    monkeypatch.setattr(sys, "argv", ["honua-fire", "--help"])
+    with pytest.raises(SystemExit) as exc_info:
+        entry_fn()
+    assert exc_info.value.code == 0
+    captured = capsys.readouterr()
+    assert "honua-fire" in captured.out
+    assert captured.err == ""
+
+
+def test_unexpected_non_value_or_os_error_is_not_caught(tmp_path: Path) -> None:
+    """R12: unexpected exceptions that are neither ValueError nor OSError propagate uncaught."""
+    ws = tmp_path / "ws_fault"
+    _build_study(ws, fitted=False)
+
+    def _bad_clock() -> datetime:
+        raise RuntimeError("clock fault")
+
+    with pytest.raises(RuntimeError, match="clock fault"):
+        main(["--workspace", str(ws), "declare", "contract.json"], clock=_bad_clock)

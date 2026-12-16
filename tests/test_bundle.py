@@ -1906,3 +1906,32 @@ def test_replay_bundle_refuses_look_digest_mismatches_in_record_predictions_and_
     rcpt_t = replay_bundle(p_truth)
     assert rcpt_t.level == Level.L1_INTACT
     assert any("truth.parquet" in msg for msg in rcpt_t.problems)
+
+
+def test_unknown_zip_version_needed_returns_problem_receipt_without_raising(tmp_path: Path) -> None:
+    """R8: an unknown zip version needed field gives a problem receipt in verify and replay."""
+    fix = _build_fixture(tmp_path, subdir="bad_zip_ver")
+    raw = bytearray(fix.bundle_path.read_bytes())
+    pos_cd = raw.find(b"PK\x01\x02")
+    assert pos_cd != -1
+    # Byte offset +6 in the central directory header is version needed to extract (extract_version).
+    # Standard library zipfile refuses extract_version > 63 with NotImplementedError.
+    raw[pos_cd + 6] = 99
+    bad_path = tmp_path / "unknown_version.firebundle"
+    bad_path.write_bytes(bytes(raw))
+
+    with pytest.raises(NotImplementedError):
+        zipfile.ZipFile(bad_path, mode="r")
+
+    expected_sha = _indep_sha256(bytes(raw))
+    v_rcpt = verify_bundle(bad_path)
+    r_rcpt = replay_bundle(bad_path)
+    for rcpt in (v_rcpt, r_rcpt):
+        assert rcpt.level is None
+        assert rcpt.problems
+        assert rcpt.bundle_sha256 == expected_sha
+        assert rcpt.contract_digest is None
+        assert rcpt.run_id is None
+        assert rcpt.ledger_head is None
+        assert rcpt.verdict is None
+        assert rcpt.does_not_show == NOT_SHOWN

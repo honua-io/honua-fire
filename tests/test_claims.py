@@ -730,3 +730,130 @@ def test_stage5e_null_shape_in_claim_wording_does_not_show_and_v1_refused() -> N
     dumped["schema_version"] = "honua.fire.claim.v1"
     with pytest.raises(ValueError):
         Claim.model_validate(dumped)
+
+
+@pytest.mark.parametrize("n_clusters", [6, 11])
+@pytest.mark.parametrize(
+    ("rule", "bar"),
+    [
+        (Rule.DIRECTIONAL, 0.5),
+        (Rule.EQUIVALENCE, 2.0),
+    ],
+)
+def test_stage5b_interval_without_width_up_to_rounding_is_insufficient_evidence(
+    n_clusters: int,
+    rule: Rule,
+    bar: float,
+) -> None:
+    """R6: equal gains up to float rounding on non-integer truths give INSUFFICIENT_EVIDENCE."""
+    clusters = [f"fire:c{i:02d}" for i in range(n_clusters)]
+    units = [f"raws:u{i:02d}" for i in range(n_clusters)]
+    decision = (
+        Decision(rule=Rule.DIRECTIONAL, minimum_meaningful_effect=bar)
+        if rule == Rule.DIRECTIONAL
+        else Decision(rule=Rule.EQUIVALENCE, equivalence_margin=bar)
+    )
+    contract = Contract(
+        schema_version=SCHEMA_VERSION,
+        contract_id=f"ctr-ulp-{n_clusters}-{rule.value}",
+        study_id="study-ulp",
+        question="Does cand beat base when every cluster gains one point?",
+        unit=Entity(namespace="raws", description="station-hour"),
+        cluster=Entity(namespace="fire", description="fire"),
+        arms=Arms(candidate="cand", baseline="base"),
+        metric=MetricSpec(name=Metric.MAE, units="pct"),
+        decision=decision,
+        inference=Inference(
+            alpha=0.05, family_size=1, min_clusters=n_clusters, null_shape=Shape.NORMAL
+        ),
+        timing=Timing(mode=TimingMode.FORECAST),
+        split=Split(
+            kind=SplitKind.HOLDOUT,
+            scored_clusters_digest=cluster_digest(clusters),
+            enrolment_digest=DIGEST_A,
+        ),
+        status=Status.CONFIRMATORY,
+    )
+    t_valid = datetime(2026, 7, 1, 12, 0, tzinfo=UTC)
+    truth_vals = [0.1 * (i + 1) + 0.37 for i in range(n_clusters)]
+    cand_vals = [v + 0.3 for v in truth_vals]
+    base_vals = [v + 1.3 for v in truth_vals]
+    truth = make_truth(
+        {"unit_id": units, "cluster_id": clusters, "truth": truth_vals},
+        units="pct",
+        synthetic=False,
+        label_version="lbl-ulp",
+    )
+    preds = make_predictions(
+        {
+            "unit_id": units + units,
+            "cluster_id": clusters + clusters,
+            "arm": ["cand"] * n_clusters + ["base"] * n_clusters,
+            "valid_at": [t_valid] * (2 * n_clusters),
+            "prediction": cand_vals + base_vals,
+        },
+        units="pct",
+        synthetic=False,
+        run_id="run-ulp",
+    )
+    comp = compare(contract, preds, truth)
+    assert comp.interval is not None
+    assert comp.effect is not None
+    width = comp.interval.high - comp.interval.low
+    assert width > 0.0
+    assert width <= 1e-9 * max(1.0, abs(comp.effect))
+
+    verdict, reasons = decide(contract, _all_pass(), comp)
+    assert verdict == Verdict.INSUFFICIENT_EVIDENCE
+    assert any("spread" in r.lower() or "width" in r.lower() for r in reasons)
+
+    claim = build_claim(
+        contract, _all_pass(), comp, Exposure(declared_before_look=True), run_id="run-ulp"
+    )
+    assert claim.verdict == Verdict.INSUFFICIENT_EVIDENCE
+    assert claim.effect is None and claim.interval_low is None and claim.interval_high is None
+
+
+def test_stage5b_interval_width_tolerance_boundary_and_effect_scaling() -> None:
+    """R6: interval width tolerance decides just above threshold and scales with abs(effect)."""
+    # 1. Small/unit effect (|effect| <= 1): threshold is 1e-9 * 1.0 = 1e-9
+    ctr_dir = _make_contract(rule=Rule.DIRECTIONAL, bar=0.1)
+    ctr_eq = _make_contract(rule=Rule.EQUIVALENCE, bar=1.0)
+    for ctr, expected_decided in (
+        (ctr_dir, Verdict.SUPERIOR),
+        (ctr_eq, Verdict.PRACTICALLY_EQUIVALENT),
+    ):
+        eff = 0.5
+        tol = 1e-9 * max(1.0, abs(eff))
+        # Use low=0.0, high=tol when checking exact <= equality so float subtraction is exact
+        exact_tol = _make_comparison(ctr_eq, low=0.0, high=tol, effect=eff)
+        below_tol = _make_comparison(ctr, low=eff - 0.4 * tol, high=eff + 0.4 * tol, effect=eff)
+        above_tol = _make_comparison(ctr, low=eff - 0.6 * tol, high=eff + 0.6 * tol, effect=eff)
+        assert decide(ctr_eq, _all_pass(), exact_tol)[0] == Verdict.INSUFFICIENT_EVIDENCE
+        assert decide(ctr, _all_pass(), below_tol)[0] == Verdict.INSUFFICIENT_EVIDENCE
+        assert decide(ctr, _all_pass(), above_tol)[0] == expected_decided
+
+    # 2. Sub-unit effect (|effect| = 1e-3): floor max(1.0, abs(effect)) keeps tol at 1e-9
+    ctr_eq_small = _make_contract(rule=Rule.EQUIVALENCE, bar=0.1)
+    eff_small = 1e-3
+    within_floor = _make_comparison(
+        ctr_eq_small, low=eff_small - 4e-10, high=eff_small + 4e-10, effect=eff_small
+    )
+    above_floor = _make_comparison(
+        ctr_eq_small, low=eff_small - 6e-10, high=eff_small + 6e-10, effect=eff_small
+    )
+    assert decide(ctr_eq_small, _all_pass(), within_floor)[0] == Verdict.INSUFFICIENT_EVIDENCE
+    assert decide(ctr_eq_small, _all_pass(), above_floor)[0] == Verdict.PRACTICALLY_EQUIVALENT
+
+    # 3. Large positive and negative effects (|effect| = 1e6): tol scales to 1e-3
+    for eff_big, expected in ((1e6, Verdict.SUPERIOR), (-1e6, Verdict.INFERIOR)):
+        tol_big = 1e-9 * abs(eff_big)
+        assert tol_big == pytest.approx(1e-3)
+        within_scaled = _make_comparison(
+            ctr_dir, low=eff_big - 0.4 * tol_big, high=eff_big + 0.4 * tol_big, effect=eff_big
+        )
+        above_scaled = _make_comparison(
+            ctr_dir, low=eff_big - 0.6 * tol_big, high=eff_big + 0.6 * tol_big, effect=eff_big
+        )
+        assert decide(ctr_dir, _all_pass(), within_scaled)[0] == Verdict.INSUFFICIENT_EVIDENCE
+        assert decide(ctr_dir, _all_pass(), above_scaled)[0] == expected
