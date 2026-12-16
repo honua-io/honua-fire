@@ -12,6 +12,7 @@ from pydantic import ValidationError
 
 from honua_fire.audit import (
     ANCHOR_SCHEMA,
+    AnchorCheck,
     Question,
     anchor_statement,
     check_anchor,
@@ -376,9 +377,10 @@ def test_anchor_statement_of_empty_ledger_and_prefix_growth(tmp_path: Path) -> N
     assert stmt == (canonical_json(doc) + "\n").encode("utf-8")
 
     res_empty = check_anchor((), stmt)
+    assert isinstance(res_empty, AnchorCheck)
     assert res_empty.check == "ledger.anchor"
     assert res_empty.status == CheckStatus.PASS
-    assert res_empty.stamp is None
+    assert set(res_empty.model_dump(mode="json")) == {"check", "status", "reason"}
     assert "0" in res_empty.reason
 
     ws = open_workspace(tmp_path)
@@ -386,9 +388,10 @@ def test_anchor_statement_of_empty_ledger_and_prefix_growth(tmp_path: Path) -> N
     declare(ws, c1, at=_T0)
     entries = read_ledger(ws.ledger_path)
     res_grown = check_anchor(entries, stmt)
+    assert isinstance(res_grown, AnchorCheck)
     assert res_grown.check == "ledger.anchor"
     assert res_grown.status == CheckStatus.PASS
-    assert res_grown.stamp is None
+    assert set(res_grown.model_dump(mode="json")) == {"check", "status", "reason"}
     assert "1" in res_grown.reason
 
 
@@ -406,9 +409,9 @@ def test_check_anchor_passes_after_appends_and_detects_tampering(tmp_path: Path)
     stmt = anchor_statement(entries_2)
 
     pass_same = check_anchor(entries_2, stmt)
+    assert isinstance(pass_same, AnchorCheck)
     assert pass_same.check == "ledger.anchor"
     assert pass_same.status == CheckStatus.PASS
-    assert pass_same.stamp is None
     assert "0" in pass_same.reason
 
     # Append two more entries
@@ -424,9 +427,9 @@ def test_check_anchor_passes_after_appends_and_detects_tampering(tmp_path: Path)
     record_result(ws, claim1, look1, at=_T0 + timedelta(minutes=3))
     entries_4 = read_ledger(ws.ledger_path)
     pass_appended = check_anchor(entries_4, stmt)
+    assert isinstance(pass_appended, AnchorCheck)
     assert pass_appended.check == "ledger.anchor"
     assert pass_appended.status == CheckStatus.PASS
-    assert pass_appended.stamp is None
     assert "2" in pass_appended.reason
 
     # 1. Edited line (timestamp changed on entry 0, validly re-chained)
@@ -447,26 +450,27 @@ def test_check_anchor_passes_after_appends_and_detects_tampering(tmp_path: Path)
     )
     edited_chain = _rechain([edited_first, *entries_4[1:]])
     fail_edited = check_anchor(edited_chain, stmt)
+    assert isinstance(fail_edited, AnchorCheck)
     assert fail_edited.check == "ledger.anchor" and fail_edited.status == CheckStatus.FAIL
-    assert fail_edited.stamp is None and fail_edited.reason
+    assert fail_edited.reason
 
     # 2. Removed line (shorter than anchor AND re-chained without entry 0)
     fail_short = check_anchor(entries_2[:1], stmt)
-    assert fail_short.status == CheckStatus.FAIL and fail_short.stamp is None
+    assert isinstance(fail_short, AnchorCheck) and fail_short.status == CheckStatus.FAIL
     removed_chain = _rechain([entries_4[1], entries_4[0], entries_4[2], entries_4[3]])
     fail_reordered = check_anchor(removed_chain, stmt)
-    assert fail_reordered.status == CheckStatus.FAIL and fail_reordered.stamp is None
+    assert isinstance(fail_reordered, AnchorCheck) and fail_reordered.status == CheckStatus.FAIL
 
     # 3. Removed line while keeping >= 2 entries (drop entry 1, keep 0, 2, 3)
     dropped_chain = _rechain([entries_4[0], entries_4[2], entries_4[3]])
     fail_removed = check_anchor(dropped_chain, stmt)
-    assert fail_removed.status == CheckStatus.FAIL and fail_removed.stamp is None
+    assert isinstance(fail_removed, AnchorCheck) and fail_removed.status == CheckStatus.FAIL
 
     # 4. Statement with a key too many
     doc = json.loads(stmt.decode("utf-8"))
     extra_key_stmt = (canonical_json({**doc, "extra": 1}) + "\n").encode("utf-8")
     fail_extra = check_anchor(entries_4, extra_key_stmt)
-    assert fail_extra.status == CheckStatus.FAIL and fail_extra.stamp is None
+    assert isinstance(fail_extra, AnchorCheck) and fail_extra.status == CheckStatus.FAIL
 
     # 5. Statement of another ledger
     ws_other_dir = tmp_path / "ws_other"
@@ -476,7 +480,7 @@ def test_check_anchor_passes_after_appends_and_detects_tampering(tmp_path: Path)
     declare(ws_other, c1, at=_T0 + timedelta(hours=2))
     other_stmt = anchor_statement(read_ledger(ws_other.ledger_path))
     fail_other = check_anchor(entries_4, other_stmt)
-    assert fail_other.status == CheckStatus.FAIL and fail_other.stamp is None
+    assert isinstance(fail_other, AnchorCheck) and fail_other.status == CheckStatus.FAIL
 
     # 6. Additional malformed statement shapes
     bad_stmts = [
@@ -492,8 +496,10 @@ def test_check_anchor_passes_after_appends_and_detects_tampering(tmp_path: Path)
     ]
     for bad in bad_stmts:
         res = check_anchor(entries_4, bad)
+        assert isinstance(res, AnchorCheck)
         assert res.check == "ledger.anchor" and res.status == CheckStatus.FAIL
-        assert res.stamp is None and res.reason
+        assert set(res.model_dump(mode="json")) == {"check", "status", "reason"}
+        assert res.reason
 
 
 def test_audit_functions_refuse_invalid_argument_types() -> None:
@@ -512,3 +518,52 @@ def test_audit_functions_refuse_invalid_argument_types() -> None:
     for bad_stmt in ("text", bytearray(b"{}\n"), None, 42, {"schema": ANCHOR_SCHEMA}):
         with pytest.raises(LedgerError):
             check_anchor((), bad_stmt)  # type: ignore[arg-type]
+
+
+def test_anchor_check_model_validation_and_immutability() -> None:
+    """R7: AnchorCheck is frozen, strict, has three fields, literal check, and PASS/FAIL only."""
+    assert set(AnchorCheck.model_fields) == {"check", "status", "reason"}
+
+    ok = AnchorCheck(check="ledger.anchor", status=CheckStatus.PASS, reason="matched")
+    fail = AnchorCheck(check="ledger.anchor", status=CheckStatus.FAIL, reason="mismatch")
+    assert AnchorCheck.model_validate_json(canonical_json(ok.model_dump(mode="json"))) == ok
+    assert AnchorCheck.model_validate_json(canonical_json(fail.model_dump(mode="json"))) == fail
+
+    with pytest.raises(ValidationError):
+        ok.status = CheckStatus.FAIL  # type: ignore[misc]
+
+    for bad_status in (CheckStatus.NOT_RUN, CheckStatus.NOT_APPLICABLE):
+        with pytest.raises(ValidationError):
+            AnchorCheck(check="ledger.anchor", status=bad_status, reason="not allowed")
+        raw = canonical_json(
+            {"check": "ledger.anchor", "status": bad_status.value, "reason": "not allowed"}
+        )
+        with pytest.raises(ValidationError):
+            AnchorCheck.model_validate_json(raw)
+
+    # Strict mode rejects raw string for CheckStatus in Python constructor
+    with pytest.raises(ValidationError):
+        AnchorCheck(check="ledger.anchor", status="PASS", reason="strict")  # type: ignore[arg-type]
+
+    # Literal check name rejects any other check name
+    for bad_check in ("ledger.recorded", "other", ""):
+        with pytest.raises(ValidationError):
+            AnchorCheck.model_validate_json(
+                canonical_json({"check": bad_check, "status": "PASS", "reason": "bad name"})
+            )
+
+    # Extra fields (including stamp) are forbidden
+    with pytest.raises(ValidationError):
+        AnchorCheck.model_validate_json(
+            canonical_json(
+                {"check": "ledger.anchor", "status": "PASS", "reason": "ok", "stamp": None}
+            )
+        )
+
+    # Non-string reason or missing required field is refused
+    with pytest.raises(ValidationError):
+        AnchorCheck(check="ledger.anchor", status=CheckStatus.PASS, reason=123)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        AnchorCheck.model_validate_json(
+            canonical_json({"check": "ledger.anchor", "status": "PASS"})
+        )

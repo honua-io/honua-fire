@@ -5,17 +5,18 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
 
-from honua_fire.claims import CheckResult, CheckStatus
+from honua_fire.claims import CheckStatus
 from honua_fire.contract import Contract, canonical_json, sha256_hex
 from honua_fire.ledger import GENESIS, Entry, LedgerError
 
 __all__ = [
     "ANCHOR_SCHEMA",
     "Question",
+    "AnchorCheck",
     "register",
     "render_register",
     "anchor_statement",
@@ -26,12 +27,13 @@ ANCHOR_SCHEMA = "honua.fire.anchor.v1"
 
 _ANCHOR_KEYS = frozenset({"schema", "entries", "head", "ledger_sha256"})
 _HEX64 = re.compile(r"[0-9a-f]{64}")
+_MODEL_CONFIG = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
 
 
 class Question(BaseModel):
     """Summary of one contract declared in a workspace ledger."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
+    model_config = _MODEL_CONFIG
 
     contract_digest: str
     contract_id: str
@@ -45,6 +47,23 @@ class Question(BaseModel):
     changed_after_look: bool
     results: tuple[str, ...]
     reported: bool
+
+
+class AnchorCheck(BaseModel):
+    """Outcome of checking a ledger against an anchor statement."""
+
+    model_config = _MODEL_CONFIG
+
+    check: Literal["ledger.anchor"]
+    status: CheckStatus
+    reason: str
+
+    @field_validator("status")
+    @classmethod
+    def _validate_status(cls, value: CheckStatus) -> CheckStatus:
+        if value not in (CheckStatus.PASS, CheckStatus.FAIL):
+            raise ValueError(f"AnchorCheck status must be PASS or FAIL, got {value.value!r}")
+        return value
 
 
 def _req_entries(entries: Sequence[Entry]) -> tuple[Entry, ...]:
@@ -61,11 +80,7 @@ def _ledger_bytes(entries: Sequence[Entry]) -> bytes:
 
 
 def _changed_after_look(
-    entries: tuple[Entry, ...],
-    declared: dict[str, Contract],
-    contract: Contract,
-    digest: str,
-    declare_idx: int,
+    prefix: tuple[Entry, ...], declared: dict[str, Contract], contract: Contract, digest: str
 ) -> bool:
     current = contract.supersedes
     visited = {digest}
@@ -74,10 +89,10 @@ def _changed_after_look(
             return True
         visited.add(current)
         if any(
-            entry.kind == "look"
-            and entry.contract_digest == current
-            and entry.payload["truth_digest"] is not None
-            for entry in entries[:declare_idx]
+            e.kind == "look"
+            and e.contract_digest == current
+            and e.payload["truth_digest"] is not None
+            for e in prefix
         ):
             return True
         current = declared[current].supersedes
@@ -109,7 +124,7 @@ def _build_question(
         superseded_by=superseded_by,
         looks=len(look_rows),
         looks_with_truth=looks_with_truth,
-        changed_after_look=_changed_after_look(checked, declared_map, contract, digest, idx),
+        changed_after_look=_changed_after_look(checked[:idx], declared_map, contract, digest),
         results=results,
         reported=bool(results) or looks_with_truth == 0,
     )
@@ -131,35 +146,30 @@ def register(entries: Sequence[Entry]) -> tuple[Question, ...]:
 def render_register(entries: Sequence[Entry]) -> str:
     """Render the register of declared questions as deterministic Markdown."""
     questions = register(entries)
-    lines = ["# Questions declared in this ledger", ""]
     if not questions:
-        lines.append("No question is declared.")
-        return "\n".join(lines) + "\n"
-
+        return "# Questions declared in this ledger\n\nNo question is declared.\n"
     n_total = len(questions)
     n_looked = sum(1 for q in questions if q.looks_with_truth > 0)
     n_unreported = sum(1 for q in questions if not q.reported)
-    lines.extend(
-        [
-            f"This ledger declares {n_total} {'question' if n_total == 1 else 'questions'}.",
-            f"{n_looked} of them {'was' if n_looked == 1 else 'were'} looked at with truth.",
-            f"{n_unreported} of them {'remains' if n_unreported == 1 else 'remain'} unreported.",
-            "",
-            "| Contract | Digest | Declared | Looks | Truth looks | Results | Flags |",
-            "| --- | --- | --- | --- | --- | --- | --- |",
-        ]
-    )
+    lines = [
+        "# Questions declared in this ledger",
+        "",
+        f"This ledger declares {n_total} {'question' if n_total == 1 else 'questions'}.",
+        f"{n_looked} of them {'was' if n_looked == 1 else 'were'} looked at with truth.",
+        f"{n_unreported} of them {'remains' if n_unreported == 1 else 'remain'} unreported.",
+        "",
+        "| Contract | Digest | Declared | Looks | Truth looks | Results | Flags |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
     for q in questions:
         results_text = ", ".join(q.results) if q.results else "none"
-        flags: list[str] = []
-        if q.changed_after_look:
-            flags.append("changed after a look")
-        if not q.reported:
-            flags.append("not reported")
-        flags_text = ", ".join(flags) if flags else "-"
+        flags = [
+            *(["changed after a look"] if q.changed_after_look else []),
+            *(["not reported"] if not q.reported else []),
+        ]
         lines.append(
             f"| {q.contract_id} | {q.contract_digest[:12]} | {q.declared_ts} "
-            f"| {q.looks} | {q.looks_with_truth} | {results_text} | {flags_text} |"
+            f"| {q.looks} | {q.looks_with_truth} | {results_text} | {', '.join(flags) or '-'} |"
         )
     return "\n".join(lines) + "\n"
 
@@ -167,11 +177,10 @@ def render_register(entries: Sequence[Entry]) -> str:
 def anchor_statement(entries: Sequence[Entry]) -> bytes:
     """Build the canonical JSON anchor statement bytes for a ledger."""
     checked = _req_entries(entries)
-    head = checked[-1].hash if checked else GENESIS
     doc = {
         "schema": ANCHOR_SCHEMA,
         "entries": len(checked),
-        "head": head,
+        "head": checked[-1].hash if checked else GENESIS,
         "ledger_sha256": sha256_hex(_ledger_bytes(checked)),
     }
     return f"{canonical_json(doc)}\n".encode()
@@ -190,8 +199,8 @@ def _bad_const(token: str) -> Any:
     raise ValueError(f"non-JSON constant: {token!r}")
 
 
-def _anchor_result(status: CheckStatus, reason: str) -> CheckResult:
-    return CheckResult.model_construct(check="ledger.anchor", status=status, reason=reason)
+def _fail(reason: str) -> AnchorCheck:
+    return AnchorCheck(check="ledger.anchor", status=CheckStatus.FAIL, reason=reason)
 
 
 def _validate_anchor_fields(doc: dict[str, Any]) -> str:
@@ -226,30 +235,23 @@ def _parse_anchor(statement: bytes) -> tuple[dict[str, Any] | None, str]:
     return (None, err) if err else (doc, "")
 
 
-def check_anchor(entries: Sequence[Entry], statement: bytes) -> CheckResult:
+def check_anchor(entries: Sequence[Entry], statement: bytes) -> AnchorCheck:
     """Check whether entries begin with the ledger described by statement."""
     checked = _req_entries(entries)
     if not isinstance(statement, bytes):
         raise LedgerError("statement must be bytes")
     doc, err = _parse_anchor(statement)
     if doc is None:
-        return _anchor_result(CheckStatus.FAIL, err)
+        return _fail(err)
     count: int = doc["entries"]
     if count > len(checked):
-        return _anchor_result(
-            CheckStatus.FAIL, f"Anchor statement names {count} entries, ledger has {len(checked)}."
-        )
+        return _fail(f"Anchor statement names {count} entries, ledger has {len(checked)}.")
     expected_head = GENESIS if count == 0 else checked[count - 1].hash
     if doc["head"] != expected_head:
-        return _anchor_result(
-            CheckStatus.FAIL, f"Ledger head at entry {count} does not match statement head."
-        )
+        return _fail(f"Ledger head at entry {count} does not match statement head.")
     if doc["ledger_sha256"] != sha256_hex(_ledger_bytes(checked[:count])):
-        return _anchor_result(
-            CheckStatus.FAIL, f"SHA-256 of first {count} ledger entries does not match statement."
-        )
+        return _fail(f"SHA-256 of first {count} ledger entries does not match statement.")
     added = len(checked) - count
     noun = "line" if added == 1 else "lines"
-    return _anchor_result(
-        CheckStatus.PASS, f"Ledger matches anchor of {count} entries with {added} {noun} added."
-    )
+    reason = f"Ledger matches anchor of {count} entries with {added} {noun} added."
+    return AnchorCheck(check="ledger.anchor", status=CheckStatus.PASS, reason=reason)
