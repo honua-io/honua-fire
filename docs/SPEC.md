@@ -90,7 +90,7 @@ A changed contract is a new contract with `supersedes` set.
 - **Requirement.** One bundle format. `verify` checks every member against the manifest. `replay` recomputes cluster values, interval and verdict from the predictions and truth in the bundle, using the installed package, and compares them with the stored results. Tolerances are package constants. Every receipt states the level reached (section 9) and that a bundle shows consistency, not who made it.
 - **Prevents.** A bundle whose stored verdict does not follow from its own data. The earlier replay accepted invented results once the hashes were recomputed, and read its tolerance from the bundle under test.
 - **Tested by.** Editing stored results and fixing the hashes still fails replay. A tolerance written inside a bundle is ignored.
-- **Cannot catch.** Predictions that did not come from the model the RunRecord names.
+- **Cannot catch.** Predictions that did not come from the model the RunRecord names. **(v17)** Check results, reruns of the label test and a ledger that the producer made up: a replay recomputes the arithmetic from the data in the bundle and runs no check again (section 11, item 11).
 
 ### R9 Nothing invented
 - **Requirement.** A missing input, file or package MUST stop the step or yield `NOT_RUN` with a reason. No code path may put a default, a zero or a generated value in place of missing data. The only generated values in the package are the changed labels of the leak test, which are never scored. Data marked `synthetic` forces the `SYNTHETIC` stamp and the wording "demonstration on synthetic data".
@@ -207,7 +207,7 @@ The cards are standard files. The outside checker reads them from the publishers
 5. **Several comparisons.** `family_size` comparisons share alpha by division (Bonferroni).
 6. **Floor.** The number of clusters MUST be at least the smallest n for which 2^(1−n) is no more than alpha / family_size: 6 for one comparison at 0.05, 8 for four. Below that, no exact sign-flip test can reach the required level, and the interval would rest on the normal assumption alone.
 7. **Undefined clusters.** A cluster with no rows, or with one class under `auroc`, is undefined. It is listed in the claim and counts against `undefined_clusters_allowed`.
-8. **Reported with every result.** Wins, losses and ties by cluster, the worst cluster, the effect with each cluster left out in turn, and a sign-flip p-value as a cross-check that does not assume a normal shape (exact up to 20 clusters, Monte Carlo with a fixed seed above).
+8. **Reported with every result.** Wins, losses and ties by cluster, the worst cluster, the effect with each cluster left out in turn, and a sign-flip p-value as a cross-check that does not assume a normal shape (exact up to 20 clusters, Monte Carlo with a fixed seed above). **(v17)** The claim carries the lowest and the highest effect with one cluster left out and the sign-flip p-value, and the report prints them.
 9. **Second interval, on request.** A percentile bootstrap with a pinned algorithm, for re-deriving archived numbers. It never decides.
 10. **Calibration.** A slow test simulates cluster differences for 6, 8, 10, 15, 20, 30 and 50 clusters under normal, heavy-tailed and left-skewed shapes, at least 4,000 trials per cell, fixed seeds, and writes the table to a generated file. For the normal shape, in every cell: with no true effect the false "better" rate MUST be at most 3.3%, and with a planted effect the interval MUST contain it in 93.6% to 96.4% of trials. The other shapes are reported and quoted in section 11.
 11. **Design check.** The contract states the shape its owner assumes for the cluster differences when nothing is better: normal, heavy-tailed or left-skewed (rare large losses). The check `design.error_rate` simulates the deciding interval under that shape at the contract's smallest allowed number of clusters and at its level, with a fixed seed. When the false "better" rate is above alpha / family_size, the check is `FAIL` and no verdict on the effect exists. The shape is an assumption. It is frozen with the question and printed with every claim, and a reader who does not share it should not accept the claim.
@@ -216,7 +216,7 @@ Metric definitions: `rmse` is the square root of the mean squared error; `mae` t
 
 ## 8. Claim record
 
-Verdict, stamps, arms, metric and units, effect, interval, bar, the assumed shape of the cluster differences, number of clusters with wins and losses, worst cluster,
+Verdict, stamps, arms, metric and units, effect, interval, bar, the assumed shape of the cluster differences, number of clusters with wins and losses, worst cluster, the lowest and highest effect with one cluster left out, the sign-flip p-value,
 undefined clusters, checks with reasons, evidence level, contract digest, run id, generated wording, and a list of what the result does not show.
 A claim whose verdict comes from rows 1 to 3 of section 5 carries no effect, no interval and no win counts: a refused evaluation has no result to quote.
 
@@ -246,6 +246,9 @@ A claim whose verdict comes from rows 1 to 3 of section 5 carries no effect, no 
 8. One run record describes both arms. The tool cannot show that the two arms used the same information, only that neither forecast was issued after its unit's cutoff and that every declared input was out in time.
 9. An enrolment has no allowance for a label that never arrives. Such a study has to be declared again, and the new contract is exploratory.
 10. A bundle is identified by what its members hold, and every member is checked against the manifest. The bytes of the zip container around them (times, attributes and the fields no reader uses) are not checked, so two files that differ only there are the same bundle and both replay. Compare bundles by their manifest, not by the hash of the file.
+11. **(v17)** A replayed bundle proves the arithmetic: that the verdict follows from the predictions and the truth in it. It does not prove that the checks were honestly run. The producer runs the checks and the label test, supplies their results and keeps the ledger; a workspace restored from a copy forgets a look. Closing this needs a runner and a registry that the producer does not control, and those do not exist yet. Until they do, this project presents every result as exploratory, whatever stamp the claim carries.
+12. **(v17)** The interval treats clusters as independent replicates. Episodes that share one weather system, or fires of one season and region, are not independent, and the tool cannot test it. What makes the clusters independent is the owner's statement, not a result.
+13. **(v17)** A contract states the size of its family of comparisons, and the level is corrected for it. Nothing forces every member of the family to be reported: a reader has to ask for the others.
 
 ## 12. Change control
 
@@ -261,3 +264,5 @@ Version 12, 2026-12-15. Sections 6.1 and 6.4 name the contract of schema v4, its
 Version 13, 2026-12-15. Rule R12 states that the MCP server's workspace and policy are fixed when it is started and that it serves no network port.
 
 Version 14, 2026-12-15. Rule R12 names the stored sessions shipped with the package and what replaying them shows.
+
+Version 17, 2026-12-16. After an outside review. Rule R8 and section 11 state what a replay proves and what it does not (items 11 to 13: honest checks, independent clusters, the whole family). Sections 7 and 8: the claim carries the leave-one-out range and the sign-flip p-value, and the report prints them.

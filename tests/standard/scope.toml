@@ -141,7 +141,7 @@ BOOTSTRAP_RESAMPLES = 10000
 BOOTSTRAP_SEED = 20261214
 
 [constants."claims.py"]
-CLAIM_SCHEMA = "honua.fire.claim.v2"
+CLAIM_SCHEMA = "honua.fire.claim.v3"
 REQUIRED_CHECKS = [
   "fit.model", "fit.licence", "time.asof", "time.per_unit", "split.clusters_disjoint", "split.label_canary",
   "inputs.present", "population.complete", "design.error_rate", "ledger.recorded",

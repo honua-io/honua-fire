@@ -204,7 +204,7 @@ def compare(contract: Contract, predictions: PredictionSet, truth: TruthSet) -> 
 ## claims.py (rule R6)
 
 ```python
-CLAIM_SCHEMA = "honua.fire.claim.v2"      # (v11)
+CLAIM_SCHEMA = "honua.fire.claim.v3"      # (v17)
 REQUIRED_CHECKS = ("fit.model", "fit.licence", "time.asof", "time.per_unit", "split.clusters_disjoint", "split.label_canary",
                    "inputs.present", "population.complete", "design.error_rate", "ledger.recorded")      # (v10) time.per_unit, population.complete; (v11) design.error_rate
 
@@ -217,7 +217,7 @@ class CheckResult(BaseModel):  check: str; status: CheckStatus; reason: str = ""
 class Exposure(BaseModel):     declared_before_look: bool; clusters_seen_before: tuple[str, ...] = ()
 
 class Claim(BaseModel):
-    schema_version: Literal["honua.fire.claim.v2"]
+    schema_version: Literal["honua.fire.claim.v3"]
     contract_digest: str; contract_id: str; study_id: str; question: str; run_id: str
     verdict: Verdict; stamps: tuple[Stamp, ...]; reasons: tuple[str, ...]
     candidate: str; baseline: str; metric: Metric; units: str; rule: Rule; bar: float; level: float
@@ -225,6 +225,8 @@ class Claim(BaseModel):
     effect: float | None; interval_low: float | None; interval_high: float | None
     n_clusters: int | None; min_clusters: int; wins: int | None; losses: int | None; ties: int | None
     worst_cluster: str | None; worst_difference: float | None
+    leave_one_out_low: float | None; leave_one_out_high: float | None      # (v17) from the comparison
+    sign_flip_p: float | None; sign_flip_exact: bool | None                # (v17) from the comparison
     undefined_clusters: tuple[str, ...]
     checks: tuple[CheckResult, ...]
     wording: str
@@ -249,7 +251,7 @@ def format_number(value: float) -> str      # f"{value:+.4g}"
 `decide` refuses when the same check is given twice, when `truth_available` is true and there is no comparison, when it is false and there is one, when it is false under `hindcast` timing, and when `comparison.contract_digest` is not the digest of this contract. `build_claim` also refuses an empty `run_id`.
 **(v2)** `Claim.checks` holds the given results in the order of `REQUIRED_CHECKS`, whatever order they were given in.
 
-A claim whose verdict comes from steps 1 to 3 has no result to quote: its `effect`, `interval_low`, `interval_high`, `wins`, `losses`, `ties`, `worst_cluster` and `worst_difference` are `None`. `n_clusters` and `undefined_clusters` are kept when there is a comparison, because they explain the verdict.
+A claim whose verdict comes from steps 1 to 3 has no result to quote: its `effect`, `interval_low`, `interval_high`, `wins`, `losses`, `ties`, `worst_cluster`, `worst_difference` and **(v17)** `leave_one_out_low`, `leave_one_out_high`, `sign_flip_p` and `sign_flip_exact` are `None`. **(v17)** In every other claim the four are those of the comparison, unchanged. `n_clusters` and `undefined_clusters` are kept when there is a comparison, because they explain the verdict.
 
 Stamps, in this order:
 
@@ -742,6 +744,7 @@ NOT_SHOWN = (
     "A bundle shows that its parts agree with each other. It does not show who made it.",
     "The checks other than ledger.recorded are taken as stored. They are not run again.",
     "The predictions were not produced again from the recorded inputs.",
+    "The checks, the label test and the ledger are the producer's own. No one else ran them or holds a copy.",      # (v17)
 )
 
 class BundleError(ValueError)
@@ -1065,6 +1068,7 @@ def check_numbers(text: str, claims: Sequence[Claim]) -> tuple[Finding, ...]
 2. It contains the question; the claim's `wording`, unchanged; the text `Verdict: <verdict>`; every check's name and status, and its reason when it has one; every entry of the claim's and of the receipt's `does_not_show`; every note of the receipt; the name of the receipt's level; the full contract digest, `bundle_sha256` and `ledger_head`.
 3. At level `L1_INTACT` it contains "The results in this bundle were not recomputed."
    **(v9)** When the claim has them, it contains the text `<wins> wins, <losses> losses, <ties> ties`, and the worst cluster's id with `format_number` of its difference. The mean is never shown without the worst case beside it.
+   **(v17)** When the claim has them, it contains `format_number(leave_one_out_low)` and `format_number(leave_one_out_high)` in one sentence with the words "left out", and `f"{sign_flip_p:.4g}"` in one sentence with the words "sign-flip" and "exact" when `sign_flip_exact` is true, "Monte Carlo" when it is false.
 4. `check_numbers(render_report(claim, receipt), [claim])` is empty: a generated report holds no number that is not in its claim.
 5. The same claim and receipt always give the same text.
 
@@ -1079,7 +1083,7 @@ def check_numbers(text: str, claims: Sequence[Claim]) -> tuple[Finding, ...]
    Its text, for everything below, is the match without white space and with `−` written as `-`. Whole numbers count: "39 fires" is a number.
 3. **Backed word for word.** A number is backed when its text is the text of a number found, by steps 1 and 2, in one of these fields of one of the claims: `question`, `wording`, `units`, `candidate`, `baseline`, `contract_id`, `study_id`, `run_id`, an entry of `reasons` or of `does_not_show`, the `reason` of a check, **(v10)** `worst_cluster`.
 4. **Not a result.** A number whose text is digits only is passed over when it numbers a list or a heading (before it on the line stands only white space, or white space, `#` signs and white space; after it comes `.` or `)` and then white space or the end of the line), and when the run of ASCII letters that ends right before the white space in front of it is one of `IGNORED_AFTER`, in any case. A number with a sign, a decimal point, a comma, an exponent, `%` or `x` is never passed over.
-5. **Backed by a value.** The values of a claim are `effect`, `interval_low`, `interval_high`, `bar`, `level`, `1 - level`, `worst_difference`, `n_clusters`, `min_clusters`, `wins`, `losses` and `ties`, those that are not `None`. Take the commas out of the text, then an ending `%` or `x`; what is left is read as a `float`, `printed`. With `d` its number of decimals and `e` its exponent, 0 when it has none, `half = 0.5 * 10 ** (e - d)`. A value `v` backs the number when the gap between `printed` and `v` is at most `half * (1 + 1e-9)`: that is the value to the precision printed. For a number ending in `%` the value `100 * v` backs it as well. A number printed without a sign is compared by size: the gap is between `abs(printed)` and `abs(v)`. A number that is not finite as a `float`, or whose `half` is not finite, is backed by no value.
+5. **Backed by a value.** The values of a claim are `effect`, `interval_low`, `interval_high`, `bar`, `level`, `1 - level`, `worst_difference`, **(v17)** `leave_one_out_low`, `leave_one_out_high`, `sign_flip_p`, `n_clusters`, `min_clusters`, `wins`, `losses` and `ties`, those that are not `None`. Take the commas out of the text, then an ending `%` or `x`; what is left is read as a `float`, `printed`. With `d` its number of decimals and `e` its exponent, 0 when it has none, `half = 0.5 * 10 ** (e - d)`. A value `v` backs the number when the gap between `printed` and `v` is at most `half * (1 + 1e-9)`: that is the value to the precision printed. For a number ending in `%` the value `100 * v` backs it as well. A number printed without a sign is compared by size: the gap is between `abs(printed)` and `abs(v)`. A number that is not finite as a `float`, or whose `half` is not finite, is backed by no value.
 6. Every number that is not backed and not passed over is a `Finding`, in the order of the text.
 
 A derived number, such as a ratio of two values or a percentage change, is not in a claim and is a finding. So is a number from a source outside the bundles. `check_numbers` refuses `text` that is not text and `claims` that is not a list or a tuple of `Claim`.
@@ -1498,7 +1502,7 @@ What it writes, exactly:
 
 It refuses, with `ValueError`, and writes nothing: an `archive` that is not a folder or lacks one of the three files; a `workspace` that is not a `Workspace`; a CSV that lacks a column named above; a value that is not a finite number; two rows with one `unit_id`; a target file that exists. No value is filled in, clipped or dropped.
 
-The three contracts ask: hourly against daily weather with the same model type; GOES satellite features against none; real GOES features against the same features shuffled across days. They are exploratory and exempt the label test, with the reason that the archive holds the predictions but not what the producer would need to run again. Every claim therefore carries `EXPLORATORY`, `HINDCAST` and `NO_LEAK_TEST`. The contracts hold the enrolment digest and the cluster digest of the files `build.py` must write; a build that differs in one unit is refused by `population.complete` or `split.clusters_disjoint`.
+The three contracts ask: hourly against daily weather with the same model type; GOES satellite features against none; real GOES features against the same features shuffled across days. They are exploratory and exempt the label test. **(v17)** The reason, printed in every report, now says what the study is: an imported historical result. The archive holds the predictions but not what the producer would need to run again; the weather and satellite inputs were not read again; and the digests in the record are those of archive files, not of the original sources (the entry for `gridmet` carries the digest of the predictions file, and the satellite features have no source card). The three contracts changed for this, so their digests are new; no number of the study changes. `README.md` states the same in its first paragraph. Every claim therefore carries `EXPLORATORY`, `HINDCAST` and `NO_LEAK_TEST`. The contracts hold the enrolment digest and the cluster digest of the files `build.py` must write; a build that differs in one unit is refused by `population.complete` or `split.clusters_disjoint`.
 
 Tests of the study live in `tests/reference_study/` and carry the pytest marker `archive`. They read the archive from the folder named by the environment variable `FIRE_ARCHIVE` (the root of the research archive) and fail, not skip, when it is not set. The marker is left out of the default run (`addopts = "-m 'not slow and not archive'"`), so the ordinary suite needs no archive.
 
@@ -1525,3 +1529,13 @@ report.py: the number pattern finds a number that begins with its decimal point 
 physics: `relative_humidity_pct` returns exactly 100 at saturation.
 
 The package ships the empty marker file `py.typed` (listed in `scope.toml`).
+
+## Changes in version 17
+
+After an outside review. Small, and no verdict changes.
+
+claims.py: schema `honua.fire.claim.v3`; `Claim` carries `leave_one_out_low`, `leave_one_out_high`, `sign_flip_p` and `sign_flip_exact`, copied from the comparison, `None` where a claim has no result to quote.
+report.py: the report prints the three numbers; they are values of a claim for `check_numbers`.
+bundle.py: `NOT_SHOWN` has a fourth entry. A bundle written before this version holds a claim of schema v2 and does not replay: write it again.
+The reference study: the reason of the exemption in the three contracts says that the result is imported; the README says so too.
+No ceiling moves.
