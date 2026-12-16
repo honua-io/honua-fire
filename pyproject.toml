@@ -21,7 +21,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+mcp = [
+    "mcp>=2.3,<3",
+]
 dev = [
+    "mcp>=2.3,<3",
     "pytest>=8.3",
     "ruff>=0.6",
     "mypy>=1.11",
@@ -29,6 +33,7 @@ dev = [
 
 [project.scripts]
 honua-fire = "honua_fire.cli:main"
+honua-fire-mcp = "honua_fire.mcp:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/honua_fire"]

@@ -14,7 +14,7 @@ from honua_fire.contract import canonical_json
 from honua_fire.policy import Policy, default_policy, load_policy
 from honua_fire.workspace import Workspace, open_workspace
 
-__all__ = ["build_parser", "main"]
+__all__ = ["build_parser", "open_session", "main"]
 
 
 def _add_run_positionals(sub: argparse.ArgumentParser) -> None:
@@ -119,12 +119,17 @@ def _load_session_policy(policy_arg: str | None, workspace: Workspace) -> Policy
     return load_policy(policy_path)
 
 
-def _open_session(workspace_arg: str, policy_arg: str | None) -> steps.Session:
-    if not workspace_arg.strip():
+def open_session(workspace: str, policy: str | None) -> steps.Session:
+    """Open the workspace and policy as a Session, refusing in-workspace policies."""
+    if not isinstance(workspace, str):
+        raise ValueError("workspace must be text")
+    if policy is not None and not isinstance(policy, str):
+        raise ValueError("policy must be text or None")
+    if not workspace.strip():
         raise ValueError("workspace path must not be empty")
-    workspace = open_workspace(Path(workspace_arg))
-    policy = _load_session_policy(policy_arg, workspace)
-    return steps.Session(workspace=workspace, policy=policy)
+    ws = open_workspace(Path(workspace))
+    loaded_policy = _load_session_policy(policy, ws)
+    return steps.Session(workspace=ws, policy=loaded_policy)
 
 
 def _now(clock: Callable[[], datetime] | None) -> datetime:
@@ -204,7 +209,7 @@ def main(
         raise ValueError("clock must be callable or None")
     args = build_parser().parse_args(None if argv is None else list(argv))
     try:
-        session = _open_session(args.workspace, args.policy)
+        session = open_session(args.workspace, args.policy)
         outcome = _dispatch(session, args, clock)
     except (ValueError, OSError) as exc:
         err = {"error": type(exc).__name__, "message": str(exc)}

@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from honua_fire import steps
-from honua_fire.cli import build_parser, main
+from honua_fire.cli import build_parser, main, open_session
 from honua_fire.contract import (
     Arms,
     Contract,
@@ -886,3 +886,79 @@ def test_unexpected_non_value_or_os_error_is_not_caught(tmp_path: Path) -> None:
 
     with pytest.raises(RuntimeError, match="clock fault"):
         main(["--workspace", str(ws), "declare", "contract.json"], clock=_bad_clock)
+
+
+def test_open_session_accepts_outside_policy_and_outside_symlink_and_refuses_bad_args(
+    tmp_path: Path,
+) -> None:
+    """R12: open_session accepts default, outside file, and outside link; refuses bad inputs."""
+    ws = tmp_path / "ws_open"
+    ws.mkdir()
+    out_dir = tmp_path / "out_pol"
+    out_dir.mkdir()
+    policy_doc = {
+        "licences_allowed": ["apache-2.0", "noaa-nodd"],
+        "network_hosts": [],
+        "spend_cap_usd": 0.0,
+    }
+    outside_policy = out_dir / "policy.json"
+    _write_json(outside_policy, policy_doc)
+    outside_link = out_dir / "policy_link.json"
+    outside_link.symlink_to(outside_policy)
+    outside_dir_link = tmp_path / "out_dir_link"
+    outside_dir_link.symlink_to(out_dir)
+
+    # Default policy
+    sess_default = open_session(str(ws), None)
+    assert sess_default.workspace.root == ws.resolve()
+    assert sess_default.policy == default_policy()
+
+    # Plain outside policy file
+    sess_out = open_session(str(ws), str(outside_policy))
+    assert sess_out.policy.licences_allowed == ("apache-2.0", "noaa-nodd")
+
+    # Outside symlink pointing to outside policy file (owed from stage 5b)
+    sess_link = open_session(str(ws), str(outside_link))
+    assert sess_link.policy == sess_out.policy
+
+    # Outside policy reached through outside directory symlink
+    sess_dir_link = open_session(str(ws), str(outside_dir_link / "policy.json"))
+    assert sess_dir_link.policy == sess_out.policy
+
+    # Inside file, link inside->outside, link outside->inside, and dir link inside->outside
+    inside_policy = ws / "policy.json"
+    _write_json(inside_policy, policy_doc)
+    link_in_to_out = ws / "link_out.json"
+    link_in_to_out.symlink_to(outside_policy)
+    link_out_to_in = out_dir / "link_in.json"
+    link_out_to_in.symlink_to(inside_policy)
+    dir_link_in = ws / "dir_link"
+    dir_link_in.symlink_to(out_dir)
+    for bad_policy in (
+        str(inside_policy),
+        str(link_in_to_out),
+        str(link_out_to_in),
+        str(dir_link_in / "policy.json"),
+    ):
+        with pytest.raises(ValueError, match="outside workspace"):
+            open_session(str(ws), bad_policy)
+
+    # Missing policy file outside workspace raises FileNotFoundError
+    with pytest.raises(FileNotFoundError):
+        open_session(str(ws), str(out_dir / "missing.json"))
+
+    # Missing workspace folder or empty path raises ValueError
+    with pytest.raises(ValueError):
+        open_session(str(tmp_path / "missing_ws"), None)
+    with pytest.raises(ValueError):
+        open_session("   ", None)
+    with pytest.raises(ValueError):
+        open_session(str(ws), "   ")
+
+    # Arguments of the wrong kind raise ValueError
+    for bad_ws in (ws, 123, None, True, b"."):
+        with pytest.raises(ValueError):
+            open_session(bad_ws, None)  # type: ignore[arg-type]
+    for bad_pol in (outside_policy, 123, False, ["policy.json"]):
+        with pytest.raises(ValueError):
+            open_session(str(ws), bad_pol)  # type: ignore[arg-type]
