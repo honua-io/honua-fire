@@ -1,7 +1,7 @@
 # honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b, 4c, 5a, 5c, 5d, 5e, 5b, 5g, 5h, 6, 6b, 6c and 6d
 
 Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build.
-Version 21. Text marked **(v21)** is new since version 20, **(v20)** since version 19, **(v19)** since version 18, **(v18)** or **(v17)** since version 16; **(v16)** to **(v2)** mark what those versions brought. The last sections list every change.
+Version 22. Text marked **(v22)** is new since version 21, **(v21)** since version 20, **(v20)** since version 19, **(v19)** since version 18, **(v18)** or **(v17)** since version 16; **(v16)** to **(v2)** mark what those versions brought. The last sections list every change.
 
 It lists every public name of the modules built so far. Each module sets `__all__` to exactly the names listed for it.
 `tests/standard/test_api.py` checks this, and the values of the public constants. Everything else starts with an underscore.
@@ -1344,7 +1344,8 @@ The fine fuel step goes as the procedure prints it: drying by equations 6 and 8 
 `tests/standard/scope.toml` lists each with its SHA-256, and `tests/standard/test_data.py` checks that the two folders hold exactly those files.
 Each card was read from its publisher's pages by the outside checker on the day its citations give.
 **(v21)** A third model card, `aifs_single_1_1` (ECMWF's AIFS Single 1.1), for the first study that asks a model for
-humidity and rain at 2 metres. Its `lead` is `None`: the publisher states no forecast length.
+humidity and rain at 2 metres. **(v22)** Its `lead` is 6 to 240 hours in steps of 6: the publisher states no longest forecast, and the card takes the range
+it scored. Version 21 gave `None`, with which `fit.model` cannot be run for any plan that asks for a lead.
 
 ## Generated file: docs/generated/calibration.json
 
@@ -1660,3 +1661,7 @@ Stage 6d, fix 1: `check_anchor` returns the new `AnchorCheck` (a `CheckResult` c
 ## Changes in version 21
 
 Stage 6e: the model card `aifs_single_1_1`. No module changes.
+
+## Changes in version 22
+
+Stage 6e, fix 1: the lead range of the card `aifs_single_1_1`.

@@ -25,7 +25,7 @@ outputs:
                 tp06, cp06, u100m, v100m, ssrd06, strd06, tcc, hcc, mcc, lcc, ro06, sf06]
   grid: "N320 reduced Gaussian grid, approximately 0.25 degree"
   area: {west: -180.0, south: -90.0, east: 180.0, north: 90.0}
-lead: null
+lead: {min_hours: 6, max_hours: 240, step_hours: 6}
 training: {start: "1979-01-01", end: "2022-12-31"}
 evaluated: {start: "2022-01-01", end: "2022-12-31"}
 licence: cc-by-4.0
@@ -53,6 +53,16 @@ citations:
     read_on: "2026-12-16"
     read_by: outside checker
     says: "are interpolated from their native O1280 resolution (approximately 0.1 degree) down to N320 (approximately 0.25 degree)."
+  - field: lead
+    url: "https://huggingface.co/ecmwf/aifs-single-1.1/raw/main/README.md"
+    read_on: "2026-12-16"
+    read_by: outside checker
+    says: "AIFS is trained to produce 6-hour forecasts."
+  - field: lead
+    url: "https://huggingface.co/ecmwf/aifs-single-1.1/raw/main/README.md"
+    read_on: "2026-12-16"
+    read_by: outside checker
+    says: "The scorecard show relative score changes as function of lead time (day 1 to 10)"
   - field: training
     url: "https://huggingface.co/ecmwf/aifs-single-1.1/raw/main/README.md"
     read_on: "2026-12-16"
@@ -77,7 +87,7 @@ notes:
   - "The publisher gives years. The card takes whole calendar years."
   - "The year the publisher evaluated on, 2022, is also a year it trained on."
   - "After ERA5 the model was tuned on ECMWF's operational analyses of 2016 to 2022, a source that has no card here."
-  - "The page states no forecast length. Its scorecards cover day 1 to 10."
+  - "The page states no longest forecast. The card takes the range the publisher scored, day 1 to 10, in the model's steps of 6 hours."
   - "Variable names are those of earth2studio 1.0. Sums over six hours end in 06. The table cells are quoted with their spacing reduced, and the page's formula markup for degrees is written out."
   - "The model takes the state at two times, six hours apart."
   - "The publisher says users will be unable to exactly reproduce an official forecast because of the non-determinism of GPUs."
