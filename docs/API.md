@@ -1,7 +1,7 @@
-# honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b, 4c, 5a, 5c, 5d, 5e, 5b, 5g, 5h, 6, 6b, 6c and 6d
+# honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b, 4c, 5a, 5c, 5d, 5e, 5b, 5g, 5h, 6, 6b, 6c, 6d, 6e and 6f
 
 Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build.
-Version 22. Text marked **(v22)** is new since version 21, **(v21)** since version 20, **(v20)** since version 19, **(v19)** since version 18, **(v18)** or **(v17)** since version 16; **(v16)** to **(v2)** mark what those versions brought. The last sections list every change.
+Version 23. Text marked **(v23)** is new since version 22, **(v22)** since version 21, **(v21)** since version 20, **(v20)** since version 19, **(v19)** since version 18, **(v18)** or **(v17)** since version 16; **(v16)** to **(v2)** mark what those versions brought. The last sections list every change.
 
 It lists every public name of the modules built so far. Each module sets `__all__` to exactly the names listed for it.
 `tests/standard/test_api.py` checks this, and the values of the public constants. Everything else starts with an underscore.
@@ -1608,6 +1608,77 @@ The three contracts ask: hourly against daily weather with the same model type; 
 
 Tests of the study live in `tests/reference_study/` and carry the pytest marker `archive`. They read the archive from the folder named by the environment variable `FIRE_ARCHIVE` (the root of the research archive) and fail, not skip, when it is not set. The marker is left out of the default run (`addopts = "-m 'not slow and not archive'"`), so the ordinary suite needs no archive.
 
+## The forecast study, `studies/dfmc_forecast/` (stage 6f) **(v23)**
+
+The first new study. It asks how well a weather forecast, put through a simple drying model, predicts the ten-hour fuel stick of a weather station two to five days ahead. This section is the producer: it turns saved weather forecasts into a prediction set and a run record. It fetches nothing, starts no model, and does not evaluate. The contracts come later, from the outside checker.
+
+```
+studies/dfmc_forecast/produce.py     yours, at most 240 lines
+studies/dfmc_forecast/README.md      yours, at most 30 lines, no result number
+tests/reference_study/test_forecast.py   yours
+```
+
+```python
+FORECAST_ARMS = ("aifs", "gfs")
+PERSISTENCE = "persistence"
+STEP_HOURS = 6
+LEADS = tuple(range(48, 121, 6))
+TIMELAG_HOURS = 10.0
+FLOOR_PCT = 0.5
+
+@dataclass(frozen=True)
+class Raw:
+    enrolment: Enrolment
+    values: Mapping[str, Mapping[str, float]]     # arm -> unit_id -> uncorrected prediction, percent
+    inputs: tuple[InputUse, ...]
+    area: Area
+
+def hourly(marks: Mapping[int, tuple[float, float]], last: int) -> dict[int, tuple[float, float]]
+def drive(start_pct: float, weather: Mapping[int, tuple[float, float]], offset_pct: float) -> dict[int, float]
+def training_weeks(week: str, weeks: Collection[str]) -> tuple[str, ...]
+def raw_forecasts(folder: Path, arms: Sequence[str], offset_pct: float) -> Raw
+def produce(raw: Raw, truth: TruthSet, *, run_id: str, weights_sha256: str | None, clock: Callable[[], datetime],
+            clusters: Sequence[str] | None = None) -> tuple[RunRecord, PredictionSet]
+```
+
+`produce.py` sets `__all__` to these names. Every refusal is a `ValueError`. Nothing missing is filled, skipped or replaced.
+
+**The truth stays out of the model.** The stick reading at a start is known when the forecast is made, and the same reading is the label of an earlier forecast. So `raw_forecasts` takes start readings from a file of their own and has no truth argument, and `produce` uses the truth for the mean error and for nothing else.
+
+**The folder** holds `enrolment.parquet` (an `Enrolment`, read with `read_enrolment`), `starts.parquet` and `weather_<arm>.parquet` for each arm asked for. The two kinds of table have exactly these columns, in any order:
+
+| File | Columns |
+|---|---|
+| `starts.parquet` | `station` string, `init_at` timestamp[us, UTC], `lat`, `lon`, `stick_pct`, `t_c`, `rh_pct` float64 |
+| `weather_<arm>.parquet` | `station` string, `init_at` timestamp[us, UTC], `lead_hours` int64, `t2m_k`, `d2m_k` float64 |
+
+Refused: a file that is missing or is not Parquet; a column missing, unknown or of another type; a null; a number that is not finite; two rows with the same station and start (and lead); a `stick_pct` not above zero; an `rh_pct` outside 0 to 100; a `lead_hours` that is not one of 6, 12, ..., 120; a station that does not match `[a-z0-9_]+`; a station with two positions. Rows that no enrolled unit needs are allowed and not used.
+
+**Units.** A `unit_id` is `raws:<station>@<valid time as YYYYMMDDTHHMMZ>/f<lead, three digits>`. A `cluster_id` is `week:<YYYY-MM-DD>`, the Monday of the week (UTC) that holds the valid time. Refused: a unit or cluster of another form, a lead outside `LEADS`, a valid time that differs from the enrolled `valid_at`, a date that is not a Monday, a valid time outside its week. The start of a unit is its valid time minus its lead.
+
+**`hourly`** gives temperature in degrees Celsius and relative humidity in percent at every hour 1 to `last`: the value of a mark at a mark, and between two marks the straight line between them, each of the two numbers by itself. The marks must hold hour 0 and every sixth hour to `last`; other keys above `last` are ignored. Refused: a missing mark, a `last` that is not a positive multiple of 6.
+
+**The marks of a forecast arm**: at hour 0 the station's own `t_c` and `rh_pct` from `starts.parquet`; at each later mark `t2m_k` minus 273.15, and `relative_humidity_pct` of it and of `d2m_k` minus 273.15, the dewpoint first lowered to the temperature when it lies above it.
+
+**`drive`** steps the moisture hour by hour from `start_pct`. In each hour, with that hour's weather: `d = max(emc_drying_pct(t, rh) - offset_pct, FLOOR_PCT)` and `w = max(emc_wetting_pct(t, rh) - offset_pct, FLOOR_PCT)`. The target is `d` when the moisture is above `d`; otherwise `w` when it is below `w`; otherwise the moisture itself. The new moisture is `moisture_after_pct(moisture, target, 1.0, TIMELAG_HOURS)`. It returns the moisture after every hour of `weather`, whose keys must be 1, 2, ..., n with no gap. The functions are those of `honua_fire.physics`; no formula is written again here. `offset_pct` is a finite number.
+
+**`raw_forecasts`** gives for each arm of `arms`, and for `PERSISTENCE` always, one value for every enrolled unit. A forecast arm: the result of `drive` at the unit's lead. Persistence: the `stick_pct` of the unit's start. Each start of a station is driven once, not once for every lead. A unit whose start is missing, or whose arm lacks a mark from 6 hours to its lead, is refused by name. `arms` is one or both of `FORECAST_ARMS`, without repeats. `area` is the smallest box around the stations of the enrolled units.
+
+**`inputs`**, sorted by source, each with `latest_offset_hours` `None` and as `digest` the SHA-256 of the file it came from: `iem_hads` for `starts.parquet`, from the earliest to the latest start used; `era5` for `weather_aifs.parquet`, from six hours before the earliest start (the model reads two states) to the latest; `gfs` for `weather_gfs.parquet`, from the earliest to the latest start.
+
+**`training_weeks(week, weeks)`** gives, sorted, the weeks whose Monday is more than seven days from the Monday of `week`: not the week itself and not its neighbours, which share forecast starts with it. Fewer than two are refused.
+
+**`produce`** corrects and records.
+
+- The truth must hold exactly the enrolled units, each in its enrolled cluster, in the units `percent`.
+- For a scored week and a forecast arm, the error of one other week is the mean of raw minus truth over its units. The correction is the plain mean of those weekly errors over `training_weeks` of the scored week, so every week counts the same. The prediction is raw minus correction. It is not clipped. Persistence is not corrected.
+- `clusters` names the weeks to score; `None` is all. The correction of a week does not depend on which weeks are asked for.
+- Predictions: units `percent`, `synthetic` that of the truth, the columns without `issued_at`, the arms of `raw.values`.
+- Record: `fitted` true; one fold for each scored week, in order, with `training_weeks` as `fitted_on` and `labels_until` `None`; `label_version` that of the truth; `seed` and `cost` `None`; `device` `cpu`; `code_version` `studies/dfmc_forecast`; `code_digest` the SHA-256 of `produce.py`; `synthetic` that of the truth; `inputs` those of `raw`; the two times from `clock`, called once at the beginning and once at the end.
+- Plan: `valid_from` and `valid_to` the earliest and latest enrolled `valid_at`; `input_sources` the sources of `inputs`. With the arm `aifs`: model card `aifs_single_1_1`, model inputs `era5`, variables `d2m` and `t2m`, lead hours 6, 12, ..., 120, and the area; `weights_sha256` is required and `weights_licence` is `cc-by-4.0`. Without it: no model card, and the five fields that go with one are empty; a `weights_sha256` is refused.
+
+**Your tests** run offline on tables they write themselves, made up and `synthetic`. At least: each function against values worked out by hand or by a second way of computing in the test; every refusal above; that a changed label in a scored week changes no prediction of that week, and in a week three weeks away does; that `check_label_canary` passes on the producer with reruns made from `canary_tasks`, and fails for a producer that uses all weeks for the correction; that `check_fit` of the AIFS plan passes against the shipped cards for a scored period after 2022.
+
 ## Changes in version 15
 
 Stage 6, the reference study. No module of the package changes.
@@ -1665,3 +1736,7 @@ Stage 6e: the model card `aifs_single_1_1`. No module changes.
 ## Changes in version 22
 
 Stage 6e, fix 1: the lead range of the card `aifs_single_1_1`.
+
+## Changes in version 23
+
+Stage 6f: the source card `data/source_cards/iem_hads.yaml` and the producer of the forecast study, `studies/dfmc_forecast/`. No module changes.

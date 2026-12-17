@@ -1,0 +1,18 @@
+# Standard file, owned by the outside checker. Commit unchanged.
+# Each field repeats what the publisher states. Citations give the page, the day read and the words relied on.
+id: iem_hads
+name: DCP/HADS station observations, Iowa Environmental Mesonet archive
+publisher: Iowa Environmental Mesonet, Iowa State University
+kind: observation
+licence: us-public-domain
+delay_hours: null
+citations:
+  - field: licence
+    url: "https://mesonet.agron.iastate.edu/disclaimer.php"
+    read_on: "2026-12-17"
+    read_by: outside checker
+    says: "The materials found on this website are in the public domain and may be used freely by anyone for any lawful purpose."
+notes:
+  - "The page says public domain without naming a licence; the licence id is the checker's reading of those words."
+  - "The publisher gives the data without any warranty of accuracy."
+  - "No delay in hours was read, so delay_hours is empty: a forecast-mode study cannot take an observation as known at a stated hour."
