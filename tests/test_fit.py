@@ -587,3 +587,44 @@ def test_aifs_single_1_1_training_years_and_lead_range() -> None:
     assert m_lead.status == CheckStatus.FAIL
     assert "246" in m_lead.reason
     assert l_lead.status == CheckStatus.PASS
+
+
+def test_aifs_single_1_1_weights_hash_in_check_fit_record() -> None:
+    """R2: check_fit_record passes fit.model for AIFS card hash and fails for another hash."""
+    ctr = _contract()
+    cards = load_model_cards()
+    sources = load_source_cards()
+    allowed = ("cc-by-4.0",)
+    card_sha = cards["aifs_single_1_1"].weights.sha256
+    assert card_sha == "6acedcd2baee0e4a9ac6e8a9193b594247305801a26932aca5a3dee49ac3da8c"
+
+    plan = _plan(
+        model_card="aifs_single_1_1",
+        model_inputs=["era5"],
+        input_sources=["era5"],
+        variables=["t2m", "d2m", "tp06"],
+        area={"west": -125.0, "south": 32.0, "east": -114.0, "north": 42.0},
+        lead_hours=[6, 24, 240],
+        valid_from="2023-08-01T00:00:00Z",
+        valid_to="2023-08-10T00:00:00Z",
+    )
+    preds = _preds(
+        datetime(2023, 8, 2, 0, 0, tzinfo=UTC),
+        datetime(2023, 8, 1, 0, 0, tzinfo=UTC),
+    )
+
+    rec_match = _record(plan, weights_sha256=card_sha, weights_licence="cc-by-4.0")
+    m_match, l_match = check_fit_record(ctr, rec_match, preds, cards, sources, allowed)
+    assert m_match.check == "fit.model"
+    assert m_match.status == CheckStatus.PASS
+    assert m_match.stamp is None
+    assert m_match.reason == ""
+    assert l_match.status == CheckStatus.PASS
+
+    rec_other = _record(plan, weights_sha256=HEX_C, weights_licence="cc-by-4.0")
+    m_other, l_other = check_fit_record(ctr, rec_other, preds, cards, sources, allowed)
+    assert m_other.check == "fit.model"
+    assert m_other.status == CheckStatus.FAIL
+    assert card_sha in m_other.reason
+    assert HEX_C in m_other.reason
+    assert l_other.status == CheckStatus.PASS
