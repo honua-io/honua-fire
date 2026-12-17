@@ -535,8 +535,8 @@ def test_shipped_cards_catch_the_two_real_project_mistakes() -> None:
     assert l_fcn.status == CheckStatus.PASS
 
 
-def test_aifs_single_1_1_training_years_refused_and_later_period_passes() -> None:
-    """R2: fit refuses aifs_single_1_1 inside its training years and passes after them."""
+def test_aifs_single_1_1_training_years_and_lead_range() -> None:
+    """R2: fit checks training years and lead range 6..240h for aifs_single_1_1."""
     ctr = _contract()
     cards = load_model_cards()
     sources = load_source_cards()
@@ -548,7 +548,7 @@ def test_aifs_single_1_1_training_years_refused_and_later_period_passes() -> Non
         input_sources=["era5"],
         variables=["t2m", "d2m", "tp06"],
         area={"west": -125.0, "south": 32.0, "east": -114.0, "north": 42.0},
-        lead_hours=[],
+        lead_hours=[6, 24],
         valid_from="2022-08-01T00:00:00Z",
         valid_to="2022-08-10T00:00:00Z",
     )
@@ -563,7 +563,7 @@ def test_aifs_single_1_1_training_years_refused_and_later_period_passes() -> Non
         input_sources=["era5"],
         variables=["t2m", "d2m", "tp06"],
         area={"west": -125.0, "south": 32.0, "east": -114.0, "north": 42.0},
-        lead_hours=[],
+        lead_hours=[6, 24, 240],
         valid_from="2023-08-01T00:00:00Z",
         valid_to="2023-08-10T00:00:00Z",
     )
@@ -572,3 +572,18 @@ def test_aifs_single_1_1_training_years_refused_and_later_period_passes() -> Non
     assert m_after.stamp is None
     assert m_after.reason == ""
     assert l_after.status == CheckStatus.PASS
+
+    plan_lead_too_long = _plan(
+        model_card="aifs_single_1_1",
+        model_inputs=["era5"],
+        input_sources=["era5"],
+        variables=["t2m", "d2m", "tp06"],
+        area={"west": -125.0, "south": 32.0, "east": -114.0, "north": 42.0},
+        lead_hours=[246],
+        valid_from="2023-08-01T00:00:00Z",
+        valid_to="2023-08-10T00:00:00Z",
+    )
+    m_lead, l_lead = check_fit(ctr, plan_lead_too_long, cards, sources, allowed)
+    assert m_lead.status == CheckStatus.FAIL
+    assert "246" in m_lead.reason
+    assert l_lead.status == CheckStatus.PASS
