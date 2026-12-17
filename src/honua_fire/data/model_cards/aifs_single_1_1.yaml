@@ -1,0 +1,84 @@
+# Standard file, owned by the outside checker. Commit unchanged.
+# Each field repeats what the publisher states. Citations give the page, the day read and the words relied on.
+id: aifs_single_1_1
+name: AIFS Single
+publisher: ECMWF
+version: v1.1
+inputs:
+  - source: era5
+    variables: [u10m, v10m, d2m, t2m, msl, skt, sp, tcw, swvl1, swvl2, stl1, stl2,
+                q50, q100, q150, q200, q250, q300, q400, q500, q600, q700, q850, q925, q1000,
+                t50, t100, t150, t200, t250, t300, t400, t500, t600, t700, t850, t925, t1000,
+                u50, u100, u150, u200, u250, u300, u400, u500, u600, u700, u850, u925, u1000,
+                v50, v100, v150, v200, v250, v300, v400, v500, v600, v700, v850, v925, v1000,
+                w50, w100, w150, w200, w250, w300, w400, w500, w600, w700, w850, w925, w1000,
+                z50, z100, z150, z200, z250, z300, z400, z500, z600, z700, z850, z925, z1000,
+                lsm, sdor, slor, z]
+outputs:
+  variables: [u10m, v10m, d2m, t2m, msl, skt, sp, tcw, swvl1, swvl2, stl1, stl2,
+                q50, q100, q150, q200, q250, q300, q400, q500, q600, q700, q850, q925, q1000,
+                t50, t100, t150, t200, t250, t300, t400, t500, t600, t700, t850, t925, t1000,
+                u50, u100, u150, u200, u250, u300, u400, u500, u600, u700, u850, u925, u1000,
+                v50, v100, v150, v200, v250, v300, v400, v500, v600, v700, v850, v925, v1000,
+                w50, w100, w150, w200, w250, w300, w400, w500, w600, w700, w850, w925, w1000,
+                z50, z100, z150, z200, z250, z300, z400, z500, z600, z700, z850, z925, z1000,
+                tp06, cp06, u100m, v100m, ssrd06, strd06, tcc, hcc, mcc, lcc, ro06, sf06]
+  grid: "N320 reduced Gaussian grid, approximately 0.25 degree"
+  area: {west: -180.0, south: -90.0, east: 180.0, north: 90.0}
+lead: null
+training: {start: "1979-01-01", end: "2022-12-31"}
+evaluated: {start: "2022-01-01", end: "2022-12-31"}
+licence: cc-by-4.0
+weights:
+  location: "https://huggingface.co/ecmwf/aifs-single-1.1"
+  sha256: null
+citations:
+  - field: inputs
+    url: "https://huggingface.co/ecmwf/aifs-single-1.1/raw/main/README.md"
+    read_on: "2026-12-16"
+    read_by: outside checker
+    says: "AIFS is trained to produce 6-hour forecasts. It receives as input a representation of the atmospheric states"
+  - field: inputs
+    url: "https://huggingface.co/ecmwf/aifs-single-1.1/raw/main/README.md"
+    read_on: "2026-12-16"
+    read_by: outside checker
+    says: "Surface pressure, mean sea-level pressure, skin temperature, 2 m temperature, 2 m dewpoint temperature, 10 m horizontal wind components, total column water | Surface | Both"
+  - field: outputs
+    url: "https://huggingface.co/ecmwf/aifs-single-1.1/raw/main/README.md"
+    read_on: "2026-12-16"
+    read_by: outside checker
+    says: "Total precipitation, convective precipitation | Surface | Output"
+  - field: outputs
+    url: "https://huggingface.co/ecmwf/aifs-single-1.1/raw/main/README.md"
+    read_on: "2026-12-16"
+    read_by: outside checker
+    says: "are interpolated from their native O1280 resolution (approximately 0.1 degree) down to N320 (approximately 0.25 degree)."
+  - field: training
+    url: "https://huggingface.co/ecmwf/aifs-single-1.1/raw/main/README.md"
+    read_on: "2026-12-16"
+    read_by: outside checker
+    says: "Pre-training: It was performed on ERA5 for the years 1979 to 2022 with a cosine learning rate (LR) schedule"
+  - field: training
+    url: "https://huggingface.co/ecmwf/aifs-single-1.1/raw/main/README.md"
+    read_on: "2026-12-16"
+    read_by: outside checker
+    says: "release we have done the fine-tunning from 2016 to 2022."
+  - field: evaluated
+    url: "https://huggingface.co/ecmwf/aifs-single-1.1/raw/main/README.md"
+    read_on: "2026-12-16"
+    read_by: outside checker
+    says: "AIFS is evaluated against ECMWF IFS (Integrated Forecast System) for 2022."
+  - field: licence
+    url: "https://huggingface.co/ecmwf/aifs-single-1.1/raw/main/README.md"
+    read_on: "2026-12-16"
+    read_by: outside checker
+    says: "These model weights are published under a Creative Commons Attribution 4.0 International (CC BY 4.0)."
+notes:
+  - "The publisher gives years. The card takes whole calendar years."
+  - "The year the publisher evaluated on, 2022, is also a year it trained on."
+  - "After ERA5 the model was tuned on ECMWF's operational analyses of 2016 to 2022, a source that has no card here."
+  - "The page states no forecast length. Its scorecards cover day 1 to 10."
+  - "Variable names are those of earth2studio 1.0. Sums over six hours end in 06. The table cells are quoted with their spacing reduced, and the page's formula markup for degrees is written out."
+  - "The model takes the state at two times, six hours apart."
+  - "The publisher says users will be unable to exactly reproduce an official forecast because of the non-determinism of GPUs."
+  - "The weights file is a Python pickle. No weights hash was read; the repository was at commit 049b9ab1ccac3382b6332870ae550fd20a432faf on the day read."
