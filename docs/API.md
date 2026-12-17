@@ -1,7 +1,7 @@
 # honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b, 4c, 5a, 5c, 5d, 5e, 5b, 5g, 5h, 6, 6b, 6c, 6d, 6e and 6f
 
 Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build.
-Version 23. Text marked **(v23)** is new since version 22, **(v22)** since version 21, **(v21)** since version 20, **(v20)** since version 19, **(v19)** since version 18, **(v18)** or **(v17)** since version 16; **(v16)** to **(v2)** mark what those versions brought. The last sections list every change.
+Version 24. Text marked **(v24)** is new since version 23, **(v23)** since version 22, **(v22)** since version 21, **(v21)** since version 20, **(v20)** since version 19, **(v19)** since version 18, **(v18)** or **(v17)** since version 16; **(v16)** to **(v2)** mark what those versions brought. The last sections list every change.
 
 It lists every public name of the modules built so far. Each module sets `__all__` to exactly the names listed for it.
 `tests/standard/test_api.py` checks this, and the values of the public constants. Everything else starts with an underscore.
@@ -1675,7 +1675,7 @@ Refused: a file that is missing or is not Parquet; a column missing, unknown or 
 - `clusters` names the weeks to score; `None` is all. The correction of a week does not depend on which weeks are asked for.
 - Predictions: units `percent`, `synthetic` that of the truth, the columns without `issued_at`, the arms of `raw.values`.
 - Record: `fitted` true; one fold for each scored week, in order, with `training_weeks` as `fitted_on` and `labels_until` `None`; `label_version` that of the truth; `seed` and `cost` `None`; `device` `cpu`; `code_version` `studies/dfmc_forecast`; `code_digest` the SHA-256 of `produce.py`; `synthetic` that of the truth; `inputs` those of `raw`; the two times from `clock`, called once at the beginning and once at the end.
-- Plan: `valid_from` and `valid_to` the earliest and latest enrolled `valid_at`; `input_sources` the sources of `inputs`. With the arm `aifs`: model card `aifs_single_1_1`, model inputs `era5`, variables `d2m` and `t2m`, lead hours 6, 12, ..., 120, and the area; `weights_sha256` is required and `weights_licence` is `cc-by-4.0`. Without it: no model card, and the five fields that go with one are empty; a `weights_sha256` is refused.
+- Plan: `valid_from` and `valid_to` the earliest and latest enrolled `valid_at`; `input_sources` the sources of `inputs`. With the arm `aifs`: model card `aifs_single_1_1`, model inputs `era5`, variables `d2m` and `t2m`, lead hours 6, 12, ..., 120, and the area; `weights_sha256` is required, **(v24)** the hash of the checkpoint file as the card gives it, and `weights_licence` is `cc-by-4.0`. Without it: no model card, and the five fields that go with one are empty; a `weights_sha256` is refused.
 
 **Your tests** run offline on tables they write themselves, made up and `synthetic`. At least: each function against values worked out by hand or by a second way of computing in the test; every refusal above; that a changed label in a scored week changes no prediction of that week, and in a week three weeks away does; that `check_label_canary` passes on the producer with reruns made from `canary_tasks`, and fails for a producer that uses all weeks for the correction; that `check_fit` of the AIFS plan passes against the shipped cards for a scored period after 2022.
 
@@ -1740,3 +1740,7 @@ Stage 6e, fix 1: the lead range of the card `aifs_single_1_1`.
 ## Changes in version 23
 
 Stage 6f: the source card `data/source_cards/iem_hads.yaml` and the producer of the forecast study, `studies/dfmc_forecast/`. No module changes.
+
+## Changes in version 24
+
+Stage 6g: the card `aifs_single_1_1` states the publisher's hash of the weights file, so that a run can be tied to the card. No module changes.

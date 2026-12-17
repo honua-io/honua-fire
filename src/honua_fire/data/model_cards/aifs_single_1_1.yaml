@@ -31,7 +31,7 @@ evaluated: {start: "2022-01-01", end: "2022-12-31"}
 licence: cc-by-4.0
 weights:
   location: "https://huggingface.co/ecmwf/aifs-single-1.1"
-  sha256: null
+  sha256: "6acedcd2baee0e4a9ac6e8a9193b594247305801a26932aca5a3dee49ac3da8c"
 citations:
   - field: inputs
     url: "https://huggingface.co/ecmwf/aifs-single-1.1/raw/main/README.md"
@@ -83,6 +83,11 @@ citations:
     read_on: "2026-12-16"
     read_by: outside checker
     says: "These model weights are published under a Creative Commons Attribution 4.0 International (CC BY 4.0)."
+  - field: weights
+    url: "https://huggingface.co/ecmwf/aifs-single-1.1/raw/049b9ab1ccac3382b6332870ae550fd20a432faf/aifs-single-mse-1.1.ckpt"
+    read_on: "2026-12-17"
+    read_by: outside checker
+    says: "oid sha256:6acedcd2baee0e4a9ac6e8a9193b594247305801a26932aca5a3dee49ac3da8c"
 notes:
   - "The publisher gives years. The card takes whole calendar years."
   - "The year the publisher evaluated on, 2022, is also a year it trained on."
@@ -91,4 +96,4 @@ notes:
   - "Variable names are those of earth2studio 1.0. Sums over six hours end in 06. The table cells are quoted with their spacing reduced, and the page's formula markup for degrees is written out."
   - "The model takes the state at two times, six hours apart."
   - "The publisher says users will be unable to exactly reproduce an official forecast because of the non-determinism of GPUs."
-  - "The weights file is a Python pickle. No weights hash was read; the repository was at commit 049b9ab1ccac3382b6332870ae550fd20a432faf on the day read."
+  - "The weights file, aifs-single-mse-1.1.ckpt, is a Python pickle. Its hash is the one the publisher's repository gives at commit 049b9ab1ccac3382b6332870ae550fd20a432faf."
