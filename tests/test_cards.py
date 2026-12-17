@@ -379,10 +379,10 @@ def test_load_cards_folder_rules_order_and_read_only(tmp_path: Path) -> None:
 
 
 def test_shipped_cards_load_with_exact_standard_ids() -> None:
-    """R2: shipped source and model cards load read-only with the eight standard ids."""
+    """R2: shipped source and model cards load read-only with the nine standard ids."""
     sources = load_source_cards()
     models = load_model_cards()
-    assert tuple(sources.keys()) == ("era5", "gefs", "gfs", "gridmet", "hrrr")
+    assert tuple(sources.keys()) == ("era5", "gefs", "gfs", "gridmet", "hrrr", "iem_hads")
     assert tuple(models.keys()) == ("aifs_single_1_1", "corrdiff_us_gefs_hrrr", "fourcastnet3")
     with pytest.raises(TypeError):
         sources["x"] = sources["era5"]  # type: ignore[index]
