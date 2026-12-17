@@ -533,3 +533,42 @@ def test_shipped_cards_catch_the_two_real_project_mistakes() -> None:
     assert m_fcn.status == CheckStatus.FAIL
     assert "gfs" in m_fcn.reason and "era5" in m_fcn.reason
     assert l_fcn.status == CheckStatus.PASS
+
+
+def test_aifs_single_1_1_training_years_refused_and_later_period_passes() -> None:
+    """R2: fit refuses aifs_single_1_1 inside its training years and passes after them."""
+    ctr = _contract()
+    cards = load_model_cards()
+    sources = load_source_cards()
+    allowed = ("cc-by-4.0",)
+
+    plan_in_training = _plan(
+        model_card="aifs_single_1_1",
+        model_inputs=["era5"],
+        input_sources=["era5"],
+        variables=["t2m", "d2m", "tp06"],
+        area={"west": -125.0, "south": 32.0, "east": -114.0, "north": 42.0},
+        lead_hours=[],
+        valid_from="2022-08-01T00:00:00Z",
+        valid_to="2022-08-10T00:00:00Z",
+    )
+    m_in, l_in = check_fit(ctr, plan_in_training, cards, sources, allowed)
+    assert m_in.status == CheckStatus.FAIL
+    assert "1979-01-01" in m_in.reason and "2022-12-31" in m_in.reason
+    assert l_in.status == CheckStatus.PASS
+
+    plan_after_training = _plan(
+        model_card="aifs_single_1_1",
+        model_inputs=["era5"],
+        input_sources=["era5"],
+        variables=["t2m", "d2m", "tp06"],
+        area={"west": -125.0, "south": 32.0, "east": -114.0, "north": 42.0},
+        lead_hours=[],
+        valid_from="2023-08-01T00:00:00Z",
+        valid_to="2023-08-10T00:00:00Z",
+    )
+    m_after, l_after = check_fit(ctr, plan_after_training, cards, sources, allowed)
+    assert m_after.status == CheckStatus.PASS
+    assert m_after.stamp is None
+    assert m_after.reason == ""
+    assert l_after.status == CheckStatus.PASS
