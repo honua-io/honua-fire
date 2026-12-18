@@ -18,7 +18,7 @@ Common rules:
 ## contract.py (rule R1)
 
 ```python
-SCHEMA_VERSION = "honua.fire.contract.v4"      # (v11)
+SCHEMA_VERSION = "honua.fire.contract.v5"      # (v25)
 DEFAULT_ALPHA = 0.05
 EXEMPTABLE_CHECKS = ("split.label_canary",)
 
@@ -39,7 +39,8 @@ class Split(BaseModel):      kind: SplitKind; scored_clusters_digest: str; enrol
 class Exemption(BaseModel):  check: str; reason: str
 
 class Contract(BaseModel):
-    schema_version: Literal["honua.fire.contract.v4"]
+    schema_version: Literal["honua.fire.contract.v5"]
+    prior_work: PriorWork | None = None     # (v25) see "Changes in version 25"; refused when None unless synthetic is true
     contract_id: str; study_id: str; question: str
     unit: Entity; cluster: Entity; arms: Arms; metric: MetricSpec
     decision: Decision; inference: Inference; timing: Timing; split: Split
@@ -1744,3 +1745,94 @@ Stage 6f: the source card `data/source_cards/iem_hads.yaml` and the producer of 
 ## Changes in version 24
 
 Stage 6g: the card `aifs_single_1_1` states the publisher's hash of the weights file, so that a run can be tied to the card. No module changes.
+
+## Changes in version 25
+
+Stage K5. A study re-measured a result that had been in print since 1977. A contract now says what was searched before the
+question was asked, and the report says only what that search supports. A register of published results is a folder kept
+elsewhere (an Open Knowledge Format bundle); this package reads it and never writes it. No new dependency.
+
+Ceilings moved, the total unchanged: `priorwork.py` 150 (new), `claims.py` 405 (was 380), `steps.py` 480 (was 470),
+`policy.py` 210 (was 200), `contract.py` 475 (was 470), paid for by `physics/` 270 (was 400), `mcp.py` 205 (was 250) and
+`workspace.py` 65 (was 90).
+
+### priorwork.py (what was searched before the question was asked; rule R1)
+
+```python
+VERDICTS = ("known", "partly_known", "not_found")
+
+class PriorPart(BaseModel):     part: str; verdict: str; entries: tuple[str, ...] = (); note: str = ""
+class SearchRecord(BaseModel):  searched_at: str; queries: tuple[str, ...]; searched_by: str
+class PriorWork(BaseModel):     register_digest: str; register_version: int; parts: tuple[PriorPart, ...]; search: SearchRecord
+class PriorFinding(BaseModel):  code: str; message: str
+
+def register_digest(register: Path) -> str
+def check_prior_work(prior: PriorWork, register: Path) -> tuple[PriorFinding, ...]
+def prior_sentences(prior: PriorWork | None) -> tuple[str, tuple[str, ...]]
+```
+
+All four models are frozen, strict and forbid extra keys, like the models of contract.py. priorwork.py imports nothing from
+this package (contract.py imports it).
+
+- `PriorPart` is refused when `part` is blank; when `verdict` is not in `VERDICTS`; when an entry is given twice or does not match
+  `[a-z0-9][a-z0-9-]{2,79}(/[a-z0-9][a-z0-9-]{2,79}){1,3}`; when the verdict is `known` or `partly_known` and there is no entry;
+  when the verdict is `partly_known` and `note` is blank (the note says what is not yet published).
+- `SearchRecord` is refused when `searched_at` is not a real date written `YYYY-MM-DD`; when there is no query or one is blank or
+  given twice; when `searched_by` is blank.
+- `PriorWork` is refused when `register_digest` is not 64 lower-case hex characters; when `register_version` is under 1 or a boolean;
+  when there is no part or two parts have the same text.
+- `Contract` (contract.py) is refused when `prior_work` is `None` and `synthetic` is false. The block is part of the contract and of
+  its digest: it cannot change after the declaration.
+- `register_digest(register)` is the SHA-256, as lower-case hex, of the UTF-8 text made of one line per file, sorted by path:
+  `<path relative to register, with "/">\t<sha256 of the file's bytes>\n`, over every file under `register` whose name ends in `.md`,
+  except files named `index.md` or `log.md` and any path with a part that starts with a dot. It raises `ValueError` when
+  `register` is not a folder.
+- `check_prior_work(prior, register)` returns the findings, sorted by code then message, and an empty tuple when there is none:
+  `P-REGISTER` when `register` is not a folder, has no `index.md`, or the front matter of `index.md` (YAML between the first two
+  `---` lines, read with `yaml.safe_load`) is not a mapping holding `x-hf-register-version` and `x-hf-register-digest` (after this
+  finding nothing else is checked); `P-DIGEST` when `register_digest(register)` differs from `prior.register_digest` or from the
+  digest in `index.md`; `P-VERSION` when the version in `index.md` differs from `prior.register_version`; `P-ENTRY`, once per entry,
+  when `register/<entry>.md` is not a file; `P-TYPE`, once per part, when the verdict is `known` or `partly_known` and none of its
+  entries that exist has `type: Published Claim` in its front matter, and once per entry whose type is `Source`.
+  It reads files only under `register`; it never follows an entry outside it (the pattern admits no `..`).
+- `prior_sentences(prior)` returns `("", ())` for `None`. Otherwise the first value is `""` when no part is `known`, and else one
+  sentence that contains the word "replicates" and the text `f"{k} of {n}"` (parts known, parts in all). The second value has
+  one sentence per part, in the order of the parts, each containing the part's text and its entries joined by ", ":
+  for `known`, a sentence saying that this is not a new result because it is published; for `partly_known`, that it is not
+  wholly new, with the note; for `not_found`, a sentence containing
+  `f"not found in register version {prior.register_version}"`, the first 12 characters of the digest and
+  `f"the search of {prior.search.searched_at}"`, and saying that this is not proof that nobody has published it.
+  No sentence says that a result is new, novel or first, or uses the word "discover" in any form. The same input gives the same text.
+
+### policy.py
+
+`Policy` gains `register: str | None = None`: the folder of the register, written by a person in the policy file. It is refused
+when it is blank or not an absolute path. `default_policy()` has `None`.
+
+### steps.py
+
+`declare`: when the contract has a `prior_work` block, the step refuses with `StepError` when the session's policy has no
+`register`, and when `check_prior_work(contract.prior_work, Path(policy.register))` returns a finding; the message holds every
+finding's code and message. Nothing is written to the ledger when it refuses. The register is read, never written, and it may lie
+outside the workspace: it is named by the policy, not by the caller. No other step reads the register.
+cli.py and mcp.py do not change: the register comes with `--policy`.
+
+### claims.py
+
+With `w, extra = prior_sentences(contract.prior_work)`: the claim's `wording` ends with `w` (after one space) when `w` is not
+empty, and `does_not_show` ends with the entries of `extra`. So every report states, for each part of the question, whether it
+is published, and bundles made from a contract carry it. The claim schema does not change.
+
+### The reference study and the tests
+
+The three contracts of `studies/dfmc_hourly/` are at contract v5 with a `prior_work` block written by the checker (a keyword
+search of register version 5; every part `not_found`). Their digests changed. Tests that declare them need that register:
+tests under `tests/reference_study/` take its folder from the environment variable `HONUA_FIRE_REGISTER`, in the same way and
+under the same mark as they take the archive.
+`tests/standard/register_example/` is a small made-up register (version 2, digest `19be52e978b37c165d7df8664020ddf31687dcd3568a4fc4fffed3b4157f574f`) for all other tests. Its claim is
+`fuel-moisture/model-bias/afternoon-wet-bias-example-1977`, its gap `fuel-moisture/gaps/example-2017-not-opened`, its sources
+`sources/example-1977` and `sources/example-2017`.
+
+### The skill
+
+`skills/honua-fire-study/SKILL.md` gains the section "Before you declare: search what is already published".

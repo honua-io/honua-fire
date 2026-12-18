@@ -144,7 +144,7 @@ An interval that merely crosses zero does not show equivalence; only an interval
 
 All JSON is canonical: sorted keys, no extra spaces, ASCII, no NaN. Digests are SHA-256 hex.
 
-### 6.1 Contract (`honua.fire.contract.v4`)
+### 6.1 Contract (`honua.fire.contract.v5`)
 
 | Field | Content |
 |---|---|

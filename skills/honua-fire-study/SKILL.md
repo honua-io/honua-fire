@@ -34,3 +34,20 @@ The tools decide what may be claimed. Your job is to bring them honest inputs, i
 ## Trying it out
 
 `honua-fire --workspace DIR demo clean` writes a small made-up study into an empty folder; `demo leak` writes the same study with a candidate that has seen the held-out labels. Take each through the steps above and compare what `evaluate` returns.
+
+## Before you declare: search what is already published
+
+A measured result is not a finding until you know it is not already in print. Do this before `declare`, not after the run.
+
+1. Split the question into parts that could each be known on their own (the effect, its cause, the method, the baseline).
+2. Search the register for each part with several wordings (the field's words and plain words: "afternoon" and "1400 LST",
+   "sun" and "radiation"). Read the entries you find and the search gaps beside them.
+3. Give each part a verdict: `known` (a published claim answers it), `partly_known` (say in the note what is left), or
+   `not_found`. List the nearest entries even for `not_found`.
+4. Have a second reader, briefed as a sceptical referee who expects the result to be known, try to overturn each `not_found`.
+5. Write the `prior_work` block with the register's version and digest, the parts and the search record. `declare` refuses
+   without it.
+
+The tool checks that the entries exist in that version of the register. It cannot check that you chose the right ones. A
+part marked `known` makes the study a replication, which is a fine thing to run and must be called that. Never write that a
+result is new: the strongest true sentence is that it was not found in this version of the register and this search.

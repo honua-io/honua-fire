@@ -8,7 +8,7 @@ total_ceiling = 8000
 # The ceilings together stay at or under total_ceiling.
 [ceilings]
 "__init__.py" = 40
-"contract.py" = 470
+"contract.py" = 475
 "predictions.py" = 400
 "run.py" = 350
 "modelcards.py" = 220
@@ -17,20 +17,21 @@ total_ceiling = 8000
 "asof.py" = 140
 "leakage.py" = 400
 "stats.py" = 400
-"claims.py" = 380
+"claims.py" = 405
 "ledger.py" = 520
 "bundle.py" = 850
-"physics/" = 400
-"policy.py" = 200
+"physics/" = 270
+"policy.py" = 210
 "netguard.py" = 400
-"workspace.py" = 90
+"workspace.py" = 65
 "cli.py" = 280
 "audit.py" = 260
-"mcp.py" = 250
+"mcp.py" = 205
 "demo.py" = 200
 "scenarios.py" = 200
 "report.py" = 320
-"steps.py" = 470
+"steps.py" = 480
+"priorwork.py" = 150
 "enrolment.py" = 220
 "design.py" = 100
 
@@ -39,7 +40,7 @@ total_ceiling = 8000
 modules = [
   "__init__.py", "contract.py", "predictions.py", "stats.py", "claims.py",
   "run.py", "sources.py", "modelcards.py", "fit.py", "asof.py", "leakage.py", "physics/",
-  "workspace.py", "ledger.py", "bundle.py", "policy.py", "netguard.py", "steps.py", "report.py", "enrolment.py", "design.py", "cli.py", "mcp.py", "demo.py", "scenarios.py", "audit.py",
+  "workspace.py", "ledger.py", "bundle.py", "policy.py", "netguard.py", "steps.py", "report.py", "enrolment.py", "design.py", "cli.py", "mcp.py", "demo.py", "scenarios.py", "audit.py", "priorwork.py",
 ]
 
 # The complete public interface of each module, described in docs/API.md.
@@ -52,6 +53,10 @@ modules = [
   "Contract",
   "canonical_json", "sha256_hex", "min_clusters_floor", "cluster_digest", "read_document",
   "load_contract",
+]
+"priorwork.py" = [
+  "VERDICTS", "PriorPart", "SearchRecord", "PriorWork", "PriorFinding",
+  "register_digest", "check_prior_work", "prior_sentences",
 ]
 "predictions.py" = [
   "PREDICTIONS_SCHEMA", "TRUTH_SCHEMA", "FormatError", "PredictionSet", "TruthSet", "Aligned",
@@ -127,9 +132,12 @@ modules = [
 
 # Public constants and the value each must have, written as a literal in its module.
 [constants."contract.py"]
-SCHEMA_VERSION = "honua.fire.contract.v4"
+SCHEMA_VERSION = "honua.fire.contract.v5"
 DEFAULT_ALPHA = 0.05
 EXEMPTABLE_CHECKS = ["split.label_canary"]
+
+[constants."priorwork.py"]
+VERDICTS = ["known", "partly_known", "not_found"]
 
 [constants."predictions.py"]
 PREDICTIONS_SCHEMA = "honua.fire.predictions.v1"
