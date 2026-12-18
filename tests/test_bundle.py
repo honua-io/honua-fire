@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from prior_helper import example_prior_work
 
 import honua_fire
 from honua_fire import steps
@@ -127,7 +128,8 @@ def _make_contract(
 ) -> Contract:
     c_digest = _indep_sha256(_indep_json(sorted(set(_CLUSTERS))).encode("utf-8"))
     return Contract(
-        schema_version="honua.fire.contract.v4",
+        schema_version="honua.fire.contract.v5",
+        prior_work=example_prior_work(),
         contract_id=contract_id,
         study_id="study-bundle",
         question=question,

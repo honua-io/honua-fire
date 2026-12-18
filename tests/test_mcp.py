@@ -16,6 +16,7 @@ import mcp
 import pytest
 from mcp.client import Client
 from mcp.server.mcpserver.exceptions import ToolError
+from prior_helper import example_policy, example_prior_work, write_example_policy
 
 from honua_fire import steps
 from honua_fire.cli import open_session
@@ -116,7 +117,8 @@ def _build_study(
         }
     )
     contract = Contract(
-        schema_version="honua.fire.contract.v4",
+        schema_version="honua.fire.contract.v5",
+        prior_work=example_prior_work(),
         contract_id="c_mcp",
         study_id="study_mcp",
         question="Does cand reduce MAE compared with base on fuel moisture?",
@@ -306,8 +308,9 @@ def test_full_nine_tool_chain_matches_steps_py_and_ledger_bytes(tmp_path: Path) 
     study_mcp = _build_study(ws_mcp, fitted=True)
     study_direct = _build_study(ws_direct, fitted=True)
 
-    sess_mcp = open_session(str(ws_mcp), None)
-    sess_direct = steps.Session(workspace=open_workspace(ws_direct), policy=default_policy())
+    pol = write_example_policy(tmp_path / "mcp_policy.json")
+    sess_mcp = open_session(str(ws_mcp), str(pol))
+    sess_direct = steps.Session(workspace=open_workspace(ws_direct), policy=example_policy())
     times = iter([_AT_DECLARE, _AT_EVAL])
     server = build_server(sess_mcp, clock=lambda: next(times))
 
@@ -436,7 +439,8 @@ def test_bundle_without_truth_and_forecast_without_truth_via_mcp(tmp_path: Path)
     """R12: MCP evaluate omits truth for FORECAST_NO_TRUTH and bundle honors include_truth false."""
     ws = tmp_path / "ws_opt"
     _build_study(ws, fitted=False)
-    server = build_server(open_session(str(ws), None), clock=lambda: _AT_DECLARE)
+    pol = write_example_policy(tmp_path / "opt_policy.json")
+    server = build_server(open_session(str(ws), str(pol)), clock=lambda: _AT_DECLARE)
 
     async def _run() -> None:
         async with Client(server) as client:
@@ -571,11 +575,12 @@ def test_unexpected_fault_is_not_turned_into_canonical_tool_error(tmp_path: Path
     """R12: non-ValueError non-OSError faults are not converted to canonical ToolError text."""
     ws = tmp_path / "ws_fault"
     _build_study(ws, fitted=False)
+    pol = write_example_policy(tmp_path / "fault_policy.json")
 
     def _bad_clock() -> datetime:
         raise RuntimeError("secret internal crash")
 
-    server = build_server(open_session(str(ws), None), clock=_bad_clock)
+    server = build_server(open_session(str(ws), str(pol)), clock=_bad_clock)
 
     async def _run() -> None:
         async with Client(server) as client:
@@ -634,8 +639,9 @@ def test_unlisted_arguments_ignored_and_missing_required_argument_refused(tmp_pa
         clock_calls += 1
         return _AT_DECLARE
 
-    server_clean = build_server(open_session(str(ws_clean), None), clock=lambda: _AT_DECLARE)
-    server_extra = build_server(open_session(str(ws_extra), None), clock=_counting_clock)
+    pol = write_example_policy(tmp_path / "extra_policy.json")
+    server_clean = build_server(open_session(str(ws_clean), str(pol)), clock=lambda: _AT_DECLARE)
+    server_extra = build_server(open_session(str(ws_extra), str(pol)), clock=_counting_clock)
 
     async def _run() -> None:
         async with Client(server_extra) as client_extra, Client(server_clean) as client_clean:
@@ -694,9 +700,10 @@ def test_installed_command_over_stdio_and_main_error_handling(
 
     ws = tmp_path / "ws_stdio"
     _build_study(ws, fitted=False)
+    pol = write_example_policy(tmp_path / "stdio_policy.json")
     params = mcp.StdioServerParameters(
         command=sys.executable,
-        args=["-m", matches[0].module, "--workspace", str(ws)],
+        args=["-m", matches[0].module, "--workspace", str(ws), "--policy", str(pol)],
     )
 
     async def _run_stdio() -> None:

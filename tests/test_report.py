@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from prior_helper import example_policy, example_prior_work
 from pydantic import ValidationError
 
 from honua_fire.bundle import Level, Receipt, replay_bundle, verify_bundle
@@ -125,7 +126,8 @@ def _write_study_inputs(
     write_enrolment(enrolment, ws_dir / "enrolment.parquet")
 
     contract = Contract(
-        schema_version="honua.fire.contract.v4",
+        schema_version="honua.fire.contract.v5",
+        prior_work=example_prior_work(),
         contract_id=f"c_{verdict_kind}",
         study_id="study_report",
         question=f"Does cand beat base on 10-hour fuel moisture ({verdict_kind})?",
@@ -227,7 +229,7 @@ def _build_study_bundle(
     """Build a study on disk, run evaluate+bundle+replay, and return (path, claim, receipt)."""
     ws_dir.mkdir(parents=True, exist_ok=True)
     ws = open_workspace(ws_dir)
-    policy = default_policy()
+    policy = example_policy()
     if verdict_kind == "invalid":
         policy = policy.model_copy(update={"licences_allowed": ("mit",)})
     session = Session(workspace=ws, policy=policy)
@@ -335,7 +337,8 @@ def _make_sample_claim(
     """Build a valid Claim with controlled numeric fields for check_numbers tests."""
     clusters = [f"fire:c{i:02d}" for i in range(n_clusters)]
     contract = Contract(
-        schema_version="honua.fire.contract.v4",
+        schema_version="honua.fire.contract.v5",
+        prior_work=example_prior_work(),
         contract_id=contract_id,
         study_id=study_id,
         question=question,

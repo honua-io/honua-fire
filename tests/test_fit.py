@@ -7,6 +7,7 @@ from datetime import UTC, date, datetime
 from typing import Any
 
 import pytest
+from prior_helper import example_prior_work
 
 from honua_fire.claims import CheckStatus, Stamp
 from honua_fire.contract import (
@@ -51,6 +52,7 @@ DEFAULT_EVAL = Period(start=date(2023, 1, 1), end=date(2023, 6, 30))
 def _contract(*, in_sample_ok: bool = False) -> Contract:
     return Contract(
         schema_version=SCHEMA_VERSION,
+        prior_work=example_prior_work(),
         contract_id="ctr-fit",
         study_id="study-fit",
         question="Does candidate reduce error?",

@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import pytest
+from prior_helper import example_prior_work
 
 from honua_fire.claims import (
     CLAIM_SCHEMA,
@@ -63,6 +64,7 @@ def _make_contract(
     )
     return Contract(
         schema_version=SCHEMA_VERSION,
+        prior_work=None if synthetic else example_prior_work(),
         contract_id="ctr-r6",
         study_id="study-r6",
         question="Does candidate improve moisture error?",
@@ -607,6 +609,7 @@ def test_stage5e_zero_width_interval_is_insufficient_evidence(
     )
     contract = Contract(
         schema_version=SCHEMA_VERSION,
+        prior_work=example_prior_work(),
         contract_id="ctr-zero-width",
         study_id="study-zero-width",
         question="Does cand beat base?",
@@ -755,6 +758,7 @@ def test_stage5b_interval_without_width_up_to_rounding_is_insufficient_evidence(
     )
     contract = Contract(
         schema_version=SCHEMA_VERSION,
+        prior_work=example_prior_work(),
         contract_id=f"ctr-ulp-{n_clusters}-{rule.value}",
         study_id="study-ulp",
         question="Does cand beat base when every cluster gains one point?",

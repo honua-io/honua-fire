@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 import yaml
+from prior_helper import example_prior_work, example_prior_work_dict
 from pydantic import ValidationError
 
 from honua_fire.contract import (
@@ -45,6 +46,7 @@ DIGEST_B = "b" * 64
 def _base_contract_dict() -> dict[str, Any]:
     return {
         "schema_version": SCHEMA_VERSION,
+        "prior_work": example_prior_work_dict(),
         "contract_id": "ctr-001",
         "study_id": "study-dfmc",
         "question": "Does candidate reduce dead fuel moisture error across fires?",
@@ -480,6 +482,7 @@ def test_load_contract_json_yaml_and_refusals(tmp_path: Path) -> None:
     # Confirm direct Python construction also matches
     direct = Contract(
         schema_version=SCHEMA_VERSION,
+        prior_work=example_prior_work(),
         contract_id="ctr-001",
         study_id="study-dfmc",
         question="Does candidate reduce dead fuel moisture error across fires?",

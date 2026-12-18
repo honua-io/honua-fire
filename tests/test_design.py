@@ -6,6 +6,7 @@ import math
 
 import numpy as np
 import pytest
+from prior_helper import example_prior_work
 from scipy import stats as scipy_stats
 
 from honua_fire.claims import CheckStatus
@@ -47,6 +48,7 @@ def _make_contract(
 ) -> Contract:
     return Contract(
         schema_version=SCHEMA_VERSION,
+        prior_work=example_prior_work(),
         contract_id="ctr-design",
         study_id="study-design",
         question="Does cand beat base under the declared null shape?",

@@ -12,6 +12,7 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from prior_helper import example_prior_work
 
 from honua_fire.claims import CheckStatus
 from honua_fire.contract import (
@@ -80,6 +81,7 @@ def _make_contract(
     cids = enrolment.table.column("cluster_id").to_pylist()
     return Contract(
         schema_version=SCHEMA_VERSION,
+        prior_work=example_prior_work(),
         contract_id="ctr-enr",
         study_id="study-enr",
         question="Does cand reduce error on enrolled units?",

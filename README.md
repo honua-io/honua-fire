@@ -3,6 +3,10 @@
 `honua-fire` decides what claims an AI agent doing fire-science research may make about a model.
 It does not make a model better; it makes a claim about a model trustworthy, or refuses to make one.
 
+## Prior Work
+
+Every non-synthetic contract carries a `prior_work` block recording the version and digest of a read-only register of published results, the parts of the question with their verdicts (`known`, `partly_known`, or `not_found`), and the search record. `declare` checks that block against the register folder configured in `--policy` and refuses without touching the ledger if anything disagrees; reports then state which parts replicate published work and never claim a result is new.
+
 ## Quickstart
 
 Run the six steps on the bundled synthetic study from an empty directory (or pass `--workspace DIR` before each command):

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from prior_helper import example_prior_work
 from pydantic import ValidationError
 
 from honua_fire.audit import (
@@ -98,7 +99,8 @@ def _make_study_artifacts(
         }
     )
     contract = Contract(
-        schema_version="honua.fire.contract.v4",
+        schema_version="honua.fire.contract.v5",
+        prior_work=example_prior_work(),
         contract_id=contract_id,
         study_id=study_id,
         question=f"Does cand beat base on {contract_id}?",

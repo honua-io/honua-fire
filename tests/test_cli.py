@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from prior_helper import example_policy, example_prior_work, write_example_policy
 
 from honua_fire import steps
 from honua_fire.cli import build_parser, main, open_session
@@ -112,7 +113,8 @@ def _build_study(
         }
     )
     contract = Contract(
-        schema_version="honua.fire.contract.v4",
+        schema_version="honua.fire.contract.v5",
+        prior_work=example_prior_work(),
         contract_id="c_cli",
         study_id="study_cli",
         question="Does cand reduce MAE compared with base on fuel moisture?",
@@ -322,8 +324,9 @@ def test_all_nine_commands_match_steps_py_and_clock_timestamps(
     ws_direct = tmp_path / "ws_direct"
     study_cli = _build_study(ws_cli, fitted=True)
     study_direct = _build_study(ws_direct, fitted=True)
-    sess = steps.Session(workspace=open_workspace(ws_direct), policy=default_policy())
-    w_flag = ["--workspace", str(ws_cli)]
+    pol = write_example_policy(tmp_path / "policy.json")
+    sess = steps.Session(workspace=open_workspace(ws_direct), policy=example_policy())
+    w_flag = ["--workspace", str(ws_cli), "--policy", str(pol)]
 
     # 1. declare
     code, out, err = _run_cli(
@@ -471,9 +474,15 @@ def test_full_cli_only_chain_without_direct_steps_calls(
     """R12: full study chain declare through check-report runs via CLI with default workspace."""
     ws = tmp_path / "chain_ws"
     _build_study(ws, fitted=False)
+    pol = write_example_policy(tmp_path / "chain_policy.json")
     monkeypatch.chdir(ws)
 
-    assert _run_cli(capsys, ["declare", "contract.json"], clock=lambda: _AT_DECLARE)[0] == 0
+    assert (
+        _run_cli(
+            capsys, ["--policy", str(pol), "declare", "contract.json"], clock=lambda: _AT_DECLARE
+        )[0]
+        == 0
+    )
     assert _run_cli(capsys, ["check-fit", "contract.json", "plan.json"])[0] == 0
     assert (
         _run_cli(
@@ -538,7 +547,8 @@ def test_exit_code_3_for_failed_check_bad_bundle_and_unbacked_report_number(
     """R12: exit code 3 on failed check, bundle with problem, or report with unbacked number."""
     ws = tmp_path / "ws_exit3"
     _build_study(ws, fitted=False, plan_model_card="corrdiff_us_gefs_hrrr")
-    w = ["--workspace", str(ws)]
+    pol = write_example_policy(tmp_path / "fail_policy.json")
+    w = ["--workspace", str(ws), "--policy", str(pol)]
 
     # Failed check in check-fit (nvidia-ai-foundation-models-community not in DEFAULT_LICENCES)
     code, out, err = _run_cli(capsys, [*w, "check-fit", "contract.json", "plan.json"])
@@ -610,7 +620,8 @@ def test_inconclusive_inferior_and_insufficient_evidence_return_zero(
     for tag, cand_off, offsets, bar, fitted, expected_verdict in cases:
         ws = tmp_path / f"ws_{tag}"
         _build_study(ws, fitted=fitted, cand_offset=cand_off, base_offsets=offsets, bar=bar)
-        w = ["--workspace", str(ws)]
+        pol = write_example_policy(tmp_path / f"pol_{tag}.json")
+        w = ["--workspace", str(ws), "--policy", str(pol)]
         assert _run_cli(capsys, [*w, "declare", "contract.json"], clock=lambda: _AT_DECLARE)[0] == 0
         # For fitted=True with no reruns, split.label_canary is NOT_RUN -> INSUFFICIENT_EVIDENCE
         code, out, err = _run_cli(
@@ -729,7 +740,8 @@ def test_rerun_order_and_without_truth_flag(
 
     ws = tmp_path / "ws_no_truth"
     _build_study(ws, fitted=False)
-    w = ["--workspace", str(ws)]
+    pol = write_example_policy(tmp_path / "no_truth_policy.json")
+    w = ["--workspace", str(ws), "--policy", str(pol)]
     assert _run_cli(capsys, [*w, "declare", "contract.json"], clock=lambda: _AT_DECLARE)[0] == 0
     assert (
         _run_cli(
@@ -888,12 +900,16 @@ def test_unexpected_non_value_or_os_error_is_not_caught(tmp_path: Path) -> None:
     """R12: unexpected exceptions that are neither ValueError nor OSError propagate uncaught."""
     ws = tmp_path / "ws_fault"
     _build_study(ws, fitted=False)
+    pol = write_example_policy(tmp_path / "fault_policy.json")
 
     def _bad_clock() -> datetime:
         raise RuntimeError("clock fault")
 
     with pytest.raises(RuntimeError, match="clock fault"):
-        main(["--workspace", str(ws), "declare", "contract.json"], clock=_bad_clock)
+        main(
+            ["--workspace", str(ws), "--policy", str(pol), "declare", "contract.json"],
+            clock=_bad_clock,
+        )
 
 
 def test_open_session_accepts_outside_policy_and_outside_symlink_and_refuses_bad_args(
@@ -1002,8 +1018,11 @@ def test_cli_questions_anchor_and_check_anchor_commands(
     }
 
     # Declare, anchor, then evaluate so ledger grows after the anchor
+    pol = write_example_policy(tmp_path / "audit_policy.json")
     code, _, err = _run_cli(
-        capsys, [*w_flag, "declare", "contract.json"], clock=lambda: _AT_DECLARE
+        capsys,
+        [*w_flag, "--policy", str(pol), "declare", "contract.json"],
+        clock=lambda: _AT_DECLARE,
     )
     assert code == 0 and err == ""
     ledger_before_anchor = (ws / LEDGER_NAME).read_bytes()
@@ -1086,9 +1105,15 @@ def test_cli_questions_and_anchor_replace_existing_and_refuse_ledger(
 
     ws = tmp_path / "ws_audit_out"
     _build_study(ws, fitted=False)
+    pol = write_example_policy(tmp_path / "audit_out_policy.json")
     w_flag = ["--workspace", str(ws)]
     assert (
-        _run_cli(capsys, [*w_flag, "declare", "contract.json"], clock=lambda: _AT_DECLARE)[0] == 0
+        _run_cli(
+            capsys,
+            [*w_flag, "--policy", str(pol), "declare", "contract.json"],
+            clock=lambda: _AT_DECLARE,
+        )[0]
+        == 0
     )
     ledger_bytes = (ws / LEDGER_NAME).read_bytes()
     entries = read_ledger(ws / LEDGER_NAME)

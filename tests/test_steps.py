@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from prior_helper import REGISTER_EXAMPLE, example_policy, example_prior_work
 
 from honua_fire.asof import check_asof
 from honua_fire.bundle import MEMBERS, BundleError, Level, build_evidence, replay_bundle
@@ -148,7 +149,8 @@ def _build_study_files(
         }
     )
     contract = Contract(
-        schema_version="honua.fire.contract.v4",
+        schema_version="honua.fire.contract.v5",
+        prior_work=example_prior_work(),
         contract_id=contract_id,
         study_id="study_ca",
         question="Does cand reduce MAE compared with base on 10-hour fuel moisture?",
@@ -351,7 +353,7 @@ def test_whole_study_end_to_end_and_byte_exact_ledger(tmp_path: Path) -> None:
     ws_dir = tmp_path / "study_ws"
     study = _build_study_files(ws_dir)
     ws = open_workspace(ws_dir)
-    session = Session(workspace=ws, policy=default_policy())
+    session = Session(workspace=ws, policy=example_policy())
     ledger_path = ws.ledger_path
 
     # Step 1: declare
@@ -485,7 +487,7 @@ def test_step_order_and_double_evaluate(tmp_path: Path) -> None:
     ws_dir = tmp_path / "ws"
     study = _build_study_files(ws_dir)
     ws = open_workspace(ws_dir)
-    session = Session(workspace=ws, policy=default_policy())
+    session = Session(workspace=ws, policy=example_policy())
     out_canary = canary(session, "record.json", "truth.parquet", "canaries")
     reruns_rel, _ = _make_clean_reruns(ws_dir, study, out_canary.written)
 
@@ -586,7 +588,7 @@ def test_unreadable_file_in_evaluate_leaves_ledger_unchanged(
     ws_dir = tmp_path / "ws"
     study = _build_study_files(ws_dir)
     ws = open_workspace(ws_dir)
-    session = Session(workspace=ws, policy=default_policy())
+    session = Session(workspace=ws, policy=example_policy())
     out_canary = canary(session, "record.json", "truth.parquet", "canaries")
     reruns_rel, _ = _make_clean_reruns(ws_dir, study, out_canary.written)
     declare(session, "contract.json", at=_AT_DECLARE)
@@ -612,7 +614,7 @@ def test_run_id_mismatch_and_naive_at_leave_ledger_unchanged(tmp_path: Path) -> 
     ws_dir = tmp_path / "ws"
     _build_study_files(ws_dir, run_id="run_a", pred_run_id="run_b", fitted=False)
     ws = open_workspace(ws_dir)
-    session = Session(workspace=ws, policy=default_policy())
+    session = Session(workspace=ws, policy=example_policy())
 
     # Naive at in declare
     naive = datetime(2026, 7, 1, 12, 0)
@@ -654,7 +656,7 @@ def test_run_id_mismatch_and_naive_at_leave_ledger_unchanged(tmp_path: Path) -> 
     ws_dir2 = tmp_path / "ws2"
     _build_study_files(ws_dir2, fitted=False)
     ws2 = open_workspace(ws_dir2)
-    sess2 = Session(workspace=ws2, policy=default_policy())
+    sess2 = Session(workspace=ws2, policy=example_policy())
     declare(sess2, "contract.json", at=_AT_DECLARE)
     before_2 = ws2.ledger_path.read_bytes()
     with pytest.raises(ValueError, match="timezone"):
@@ -675,7 +677,7 @@ def test_no_truth_label_canary_reasons_and_claim(tmp_path: Path) -> None:
     # Case 1: unfitted run -> NOT_APPLICABLE "the run fitted nothing"
     ws_unfit = tmp_path / "unfit"
     _build_study_files(ws_unfit, fitted=False)
-    sess_unfit = Session(workspace=open_workspace(ws_unfit), policy=default_policy())
+    sess_unfit = Session(workspace=open_workspace(ws_unfit), policy=example_policy())
     declare(sess_unfit, "contract.json", at=_AT_DECLARE)
     out_unfit = evaluate(
         sess_unfit,
@@ -696,7 +698,7 @@ def test_no_truth_label_canary_reasons_and_claim(tmp_path: Path) -> None:
     ws_fit = tmp_path / "fit"
     study_fit = _build_study_files(ws_fit, fitted=True)
     ws_fit_obj = open_workspace(ws_fit)
-    sess_fit = Session(workspace=ws_fit_obj, policy=default_policy())
+    sess_fit = Session(workspace=ws_fit_obj, policy=example_policy())
     out_can = canary(sess_fit, "record.json", "truth.parquet", "canaries")
     reruns_rel, _ = _make_clean_reruns(ws_fit, study_fit, out_can.written)
     declare(sess_fit, "contract.json", at=_AT_DECLARE)
@@ -741,7 +743,7 @@ def test_compare_refusal_inside_evaluate_keeps_look_without_result(tmp_path: Pat
     # Truth has units="kelvin" while predictions and contract have units="pct" -> compare refuses
     _build_study_files(ws_dir, fitted=False, truth_units="kelvin")
     ws = open_workspace(ws_dir)
-    session = Session(workspace=ws, policy=default_policy())
+    session = Session(workspace=ws, policy=example_policy())
     declare(session, "contract.json", at=_AT_DECLARE)
 
     with pytest.raises((FormatError, ValueError)):
@@ -771,7 +773,7 @@ def test_places_outside_workspace_refused_for_every_argument_of_every_step(tmp_p
     ws_dir = tmp_path / "ws"
     study = _build_study_files(ws_dir, fitted=False)
     ws = open_workspace(ws_dir)
-    session = Session(workspace=ws, policy=default_policy())
+    session = Session(workspace=ws, policy=example_policy())
 
     # Prepare valid study state so only the targeted argument is invalid
     declare(session, "contract.json", at=_AT_DECLARE)
@@ -1075,7 +1077,7 @@ def test_write_target_refusals_and_wrong_session_kinds(tmp_path: Path) -> None:
     ws_dir = tmp_path / "ws"
     _build_study_files(ws_dir, fitted=True)
     ws = open_workspace(ws_dir)
-    session = Session(workspace=ws, policy=default_policy())
+    session = Session(workspace=ws, policy=example_policy())
     declare(session, "contract.json", at=_AT_DECLARE)
     evaluate(
         session,
@@ -1215,7 +1217,12 @@ def test_no_knobs_policy_files_cards_and_env_ignored(
     monkeypatch.setenv("HONUA_FIRE_TOLERANCE", "1.0")
     monkeypatch.chdir(ws_dir)
 
-    strict_policy = Policy(licences_allowed=("mit",), network_hosts=(), spend_cap_usd=0.0)
+    strict_policy = Policy(
+        licences_allowed=("mit",),
+        network_hosts=(),
+        spend_cap_usd=0.0,
+        register=str(REGISTER_EXAMPLE),
+    )
     session = Session(workspace=open_workspace(ws_dir), policy=strict_policy)
     declare(session, "contract.json", at=_AT_DECLARE)
 
@@ -1244,7 +1251,7 @@ def test_replay_report_check_report_foreign_damaged_and_non_zip_bundles(tmp_path
     # Workspace A creates a valid bundle
     ws_a = tmp_path / "ws_a"
     _build_study_files(ws_a, fitted=False)
-    sess_a = Session(workspace=open_workspace(ws_a), policy=default_policy())
+    sess_a = Session(workspace=open_workspace(ws_a), policy=example_policy())
     declare(sess_a, "contract.json", at=_AT_DECLARE)
     evaluate(
         sess_a,
@@ -1268,7 +1275,7 @@ def test_replay_report_check_report_foreign_damaged_and_non_zip_bundles(tmp_path
     # Workspace B (separate workspace with empty ledger) receives a copy of the bundle
     ws_b = tmp_path / "ws_b"
     ws_b.mkdir()
-    sess_b = Session(workspace=open_workspace(ws_b), policy=default_policy())
+    sess_b = Session(workspace=open_workspace(ws_b), policy=example_policy())
     shutil.copyfile(ws_a / "valid.firebundle", ws_b / "foreign.firebundle")
 
     out_foreign = replay(sess_b, "foreign.firebundle")
@@ -1352,7 +1359,7 @@ def test_shipped_model_card_and_pre_creation_refusals(tmp_path: Path) -> None:
     _write_json(ws_dir / "fcn_plan.json", fcn_plan.model_dump(mode="json"))
     _write_json(ws_dir / "fcn_rec.json", fcn_rec.model_dump(mode="json"))
 
-    session = Session(workspace=open_workspace(ws_dir), policy=default_policy())
+    session = Session(workspace=open_workspace(ws_dir), policy=example_policy())
     fit_out = check_fit(session, "contract.json", "fcn_plan.json")
     assert (fit_out.checks[0].status, fit_out.checks[1].status) == (
         CheckStatus.PASS,
@@ -1401,7 +1408,7 @@ def test_stage5c_why_1_and_2_record_changed_after_scoring_and_hand_crafted_bundl
     """R8: Changing run_record after scoring blocks bundle and hand-built bundle stays L1_INTACT."""
     ws_dir = tmp_path / "ws"
     study = _build_study_files(ws_dir, fitted=False)
-    session = Session(workspace=open_workspace(ws_dir), policy=default_policy())
+    session = Session(workspace=open_workspace(ws_dir), policy=example_policy())
     declare(session, "contract.json", at=_AT_DECLARE)
     evaluate(
         session,
@@ -1477,7 +1484,7 @@ def test_stage5c_why_3_failed_evaluation_put_right_is_exploratory(tmp_path: Path
     ws_dir = tmp_path / "ws"
     study = _build_study_files(ws_dir, fitted=False)
     ws = open_workspace(ws_dir)
-    session = Session(workspace=ws, policy=default_policy())
+    session = Session(workspace=ws, policy=example_policy())
     declare(session, "contract.json", at=_AT_DECLARE)
 
     # First try: broken record missing its declared input source -> INVALID_EVALUATION
@@ -1520,7 +1527,7 @@ def test_stage5c_why_4_replaced_forecast_is_exploratory_and_unchanged_is_confirm
     # Case A: replaced forecast -> EXPLORATORY
     ws_rep_dir = tmp_path / "ws_rep"
     study_rep = _build_study_files(ws_rep_dir, fitted=False)
-    sess_rep = Session(workspace=open_workspace(ws_rep_dir), policy=default_policy())
+    sess_rep = Session(workspace=open_workspace(ws_rep_dir), policy=example_policy())
     declare(sess_rep, "contract.json", at=_AT_DECLARE)
     out_nt = evaluate(
         sess_rep,
@@ -1566,7 +1573,7 @@ def test_stage5c_why_4_replaced_forecast_is_exploratory_and_unchanged_is_confirm
     # Case B: unchanged forecast scored when truth arrives -> CONFIRMATORY
     ws_ok_dir = tmp_path / "ws_ok"
     _build_study_files(ws_ok_dir, fitted=False)
-    sess_ok = Session(workspace=open_workspace(ws_ok_dir), policy=default_policy())
+    sess_ok = Session(workspace=open_workspace(ws_ok_dir), policy=example_policy())
     declare(sess_ok, "contract.json", at=_AT_DECLARE)
     evaluate(
         sess_ok,
@@ -1616,7 +1623,7 @@ def test_stage5c_why_5_synthetic_forecast_without_truth_carries_synthetic_stamp(
     write_predictions(syn_preds, ws_dir / "preds.parquet")
     _write_json(ws_dir / "record.json", syn_rec.model_dump(mode="json"))
 
-    session = Session(workspace=open_workspace(ws_dir), policy=default_policy())
+    session = Session(workspace=open_workspace(ws_dir), policy=example_policy())
     declare(session, "contract.json", at=_AT_DECLARE)
     out_eval = evaluate(
         session,
@@ -1651,7 +1658,7 @@ def test_owed_stage5a_reruns_and_bundles_refuse_single_text_or_mapping(tmp_path:
     """R12: evaluate and bundle refuse text or mapping reruns; check_report refuses text bundles."""
     ws_dir = tmp_path / "ws"
     _build_study_files(ws_dir, fitted=False)
-    session = Session(workspace=open_workspace(ws_dir), policy=default_policy())
+    session = Session(workspace=open_workspace(ws_dir), policy=example_policy())
     declare(session, "contract.json", at=_AT_DECLARE)
     evaluate(
         session,
@@ -1736,7 +1743,7 @@ def test_stage5d_dropping_or_adding_unit_is_invalid_evaluation(tmp_path: Path) -
     write_predictions(full_preds, ws_dir / "preds.parquet")
     write_truth(full_truth, ws_dir / "truth.parquet")
 
-    session = Session(workspace=open_workspace(ws_dir), policy=default_policy())
+    session = Session(workspace=open_workspace(ws_dir), policy=example_policy())
     declare(session, "contract.json", at=_AT_DECLARE)
     out_whole = evaluate(
         session,
@@ -1876,7 +1883,7 @@ def test_stage5d_late_arm_or_wrong_valid_time_is_invalid_evaluation(tmp_path: Pa
     cluster_ids: list[str] = study["cluster_ids"]
     cand_preds: list[float] = study["cand_preds"]
     base_preds: list[float] = study["base_preds"]
-    session = Session(workspace=open_workspace(ws_dir), policy=default_policy())
+    session = Session(workspace=open_workspace(ws_dir), policy=example_policy())
     declare(session, "contract.json", at=_AT_DECLARE)
 
     # Case 1: decide_by is _ISSUED (6 hours before _VALID); baseline issued at decide_by,
@@ -1945,7 +1952,7 @@ def test_stage5e_normal_decides_while_left_skewed_same_files_is_invalid(tmp_path
     """R5: same files decide under normal shape and give INVALID_EVALUATION under left-skewed."""
     ws_dir = tmp_path / "ws_design"
     study = _build_study_files(ws_dir, fitted=False, null_shape=Shape.NORMAL)
-    session = Session(workspace=open_workspace(ws_dir), policy=default_policy())
+    session = Session(workspace=open_workspace(ws_dir), policy=example_policy())
 
     # 1. Under normal null_shape, study passes design.error_rate and decides SUPERIOR
     declare(session, "contract.json", at=_AT_DECLARE)

@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+from prior_helper import example_prior_work
 
 from honua_fire.claims import CheckStatus
 from honua_fire.contract import (
@@ -49,6 +50,7 @@ T1 = datetime(2024, 7, 2, 0, 0, tzinfo=UTC)
 def _contract(split_kind: SplitKind, clusters: list[str]) -> Contract:
     return Contract(
         schema_version=SCHEMA_VERSION,
+        prior_work=example_prior_work(),
         contract_id="ctr-leak",
         study_id="study-leak",
         question="Does candidate improve error without label leakage?",

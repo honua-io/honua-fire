@@ -6,6 +6,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import pytest
+from prior_helper import example_prior_work
 
 from honua_fire.asof import check_asof
 from honua_fire.claims import CheckStatus
@@ -37,6 +38,7 @@ HEX_B = "b" * 64
 def _contract(mode: TimingMode = TimingMode.FORECAST) -> Contract:
     return Contract(
         schema_version=SCHEMA_VERSION,
+        prior_work=example_prior_work(),
         contract_id="ctr-asof",
         study_id="study-asof",
         question="Does candidate improve forecast error?",

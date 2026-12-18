@@ -65,6 +65,16 @@ def _study_archive() -> Path:
     return folder
 
 
+def _study_register() -> Path:
+    raw = os.environ.get("HONUA_FIRE_REGISTER")
+    if not raw:
+        pytest.fail("HONUA_FIRE_REGISTER must be set to the prior-work register folder")
+    folder = Path(raw)
+    if not folder.is_dir():
+        pytest.fail(f"HONUA_FIRE_REGISTER directory not found: {folder}")
+    return folder
+
+
 def _build_fn() -> Callable[[Path, Workspace], tuple[str, ...]]:
     return _load_build_module().build
 
@@ -330,6 +340,8 @@ def test_build_refuses_empty_ids_naive_time_and_non_gzip_predictions(tmp_path: P
 def test_evaluate_all_three_contracts_matches_independent_episode_rmse(tmp_path: Path) -> None:
     """R5: evaluating all three contracts matches stdlib episode-RMSE differences with no FAIL."""
     archive = _study_archive()
+    register = _study_register()
+    policy = default_policy().model_copy(update={"register": str(register.resolve())})
     build = _build_fn()
     csv_gz = archive / "data" / "loeo_predictions_hourly_hrrr.csv.gz"
 
@@ -339,7 +351,7 @@ def test_evaluate_all_three_contracts_matches_independent_episode_rmse(tmp_path:
         ws = open_workspace(ws_dir)
         build(archive, ws)
         shutil.copyfile(STUDY_DIR / contract_name, ws_dir / contract_name)
-        session = steps.Session(workspace=ws, policy=default_policy())
+        session = steps.Session(workspace=ws, policy=policy)
 
         dec = steps.declare(session, contract_name, at=_AT)
         fit = steps.check_fit(session, contract_name, "plan.json")
@@ -380,6 +392,8 @@ def test_evaluate_all_three_contracts_matches_independent_episode_rmse(tmp_path:
 def test_bundle_replay_and_report_on_reference_study(tmp_path: Path) -> None:
     """R8: bundle, replay, report, and check_report succeed cleanly on a reference contract."""
     archive = _study_archive()
+    register = _study_register()
+    policy = default_policy().model_copy(update={"register": str(register.resolve())})
     build = _build_fn()
     contract_name = CONTRACTS[0]
 
@@ -388,7 +402,7 @@ def test_bundle_replay_and_report_on_reference_study(tmp_path: Path) -> None:
     ws = open_workspace(ws_dir)
     build(archive, ws)
     shutil.copyfile(STUDY_DIR / contract_name, ws_dir / contract_name)
-    session = steps.Session(workspace=ws, policy=default_policy())
+    session = steps.Session(workspace=ws, policy=policy)
 
     steps.declare(session, contract_name, at=_AT)
     steps.evaluate(
