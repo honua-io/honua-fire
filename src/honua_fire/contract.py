@@ -14,6 +14,8 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, ValidationInfo, field_validator, model_validator
 
+from honua_fire.priorwork import PriorWork
+
 __all__ = [
     "SCHEMA_VERSION",
     "DEFAULT_ALPHA",
@@ -41,7 +43,7 @@ __all__ = [
     "load_contract",
 ]
 
-SCHEMA_VERSION: Literal["honua.fire.contract.v4"] = "honua.fire.contract.v4"
+SCHEMA_VERSION: Literal["honua.fire.contract.v5"] = "honua.fire.contract.v5"
 DEFAULT_ALPHA = 0.05
 EXEMPTABLE_CHECKS = ("split.label_canary",)
 
@@ -277,9 +279,10 @@ def _diff_mappings(
 
 
 class Contract(_StrictModel):
-    """Immutable evaluation contract (honua.fire.contract.v4)."""
+    """Immutable evaluation contract (honua.fire.contract.v5)."""
 
-    schema_version: Literal["honua.fire.contract.v4"]
+    schema_version: Literal["honua.fire.contract.v5"]
+    prior_work: PriorWork | None = None
     contract_id: str
     study_id: str
     question: str
@@ -318,6 +321,8 @@ class Contract(_StrictModel):
             seen.add(item.check)
         if self.status == Status.CONFIRMATORY and self.exempt:
             raise ValueError("confirmatory contracts cannot exempt checks")
+        if self.prior_work is None and not self.synthetic:
+            raise ValueError("prior_work is required unless synthetic is true")
         return self
 
     @property

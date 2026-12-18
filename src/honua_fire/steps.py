@@ -42,6 +42,7 @@ from honua_fire.predictions import (
     read_truth,
     write_truth,
 )
+from honua_fire.priorwork import check_prior_work
 from honua_fire.report import Finding, bundle_claim, check_numbers, render_report
 from honua_fire.run import RunRecord, load_run_plan, load_run_record
 from honua_fire.sources import check_inputs_present, load_source_cards
@@ -237,6 +238,13 @@ def declare(session: Session, contract: str, *, at: datetime) -> Outcome:
     sess = _req_session(session)
     contract_path = _resolve_place(sess, contract, "contract")
     contract_obj = load_contract(contract_path)
+    if contract_obj.prior_work is not None:
+        if sess.policy.register is None:
+            raise StepError("contract has prior_work but policy sets no register")
+        findings = check_prior_work(contract_obj.prior_work, Path(sess.policy.register))
+        if findings:
+            detail = "; ".join(f"{item.code}: {item.message}" for item in findings)
+            raise StepError(f"prior work check refused declaration: {detail}")
     ledger_declare(sess.workspace, contract_obj, at=at)
     return Outcome(step="declare", contract_digest=contract_obj.digest())
 

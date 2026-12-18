@@ -10,6 +10,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 from honua_fire.contract import Contract, Metric, Rule, Shape, Status, TimingMode
+from honua_fire.priorwork import prior_sentences
 from honua_fire.stats import Comparison
 
 __all__ = [
@@ -339,7 +340,10 @@ def build_claim(
         worst_cluster, worst_diff = comparison.worst_cluster, comparison.worst_difference
         loo_low, loo_high = comparison.leave_one_out_low, comparison.leave_one_out_high
         sf_p, sf_exact = comparison.sign_flip_p, comparison.sign_flip_exact
+    prior_wording, prior_limits = prior_sentences(contract.prior_work)
     wording = _render_wording(verdict, stamps, reasons, contract, digest, run_id, quoted)
+    if prior_wording:
+        wording = f"{wording} {prior_wording}"
     return Claim(
         schema_version=CLAIM_SCHEMA,
         contract_digest=digest,
@@ -375,5 +379,5 @@ def build_claim(
         undefined_clusters=undefined,
         checks=tuple(checks),
         wording=wording,
-        does_not_show=_does_not_show(stamps, contract.inference.null_shape),
+        does_not_show=_does_not_show(stamps, contract.inference.null_shape) + prior_limits,
     )

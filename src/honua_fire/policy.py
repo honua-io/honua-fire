@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+import warnings
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, field_validator
@@ -70,12 +71,18 @@ class _StrictModel(BaseModel):
     )
 
 
+_catch = warnings.catch_warnings()
+_catch.__enter__()
+warnings.filterwarnings("ignore", r'Field name "register" in "Policy" shadows', UserWarning)
+
+
 class Policy(_StrictModel):
-    """Policy governing allowed licences, outbound host allow-list, and spend cap."""
+    """Policy governing allowed licences, outbound host allow-list, spend cap, and register."""
 
     licences_allowed: tuple[str, ...]
     network_hosts: tuple[str, ...]
     spend_cap_usd: float
+    register: str | None = None
 
     @field_validator("licences_allowed")
     @classmethod
@@ -107,6 +114,16 @@ class Policy(_StrictModel):
         if not math.isfinite(value) or value < 0.0:
             raise ValueError(f"spend_cap_usd must be finite and non-negative, got {value!r}")
         return float(value)
+
+    @field_validator("register")
+    @classmethod
+    def _check_register(cls, value: str | None) -> str | None:
+        if value is not None and (not value.strip() or not Path(value).is_absolute()):
+            raise ValueError(f"register must be an absolute path, got {value!r}")
+        return value
+
+
+_catch.__exit__(None, None, None)
 
 
 def default_policy() -> Policy:
