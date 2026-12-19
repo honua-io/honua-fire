@@ -2103,3 +2103,42 @@ ledger and the attempts log. The MCP server gets neither command in this version
 
 Version 29 asked `propose` for a `Finding` whose text held spaces, which `report.Finding` refuses. The text is now
 `"<code>:<candidate id>"`. Nothing else changed.
+
+## Changes in version 31
+
+Stage Q2. The two commands of version 29 reach an agent that works through the MCP server, and fire perimeters get a source
+card. The owner raised the total ceiling to 8380: `candidates.py` 150 (was 130), `mcp.py` 260 (was 230).
+
+### candidates.py
+
+```python
+def propose(workspace: Workspace, place: str, register: Path | None, source_ids: Collection[str]) -> tuple[dict[str, Any], tuple[CandidateFinding, ...]]
+```
+
+- What the command `propose` does, in one place for both shells: `register` `None` is a `ValueError` (`policy sets no
+  register_dir`); loads `workspace.resolve(place)`, checks the set, appends it with its findings, and returns the payload
+  `{"step": "propose", "candidates": n, "survivors": n, "replications": n, "dropped": n, "findings": [...]}` (findings as
+  dumped) and the findings. `cli.py` calls it and prints the payload as before; nothing the command prints or returns changes.
+
+### mcp.py
+
+```python
+EXTRA_TOOLS = ("propose", "sources")
+```
+
+- `build_server` returns the nine tools of `TOOLS` followed by the two of `EXTRA_TOOLS`: eleven tools, still no resource, no
+  resource template and no prompt. This replaces "exactly the nine tools" of the earlier section. `TOOLS` is unchanged, and
+  scenarios still take their steps from `TOOLS` only.
+- `propose(candidates: str)` returns the payload of `candidates.propose` with the session's workspace, the policy's
+  `register_dir` (as a `Path`, or `None`) and the ids of `load_source_cards()`. `sources()` returns
+  `{"step": "sources", "sources": [...]}` as the command prints it. Neither takes a time, neither writes to the ledger.
+- Both record one attempt, `surface` `mcp`, with the outcome built as the command line builds it (`propose`: one `Finding`
+  for each candidate finding, so a list with findings is recorded as flagged; `sources`: `Outcome(step="sources")`). A
+  refusal raises `ToolError` as for the other tools and is recorded as refused.
+- The server's `instructions` text also says, before the six steps: propose candidate questions first (`sources`, then
+  `propose`) and declare only the question the owner picks. Each new tool has a description of one sentence.
+
+### data/source_cards/feds.yaml
+
+A seventh source card, `feds`: satellite-estimated fire perimeters every 12 hours, CC BY 4.0 as its Zenodo record states.
+`sources` therefore lists seven cards.

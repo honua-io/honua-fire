@@ -1,0 +1,18 @@
+# Standard file, owned by the outside checker. Commit unchanged.
+# Each field repeats what the publisher states. Citations give the page, the day read and the words relied on.
+id: feds
+name: Fire Events Data Suite (FEDS) CONUS Archive (2012-2025)
+publisher: Becker and others, NASA Goddard Space Flight Center and partner universities, on Zenodo
+kind: observation
+licence: cc-by-4.0
+delay_hours: null
+citations:
+  - field: licence
+    url: "https://zenodo.org/api/records/22921773"
+    read_on: "2026-12-19"
+    read_by: outside checker
+    says: "license: id: cc-by-4.0. Title: Fire Events Data Suite CONUS Archive (2012-2025). DOI 10.5281/zenodo.22921773. access_right: open."
+notes:
+  - "The record describes fire perimeters estimated every 12 hours from VIIRS 375 m active fire detections with the FEDS algorithm, version 1.4.1. They are a satellite estimate, not a surveyed perimeter."
+  - "An archive published after the seasons it covers. No delay in hours was read, so delay_hours is empty: a forecast-mode study cannot take a perimeter as known at a stated hour."
+  - "The official interagency perimeters (NIFC WFIGS) have no card: their page states a liability disclaimer and no licence."

@@ -2,7 +2,7 @@
 # A new version arrives with each stage block.
 stage = 5
 package_root = "src/honua_fire"
-total_ceiling = 8330
+total_ceiling = 8380
 
 # Line ceilings. A key ending in "/" is a folder and its ceiling is the folder total.
 # The ceilings together stay at or under total_ceiling.
@@ -26,14 +26,14 @@ total_ceiling = 8330
 "workspace.py" = 65
 "cli.py" = 340
 "audit.py" = 260
-"mcp.py" = 230
+"mcp.py" = 260
 "demo.py" = 200
 "scenarios.py" = 200
 "report.py" = 320
 "steps.py" = 472
 "priorwork.py" = 160
 "telemetry.py" = 97
-"candidates.py" = 130
+"candidates.py" = 150
 "rocrate.py" = 130
 "enrolment.py" = 220
 "design.py" = 86
@@ -102,7 +102,7 @@ modules = [
 ]
 "candidates.py" = [
   "CANDIDATES_NAME", "CANDIDATES_SCHEMA", "BASES", "STATUSES", "Candidate", "CandidateSet", "CandidateFinding",
-  "load_candidates", "check_candidates", "append_candidates", "read_candidates",
+  "load_candidates", "check_candidates", "append_candidates", "read_candidates", "propose",
 ]
 "telemetry.py" = [
   "ATTEMPTS_NAME", "ATTEMPT_SCHEMA", "RESULTS", "Attempt", "attempt_of", "append_attempt", "read_attempts", "summarize",
@@ -125,7 +125,7 @@ modules = [
 ]
 "design.py" = ["DESIGN_TRIALS", "DESIGN_SEED", "DESIGN_MAX_CLUSTERS", "false_better_rate", "check_design"]
 "cli.py" = ["build_parser", "open_session", "main"]
-"mcp.py" = ["TOOLS", "build_server", "main"]
+"mcp.py" = ["TOOLS", "EXTRA_TOOLS", "build_server", "main"]
 "demo.py" = ["DEMO_CASES", "DEMO_FILES", "write_demo"]
 "audit.py" = ["ANCHOR_SCHEMA", "Question", "AnchorCheck", "register", "render_register", "anchor_statement", "check_anchor"]
 "scenarios.py" = ["SCENARIO_SCHEMA", "Expect", "Step", "Scenario", "Observed", "Run", "load_scenarios", "run_scenario"]
@@ -226,6 +226,7 @@ ENROLMENT_SCHEMA = "honua.fire.enrolment.v1"
 
 [constants."mcp.py"]
 TOOLS = ["declare", "check_fit", "check_run", "canary", "evaluate", "bundle", "replay", "report", "check_report"]
+EXTRA_TOOLS = ["propose", "sources"]
 
 [constants."demo.py"]
 DEMO_CASES = ["clean", "leak"]
@@ -263,6 +264,7 @@ DC_DAY_LENGTH_FACTOR = [-1.6, -1.6, -1.6, 0.9, 3.8, 5.8, 6.4, 5.0, 2.4, 0.4, -1.
 "data/model_cards/aifs_single_1_1.yaml" = "5be48eb5bbbaad4d4cbf59cb9606f8d842b9a3cd4901278339508cbc0c18ead7"
 "data/model_cards/corrdiff_us_gefs_hrrr.yaml" = "8c2fb54e58077f128eeb61adb596b33d3f952a6f3898769d0a5ca11383cc9a68"
 "data/model_cards/fourcastnet3.yaml" = "2a5a8cf6108b8eeb6ff9dcd74ed0240327afe15e861701386532cb9b9f36b116"
+"data/source_cards/feds.yaml" = "100d16e69ba8ff6273f19eb214f35717144eb3f3886e5e0f957129e7bf92949e"
 "data/source_cards/era5.yaml" = "653e5dd3f487c769fda1bb34bdc81ca5c095f9230260b9e439796e8d65700efc"
 "data/source_cards/gefs.yaml" = "eb68874ac2e1e472a13e4eb3246f9564ab63f1fb467223729453288e9bf430ea"
 "data/source_cards/gfs.yaml" = "1b1f5743b11b2121eb8e63dc79a5f2648c650545d69f254698e623b453b54b87"
