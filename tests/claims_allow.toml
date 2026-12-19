@@ -3,3 +3,15 @@ file = "src/honua_fire/policy.py"
 text = "1.0"
 cited = "CC0 1.0 Universal licence identifier in DEFAULT_LICENCES standard constant"
 where = "https://creativecommons.org/publicdomain/zero/1.0/"
+
+[[number]]
+file = "src/honua_fire/rocrate.py"
+text = "1.3"
+cited = "RO-Crate 1.3 specification identifier in RO_CRATE standard constant"
+where = "https://w3id.org/ro/crate/1.3"
+
+[[number]]
+file = "src/honua_fire/rocrate.py"
+text = "0.6"
+cited = "Process Run Crate 0.6 profile version in PROFILE standard constant"
+where = "https://w3id.org/ro/wfrun/process/0.6"

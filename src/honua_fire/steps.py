@@ -239,9 +239,9 @@ def declare(session: Session, contract: str, *, at: datetime) -> Outcome:
     contract_path = _resolve_place(sess, contract, "contract")
     contract_obj = load_contract(contract_path)
     if contract_obj.prior_work is not None:
-        if sess.policy.register is None:
-            raise StepError("contract has prior_work but policy sets no register")
-        findings = check_prior_work(contract_obj.prior_work, Path(sess.policy.register))
+        if sess.policy.register_dir is None:
+            raise StepError("contract has prior_work but policy sets no register_dir")
+        findings = check_prior_work(contract_obj.prior_work, Path(sess.policy.register_dir))
         if findings:
             detail = "; ".join(f"{item.code}: {item.message}" for item in findings)
             raise StepError(f"prior work check refused declaration: {detail}")
