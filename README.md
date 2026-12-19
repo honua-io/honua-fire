@@ -9,7 +9,7 @@ Every non-synthetic contract carries a `prior_work` block recording the version 
 
 ## Attempts Log
 
-Every CLI command (except `telemetry`) and every MCP tool appends one JSON line to `attempts.jsonl` in the workspace for operator inspection, recording both completed and refused calls without affecting verdicts, checks, or exit codes. Run `honua-fire telemetry` from the command line to print a summary of the log; there is no telemetry tool in the MCP server.
+Every CLI command (except `telemetry`) and every MCP tool appends one JSON line to `attempts.jsonl` in the workspace for operator inspection, recording both completed and refused calls without affecting verdicts, checks, or exit codes. Run `honua-fire telemetry` from the command line to print a summary of the log; there is no telemetry tool in the MCP server. To view one or more studies in a browser, run `python3 -I tools/telemetry_page.py OUT.html WORKSPACE...`, which builds a single HTML page from each workspace's `attempts.jsonl`, `ledger.jsonl`, and `candidates.jsonl` using only the standard library. The page summarizes candidate questions, prior-work verdicts, furthest steps reached, refusals, failed checks, and evaluation verdicts. Pass `--watch SECONDS` to rewrite the page at that interval and have the browser reload it automatically.
 
 ## Quickstart
 
