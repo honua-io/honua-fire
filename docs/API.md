@@ -2142,3 +2142,9 @@ EXTRA_TOOLS = ("propose", "sources")
 
 A seventh source card, `feds`: satellite-estimated fire perimeters every 12 hours, CC BY 4.0 as its Zenodo record states.
 `sources` therefore lists seven cards.
+
+## Changes in version 32
+
+Stage Q3. An eighth source card, `nifc_wfigs`: the official interagency fire perimeters. Their publisher's open data site
+states public access and a disclaimer but no licence, so the card's licence id is `public-no-licence-stated`, which no default
+policy allows: the owner names it in a policy to let a study read the source. `sources` lists eight cards. No code changes.

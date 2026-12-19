@@ -1,0 +1,18 @@
+# Standard file, owned by the outside checker. Commit unchanged.
+# Each field repeats what the publisher states. Citations give the page, the day read and the words relied on.
+id: nifc_wfigs
+name: WFIGS Interagency Fire Perimeters
+publisher: National Interagency Fire Center
+kind: observation
+licence: public-no-licence-stated
+delay_hours: null
+citations:
+  - field: licence
+    url: "https://data-nifc.opendata.arcgis.com/api/v3/datasets?filter[id]=5e72b1699bf74eefb3f3aff6f4ba5511_0"
+    read_on: "2026-12-19"
+    read_by: outside checker
+    says: "access: public. structuredLicense type: custom. Text: The National Interagency Fire Center shall not be held liable for improper or incorrect use of the data described and/or contained herein. [...] The National Fire Center gives no warranty, expressed or implied, as to the accuracy, reliability, or completeness of these data."
+notes:
+  - "The publisher's open data site gives public access and a liability and warranty disclaimer. It states no licence and no limit on use. The licence id is the checker's label for that, not the publisher's; a policy must name it before a study may read this source."
+  - "Perimeters are submitted by federal, state and local agencies. The page does not say whether the submitted perimeters are in the public domain."
+  - "The page says the data are dynamic and may change over time. No delay in hours was read, so delay_hours is empty."
