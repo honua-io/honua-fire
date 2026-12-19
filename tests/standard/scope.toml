@@ -7,40 +7,41 @@ total_ceiling = 8000
 # Line ceilings. A key ending in "/" is a folder and its ceiling is the folder total.
 # The ceilings together stay at or under total_ceiling.
 [ceilings]
-"__init__.py" = 40
-"contract.py" = 475
+"__init__.py" = 10
+"contract.py" = 467
 "predictions.py" = 400
 "run.py" = 350
-"modelcards.py" = 220
-"sources.py" = 200
+"modelcards.py" = 212
+"sources.py" = 190
 "fit.py" = 240
 "asof.py" = 140
 "leakage.py" = 400
-"stats.py" = 400
-"claims.py" = 405
+"stats.py" = 378
+"claims.py" = 390
 "ledger.py" = 520
-"bundle.py" = 850
+"bundle.py" = 865
 "physics/" = 270
 "policy.py" = 210
-"netguard.py" = 400
+"netguard.py" = 378
 "workspace.py" = 65
-"cli.py" = 280
+"cli.py" = 272
 "audit.py" = 260
 "mcp.py" = 205
 "demo.py" = 200
 "scenarios.py" = 200
 "report.py" = 320
-"steps.py" = 480
+"steps.py" = 472
 "priorwork.py" = 150
+"rocrate.py" = 130
 "enrolment.py" = 220
-"design.py" = 100
+"design.py" = 86
 
 # Modules that may exist at this stage. A Python file under package_root outside these fails.
 [active]
 modules = [
   "__init__.py", "contract.py", "predictions.py", "stats.py", "claims.py",
   "run.py", "sources.py", "modelcards.py", "fit.py", "asof.py", "leakage.py", "physics/",
-  "workspace.py", "ledger.py", "bundle.py", "policy.py", "netguard.py", "steps.py", "report.py", "enrolment.py", "design.py", "cli.py", "mcp.py", "demo.py", "scenarios.py", "audit.py", "priorwork.py",
+  "workspace.py", "ledger.py", "bundle.py", "policy.py", "netguard.py", "steps.py", "report.py", "enrolment.py", "design.py", "cli.py", "mcp.py", "demo.py", "scenarios.py", "audit.py", "priorwork.py", "rocrate.py",
 ]
 
 # The complete public interface of each module, described in docs/API.md.
@@ -97,6 +98,9 @@ modules = [
   "NOT_SHOWN", "BundleError", "Level", "Member", "Manifest", "Receipt",
   "build_evidence", "write_bundle", "verify_bundle", "replay_bundle",
 ]
+"rocrate.py" = [
+  "CRATE_NAME", "RO_CRATE", "PROFILE", "TOOL_URL", "crate_metadata", "check_crate",
+]
 "policy.py" = [
   "DEFAULT_LICENCES", "PolicyError", "Policy",
   "default_policy", "load_policy", "parse_spend_cap", "check_spend", "file_sha256", "check_weights",
@@ -136,6 +140,12 @@ SCHEMA_VERSION = "honua.fire.contract.v5"
 DEFAULT_ALPHA = 0.05
 EXEMPTABLE_CHECKS = ["split.label_canary"]
 
+[constants."rocrate.py"]
+CRATE_NAME = "ro-crate-metadata.json"
+RO_CRATE = "https://w3id.org/ro/crate/1.3"
+PROFILE = "https://w3id.org/ro/wfrun/process/0.6"
+TOOL_URL = "https://github.com/honua-io/honua-fire"
+
 [constants."priorwork.py"]
 VERDICTS = ["known", "partly_known", "not_found"]
 
@@ -174,8 +184,9 @@ GENESIS = "0000000000000000000000000000000000000000000000000000000000000000"
 KINDS = ["declare", "look", "result", "prior"]
 
 [constants."bundle.py"]
-BUNDLE_SCHEMA = "honua.fire.bundle.v1"
+BUNDLE_SCHEMA = "honua.fire.bundle.v2"
 MEMBERS = [
+  "ro-crate-metadata.json",
   "manifest.json", "contract.json", "predictions.parquet", "truth.parquet", "run_record.json",
   "checks.json", "results.json", "claims.json", "ledger_excerpt.jsonl",
 ]

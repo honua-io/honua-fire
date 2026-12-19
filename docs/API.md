@@ -734,8 +734,9 @@ Writers in several processes at once lose no line and leave a valid file. A refu
 ## bundle.py (evidence that can be recomputed; rule R8) **(v6)**
 
 ```python
-BUNDLE_SCHEMA = "honua.fire.bundle.v1"
-MEMBERS = ("manifest.json", "contract.json", "predictions.parquet", "truth.parquet", "run_record.json",
+BUNDLE_SCHEMA = "honua.fire.bundle.v2"      # (v26)
+MEMBERS = ("ro-crate-metadata.json", "manifest.json",      # (v26) the crate member, see "Changes in version 26"
+           "contract.json", "predictions.parquet", "truth.parquet", "run_record.json",
            "checks.json", "results.json", "claims.json", "ledger_excerpt.jsonl")
 MAX_MEMBER_BYTES = 268_435_456
 MAX_BUNDLE_BYTES = 1_073_741_824
@@ -752,7 +753,7 @@ class BundleError(ValueError)
 class Level(StrEnum):       L1_INTACT = "L1_INTACT"; L2_RECOMPUTED = "L2_RECOMPUTED"
 class Member(BaseModel):    sha256: str; size: int
 class Manifest(BaseModel):
-    schema_version: Literal["honua.fire.bundle.v1"]
+    schema_version: Literal["honua.fire.bundle.v2"]
     package_version: str; ledger_head: str; contract_digest: str; run_id: str
     truth_included: bool; truth_digest: str | None
     members: dict[str, Member]
@@ -1836,3 +1837,79 @@ under the same mark as they take the archive.
 ### The skill
 
 `skills/honua-fire-study/SKILL.md` gains the section "Before you declare: search what is already published".
+
+## Changes in version 26
+
+Stage S1. The owner asked for accepted open standards in place of private formats. A bundle is now also a research object
+that other tools can read: an RO-Crate 1.3 that follows the Process Run Crate profile 0.6 (https://w3id.org/ro/crate/1.3,
+https://w3id.org/ro/wfrun/process/0.6). Nothing a bundle proved before is weakened: the manifest, the hashes and the replay stay.
+No new dependency: the crate is JSON written with the standard library.
+
+Ceilings moved, the total unchanged: `rocrate.py` 130 (new) and `bundle.py` 865 (was 850), paid for by `__init__.py` 10 (was 40),
+`stats.py` 378, `netguard.py` 378, `design.py` 86, `sources.py` 190, `modelcards.py` 212, `claims.py` 390, `contract.py` 467,
+`cli.py` 272, `steps.py` 472.
+
+### rocrate.py (the bundle as a research object; rule R8)
+
+```python
+CRATE_NAME = "ro-crate-metadata.json"
+RO_CRATE = "https://w3id.org/ro/crate/1.3"
+PROFILE = "https://w3id.org/ro/wfrun/process/0.6"
+TOOL_URL = "https://github.com/honua-io/honua-fire"
+
+def crate_metadata(members: Mapping[str, bytes]) -> bytes
+def check_crate(members: Mapping[str, bytes]) -> tuple[str, ...]
+```
+
+`members` maps each member name of a bundle, other than `CRATE_NAME`, to its bytes. rocrate.py imports nothing from bundle.py
+(bundle.py imports it); it reads the JSON members as plain JSON.
+
+`crate_metadata` returns the UTF-8 bytes of `json.dumps(document, indent=1, sort_keys=True, ensure_ascii=False)` followed by one
+newline, where `document` has `"@context": [RO_CRATE + "/context", "https://w3id.org/ro/terms/workflow-run/context"]` and a
+`"@graph"` list with exactly these entities, in this order (`man`, `con`, `rec`, `claim` are the parsed `manifest.json`,
+`contract.json`, `run_record.json`, `claims.json`; `names` is the member names in the order of `MEMBERS` without `CRATE_NAME`):
+
+1. `{"@id": CRATE_NAME, "@type": "CreativeWork", "about": {"@id": "./"}, "conformsTo": {"@id": RO_CRATE}}`
+2. the root: `"@id": "./"`, `"@type": "Dataset"`, `"name": f"{con['study_id']}: {con['contract_id']}"`, `"description": con["question"]`,
+   `"datePublished": end`, `"license": {"@id": "#licence"}`, `"conformsTo": {"@id": PROFILE}`, `"hasPart"`: one `{"@id": name}` per
+   name, `"mentions": {"@id": run}`
+3. `{"@id": "#licence", "@type": "CreativeWork", "name": "Licence not stated by the producer", "description": "The bundle does not state a licence for its data."}`
+4. `{"@id": PROFILE, "@type": ["CreativeWork", "Profile"], "name": "Process Run Crate", "version": "0.6"}`
+5. `{"@id": TOOL_URL, "@type": "SoftwareApplication", "name": "honua-fire", "url": TOOL_URL, "version": man["package_version"]}`
+6. `{"@id": "#producer", "@type": "Organization", "name": "The producer of this bundle (not identified)"}`
+7. the run: `"@id": run`, `"@type": "CreateAction"`, `"name": f"Evaluation of run {man['run_id']}"`,
+   `"description": f"Verdict: {claim['verdict']}. Contract {man['contract_digest']}."`, `"instrument": {"@id": TOOL_URL}`,
+   `"agent": {"@id": "#producer"}`, `"object"`: the names among `contract.json`, `predictions.parquet`, `truth.parquet`,
+   `run_record.json` that are present, `"result"`: `checks.json`, `results.json`, `claims.json`, `ledger_excerpt.jsonl`, each as
+   `{"@id": name}`, `"startTime": rec["started_at"]`, `"endTime": end`, `"actionStatus": "http://schema.org/CompletedActionStatus"`
+8. one `File` per name, in order: `"@id": name`, `"@type": "File"`, `"name": name`, a `"description"` of one sentence (your wording,
+   fixed per member), `"encodingFormat"` (`application/json` for `.json`, `application/vnd.apache.parquet` for `.parquet`,
+   `application/jsonl` for `.jsonl`), and, for every name but `manifest.json`, `"contentSize": str(len(data))` and
+   `"sha256"` of the bytes as lower-case hex. `manifest.json` has no hash here because the manifest holds the hash of the crate.
+
+`run` is `"urn:uuid:" + str(uuid.uuid5(uuid.NAMESPACE_URL, f"honua-fire:{man['contract_digest']}:{man['run_id']}"))`.
+`end` is the `at` of the first line of `ledger_excerpt.jsonl` whose `kind` is `result` and whose `run_id` is `man["run_id"]`,
+and `rec["finished_at"]` when there is none. The status says that the evaluation ran to its end; the verdict is in the description
+and in `claims.json`. The same members always give the same bytes. `tests/standard/rocrate_example/ro-crate-metadata.json` is a
+crate the checker's own writer made from a real bundle and the official validator accepted.
+
+`check_crate(members)` is given the members with `CRATE_NAME` among them and returns the problems, each naming `CRATE_NAME`; an empty
+tuple when there is none: the crate member is missing; it is not JSON; and, the one rule that covers everything else, its bytes
+differ from `crate_metadata` of the other members. So a crate cannot say anything about a bundle that its members do not say.
+
+### bundle.py
+
+`BUNDLE_SCHEMA` is `honua.fire.bundle.v2`. `MEMBERS` begins with `CRATE_NAME`. `write_bundle` writes the crate member first, made by
+`crate_metadata` from the bytes of the other members; the manifest lists it with its hash and size like every other member.
+`verify_bundle`, after step 2 and only when steps 1 and 2 found no problem, adds the problems of `check_crate`; with one the level
+is `None`. A bundle of schema v1 is refused at step 2 as before any other schema it does not know.
+
+### policy.py
+
+The field `register` of `Policy` is now `register_dir` (the old name shadowed a method of the base class and needed a warning
+filter, which goes). Same rules, same use in `declare`; a policy file that still says `register` is refused as an unknown key.
+
+### Checking by outsiders
+
+`rocrate-validator -y validate -p process-run-crate-0.6 -l required BUNDLE` (package `roc-validator`, Apache-2.0) accepts a bundle
+written by this version. The validator does not recompute hashes: `verify_bundle` and `replay_bundle` remain the check of content.
