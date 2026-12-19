@@ -2090,7 +2090,7 @@ Two new commands. Neither is one of the steps, neither writes to the ledger, bot
   `load_source_cards()`, appends it with its findings to the candidates file, and prints
   `canonical_json({"step": "propose", "candidates": n, "survivors": n, "replications": n, "dropped": n, "findings": [...]})`
   with the findings as dumped. Its outcome is `Outcome(step="propose", findings=...)` with one `Finding` for each candidate
-  finding: `line` the candidate's place in the set from 1, `text` `"<code> <candidate id>: <message>"`. So it returns 3 and is
+  finding: `line` the candidate's place in the set from 1, `text` `"<code>:<candidate id>"` (a `Finding` holds no white space; the message is in the printed findings). So it returns 3 and is
   recorded as flagged when there are findings, 0 and ok otherwise. A set the models refuse is a refusal like any other and
   nothing is appended.
 - `sources`: prints `canonical_json({"step": "sources", "sources": [...]})`, the cards of `load_source_cards()` dumped in
@@ -2098,3 +2098,8 @@ Two new commands. Neither is one of the steps, neither writes to the ledger, bot
 
 `OUT` of `report`, `canary`, `questions` and `anchor` that names the candidates file is refused with `ValueError`, as for the
 ledger and the attempts log. The MCP server gets neither command in this version.
+
+## Changes in version 30
+
+Version 29 asked `propose` for a `Finding` whose text held spaces, which `report.Finding` refuses. The text is now
+`"<code>:<candidate id>"`. Nothing else changed.
