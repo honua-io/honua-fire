@@ -13,7 +13,7 @@ own write-up must.
 | 1b | Study write-up | Author |
 | 1c | Study write-up. The tool compares arms; it does not ask why one of them is a learned model | Author |
 | 2a | `contract.json` names the sources by card; `manifest.json` holds the hash of predictions and truth | Tool |
-| 2b | `run_record.json`: code version and code digest; the root entity of `ro-crate-metadata.json` names the package version | Tool |
+| 2b | `run_record.json`: code version and code digest; the tool's entity in `ro-crate-metadata.json` names the package version | Tool |
 | 2c | `run_record.json`: device, start and finish time, cost when known. Hardware detail and the package list are not recorded | Partly; rest Author |
 | 2d | The six steps in the README; `replay` recomputes every reported number from the bundle | Tool, from predictions on |
 | 2e | `replay` for the numbers. Regenerating the predictions is the study's own script, named in `run_record.json` | Partly; rest Author |

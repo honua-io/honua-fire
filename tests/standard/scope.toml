@@ -2,7 +2,7 @@
 # A new version arrives with each stage block.
 stage = 5
 package_root = "src/honua_fire"
-total_ceiling = 8000
+total_ceiling = 8150
 
 # Line ceilings. A key ending in "/" is a folder and its ceiling is the folder total.
 # The ceilings together stay at or under total_ceiling.
@@ -24,14 +24,15 @@ total_ceiling = 8000
 "policy.py" = 210
 "netguard.py" = 378
 "workspace.py" = 65
-"cli.py" = 272
+"cli.py" = 300
 "audit.py" = 260
-"mcp.py" = 205
+"mcp.py" = 230
 "demo.py" = 200
 "scenarios.py" = 200
 "report.py" = 320
 "steps.py" = 472
 "priorwork.py" = 150
+"telemetry.py" = 97
 "rocrate.py" = 130
 "enrolment.py" = 220
 "design.py" = 86
@@ -41,7 +42,7 @@ total_ceiling = 8000
 modules = [
   "__init__.py", "contract.py", "predictions.py", "stats.py", "claims.py",
   "run.py", "sources.py", "modelcards.py", "fit.py", "asof.py", "leakage.py", "physics/",
-  "workspace.py", "ledger.py", "bundle.py", "policy.py", "netguard.py", "steps.py", "report.py", "enrolment.py", "design.py", "cli.py", "mcp.py", "demo.py", "scenarios.py", "audit.py", "priorwork.py", "rocrate.py",
+  "workspace.py", "ledger.py", "bundle.py", "policy.py", "netguard.py", "steps.py", "report.py", "enrolment.py", "design.py", "cli.py", "mcp.py", "demo.py", "scenarios.py", "audit.py", "priorwork.py", "rocrate.py", "telemetry.py",
 ]
 
 # The complete public interface of each module, described in docs/API.md.
@@ -98,6 +99,9 @@ modules = [
   "NOT_SHOWN", "BundleError", "Level", "Member", "Manifest", "Receipt",
   "build_evidence", "write_bundle", "verify_bundle", "replay_bundle",
 ]
+"telemetry.py" = [
+  "ATTEMPTS_NAME", "ATTEMPT_SCHEMA", "RESULTS", "Attempt", "attempt_of", "append_attempt", "read_attempts", "summarize",
+]
 "rocrate.py" = [
   "CRATE_NAME", "RO_CRATE", "PROFILE", "TOOL_URL", "crate_metadata", "check_crate",
 ]
@@ -139,6 +143,11 @@ modules = [
 SCHEMA_VERSION = "honua.fire.contract.v5"
 DEFAULT_ALPHA = 0.05
 EXEMPTABLE_CHECKS = ["split.label_canary"]
+
+[constants."telemetry.py"]
+ATTEMPTS_NAME = "attempts.jsonl"
+ATTEMPT_SCHEMA = "honua.fire.attempt.v1"
+RESULTS = ["ok", "flagged", "refused"]
 
 [constants."rocrate.py"]
 CRATE_NAME = "ro-crate-metadata.json"

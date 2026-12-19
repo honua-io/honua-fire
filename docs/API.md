@@ -1930,3 +1930,70 @@ and `datePublished` of the root are the time the evaluation was recorded. Everyt
 A standard file: where a bundle answers each of the 32 REFORMS items, and which items the study's author must answer. The README
 links to it in one sentence. No code reads it. A test checks that it has exactly one row for each identifier 1a-1c, 2a-2e, 3a-3g,
 4a-4c, 5a-5f, 6a-6c, 7a-7c, 8a-8b, and that every bundle member it names is in `MEMBERS`.
+
+## Changes in version 28
+
+Stage T1. The owner wants to see what agents try and where they are stopped. The ledger holds only what went through; a refused
+step leaves no line. This version adds a second file, the attempts log, written by the two shells. The owner raised the total
+ceiling to 8150 for it: `telemetry.py` 97 (new), `cli.py` 300 (was 272), `mcp.py` 230 (was 205). docs/REFORMS.md row 2b is
+corrected (the tool's entity, not the root entity, names the package version).
+
+### telemetry.py (what was tried; rule R12)
+
+```python
+ATTEMPTS_NAME = "attempts.jsonl"
+ATTEMPT_SCHEMA = "honua.fire.attempt.v1"
+RESULTS = ("ok", "flagged", "refused")
+
+class Attempt(BaseModel):        # frozen, extra="forbid", strict, no NaN
+    schema_version: Literal["honua.fire.attempt.v1"]
+    at: str                      # when the step started, text of the ledger's form YYYY-MM-DDTHH:MM:SS.ffffffZ
+    surface: Literal["cli", "mcp"]
+    step: str                    # the name as steps.py has it, with "_" (check_fit); for the commands that are not steps, the command with "-" read as "_"
+    result: Literal["ok", "flagged", "refused"]
+    error: str | None            # for "refused": the name of the exception's class; else None
+    message: str | None          # for "refused": str(exception), cut to 300 characters; else None
+    seconds: float               # >= 0
+    contract_digest: str | None  # the outcome's, when there is an outcome
+    verdict: str | None          # the verdict of the outcome's claim, when the outcome carries a claim
+    failed_checks: tuple[str, ...]   # names of the outcome's checks whose status is FAIL, in order
+    findings: int                # number of the outcome's findings
+    receipt_level: str | None    # the level of the outcome's receipt, when there is one and it has a level
+
+def attempt_of(*, at: datetime, surface: str, step: str, seconds: float,
+               outcome: Outcome | None, refusal: BaseException | None) -> Attempt
+def append_attempt(workspace: Workspace, attempt: Attempt) -> None
+def read_attempts(workspace: Workspace) -> tuple[Attempt, ...]
+def summarize(attempts: Sequence[Attempt]) -> dict[str, Any]
+```
+
+- `attempt_of` needs exactly one of `outcome` and `refusal` (else `ValueError`). With a refusal the result is `refused`. With an
+  outcome it is `flagged` when the outcome has a check of status `FAIL`, a receipt with problems, or findings (the cases in
+  which the command line returns 3), and `ok` otherwise. `at` must be aware; it is written in UTC.
+- `append_attempt` adds `canonical_json(attempt.model_dump(mode="json"))` and a line feed to `workspace.root / ATTEMPTS_NAME`,
+  creating the file when it is missing. It is the one function of this module that writes.
+- `read_attempts` returns the lines in order; a missing file is no attempts; a line that does not validate is refused with
+  `ValueError` naming its number.
+- `summarize` returns exactly:
+  `{"attempts": n, "first_at": <at of the first or None>, "last_at": <at of the last or None>,
+    "by_step": {step: {"ok": n, "flagged": n, "refused": n, "seconds_total": <sum rounded to 3 places>}},
+    "refusals": {error: n}, "failed_checks": {check name: n}, "verdicts": {verdict: n}}`,
+  every mapping with its keys sorted, steps with no attempt left out.
+- The attempts log is for the operator. It is not chained, not part of any bundle, and proves nothing: an agent can write in the
+  workspace. No verdict, check or refusal of the package reads it. The module imports nothing that reads a clock.
+
+### cli.py
+
+- `main` records one attempt for every command except `telemetry`, after the step returned or refused and before it writes to a
+  stream: `at` is the clock read before the step, `seconds` the difference to the clock read after it, `surface` is `cli`.
+  Nothing is recorded when the workspace or the policy could not be opened (there is no session to record in) or when the
+  command line itself is wrong. An `OSError` while appending is ignored: telemetry never changes what a step returns.
+- A new command that is not a step: `telemetry` prints
+  `canonical_json({"step": "telemetry", "summary": summarize(read_attempts(workspace))})` and a newline and returns 0. A refusal
+  is reported like any other. `OUT` of `report`, `canary`, `questions` and `anchor` that names the attempts log is refused with
+  `ValueError`, as for the ledger.
+
+### mcp.py
+
+- Every tool records one attempt in the same way, `surface` `mcp`, before it returns its result or raises its `ToolError`.
+  There is no telemetry tool: an agent is not shown the log.
