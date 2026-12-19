@@ -966,9 +966,9 @@ def test_mcp_propose_sources_match_cli_and_record_attempts(
             res_src = await client.call_tool("sources", {})
             assert not res_src.is_error and res_src.structured_content is not None
             assert res_src.structured_content == cli_src_out
-            assert len(res_src.structured_content["sources"]) == 7
+            assert len(res_src.structured_content["sources"]) == 8
             ids = [c["id"] for c in res_src.structured_content["sources"]]
-            assert ids == sorted(ids) and "feds" in ids
+            assert ids == sorted(ids) and "feds" in ids and "nifc_wfigs" in ids
 
     asyncio.run(_run())
     assert not (ws_mcp / LEDGER_NAME).exists()

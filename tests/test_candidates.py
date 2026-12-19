@@ -598,7 +598,7 @@ def test_cli_sources_prints_sorted_packaged_cards(
     cards = load_source_cards()
     expected_ids = sorted(cards)
     assert out["step"] == "sources"
-    assert len(out["sources"]) == 7
+    assert len(out["sources"]) == 8
     assert [c["id"] for c in out["sources"]] == expected_ids
     assert out["sources"] == [cards[k].model_dump(mode="json") for k in expected_ids]
     attempts = read_attempts(ws)

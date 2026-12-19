@@ -37,6 +37,7 @@ from honua_fire.modelcards import (
     Weights,
     load_model_cards,
 )
+from honua_fire.policy import Policy, default_policy
 from honua_fire.predictions import PredictionSet, make_predictions
 from honua_fire.run import RUN_SCHEMA, Area, Fold, InputUse, RunPlan, RunRecord
 from honua_fire.sources import Citation, SourceCard, load_source_cards
@@ -630,3 +631,36 @@ def test_aifs_single_1_1_weights_hash_in_check_fit_record() -> None:
     assert card_sha in m_other.reason
     assert HEX_C in m_other.reason
     assert l_other.status == CheckStatus.PASS
+
+
+def test_nifc_wfigs_licence_fails_default_policy_and_passes_when_named() -> None:
+    """R11: nifc_wfigs fails fit.licence under default policy and passes when named."""
+    ctr = _contract()
+    cards = load_model_cards()
+    sources = load_source_cards()
+    plan = _plan(
+        model_card=None,
+        model_inputs=[],
+        input_sources=["nifc_wfigs"],
+        variables=[],
+        area=None,
+        lead_hours=[],
+        valid_from="2024-08-01T00:00:00Z",
+        valid_to="2024-08-10T00:00:00Z",
+    )
+    m_default, l_default = check_fit(ctr, plan, cards, sources, default_policy().licences_allowed)
+    assert m_default.status == CheckStatus.NOT_APPLICABLE
+    assert l_default.check == "fit.licence"
+    assert l_default.status == CheckStatus.FAIL
+    assert "nifc_wfigs" in l_default.reason
+    assert "public-no-licence-stated" in l_default.reason
+
+    explicit_policy = Policy(
+        licences_allowed=("public-no-licence-stated",),
+        network_hosts=(),
+        spend_cap_usd=0.0,
+    )
+    m_allowed, l_allowed = check_fit(ctr, plan, cards, sources, explicit_policy.licences_allowed)
+    assert m_allowed.status == CheckStatus.NOT_APPLICABLE
+    assert l_allowed.check == "fit.licence"
+    assert l_allowed.status == CheckStatus.PASS
