@@ -36,3 +36,8 @@ why = "Attempts log is best-effort operator telemetry; append failures must not 
 file = "src/honua_fire/telemetry.py"
 line_contains = "except FileNotFoundError:"
 why = "A missing attempts log explicitly means zero recorded attempts per API.md v28, not an invented value."
+
+[[fallback]]
+file = "src/honua_fire/candidates.py"
+line_contains = "except FileNotFoundError:"
+why = "A missing candidates file explicitly means zero recorded candidate sets per API.md v29, not an invented value."

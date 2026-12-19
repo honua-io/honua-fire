@@ -5,17 +5,26 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from collections import Counter
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
 from honua_fire import steps
 from honua_fire.audit import anchor_statement, check_anchor, register, render_register
+from honua_fire.candidates import (
+    CANDIDATES_NAME,
+    append_candidates,
+    check_candidates,
+    load_candidates,
+)
 from honua_fire.claims import CheckStatus
 from honua_fire.contract import canonical_json, sha256_hex
 from honua_fire.demo import write_demo
 from honua_fire.ledger import read_ledger
 from honua_fire.policy import Policy, default_policy, load_policy
+from honua_fire.report import Finding
+from honua_fire.sources import load_source_cards
 from honua_fire.telemetry import (
     ATTEMPTS_NAME,
     append_attempt,
@@ -97,6 +106,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_check_anchor = subparsers.add_parser("check-anchor", allow_abbrev=False)
     p_check_anchor.add_argument("statement", metavar="STATEMENT")
     subparsers.add_parser("telemetry", allow_abbrev=False)
+    p_propose = subparsers.add_parser("propose", allow_abbrev=False)
+    p_propose.add_argument("candidates", metavar="CANDIDATES")
+    subparsers.add_parser("sources", allow_abbrev=False)
 
     return parser
 
@@ -163,8 +175,8 @@ def _reruns_arg(raw: list[list[str]]) -> tuple[tuple[str, str], ...]:
 
 
 def _refuse_attempts_out(workspace: Workspace, raw: str) -> None:
-    if workspace.resolve(raw) == workspace.root / ATTEMPTS_NAME:
-        raise ValueError("cannot overwrite the workspace attempts log")
+    if workspace.resolve(raw) in (workspace.root / ATTEMPTS_NAME, workspace.root / CANDIDATES_NAME):
+        raise ValueError("cannot overwrite the workspace attempts or candidates log")
 
 
 def _dispatch(
@@ -214,9 +226,29 @@ def _exit_code(outcome: steps.Outcome) -> int:
 
 def _write_target(workspace: Workspace, raw: str, data: bytes) -> None:
     out_path = workspace.resolve(raw)
-    if out_path in (workspace.ledger_path, workspace.root / ATTEMPTS_NAME):
-        raise ValueError("cannot overwrite the workspace ledger or attempts log")
+    protected = (workspace.ledger_path, workspace.root / ATTEMPTS_NAME,
+                 workspace.root / CANDIDATES_NAME)
+    if out_path in protected:
+        raise ValueError("cannot overwrite the workspace ledger, attempts, or candidates log")
     out_path.write_bytes(data)
+
+
+def _run_propose(session: steps.Session, raw: str) -> tuple[dict[str, object], int, steps.Outcome]:
+    if session.policy.register_dir is None:
+        raise ValueError("policy sets no register_dir")
+    cs = load_candidates(session.workspace.resolve(raw))
+    findings = check_candidates(cs, Path(session.policy.register_dir), load_source_cards())
+    append_candidates(session.workspace, cs, findings)
+    pos, counts = {c.id: i for i, c in enumerate(cs.candidates, 1)}, Counter(
+        c.status for c in cs.candidates)
+    rep = tuple(Finding(line=pos[f.candidate], text=f"{f.code}:{f.candidate}") for f in findings)
+    out = steps.Outcome(step="propose", findings=rep)
+    payload: dict[str, object] = {
+        "step": "propose", "candidates": len(cs.candidates), "survivors": counts["survivor"],
+        "replications": counts["replication"], "dropped": counts["dropped"],
+        "findings": [f.model_dump(mode="json") for f in findings],
+    }
+    return payload, _exit_code(out), out
 
 
 def _record(workspace: Workspace, started: datetime, finished: datetime, step: str,
@@ -289,6 +321,13 @@ def main(
             payload, code = {"step": "demo", "written": list(written)}, 0
         elif args.command in ("questions", "anchor", "check-anchor"):
             payload, code, outcome = _run_audit(session.workspace, args)
+        elif args.command == "propose":
+            payload, code, outcome = _run_propose(session, args.candidates)
+        elif args.command == "sources":
+            cards = load_source_cards()
+            payload = {"step": "sources",
+                       "sources": [cards[k].model_dump(mode="json") for k in sorted(cards)]}
+            code, outcome = 0, steps.Outcome(step="sources")
         else:
             outcome = _dispatch(session, args, started)
             payload, code = outcome.model_dump(mode="json"), _exit_code(outcome)

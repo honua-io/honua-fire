@@ -293,6 +293,8 @@ def test_parser_exposes_exact_commands_and_options() -> None:
         "anchor": {"-h", "--help"},
         "check-anchor": {"-h", "--help"},
         "telemetry": {"-h", "--help"},
+        "propose": {"-h", "--help"},
+        "sources": {"-h", "--help"},
     }
     expected_positionals = {
         "declare": ["contract"],
@@ -309,6 +311,8 @@ def test_parser_exposes_exact_commands_and_options() -> None:
         "anchor": ["out"],
         "check-anchor": ["statement"],
         "telemetry": [],
+        "propose": ["candidates"],
+        "sources": [],
     }
     assert set(choices) == set(expected_options)
     for name, sub in choices.items():

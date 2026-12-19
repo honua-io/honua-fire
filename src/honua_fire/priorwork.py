@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, model_validator
 
 __all__ = [
     "VERDICTS", "PriorPart", "SearchRecord", "PriorWork", "PriorFinding",
-    "register_digest", "check_prior_work", "prior_sentences",
+    "register_digest", "check_prior_work", "prior_sentences", "entry_type",
 ]
 VERDICTS = ("known", "partly_known", "not_found")
 _ENTRY_RE = re.compile(r"[a-z0-9][a-z0-9-]{2,79}(/[a-z0-9][a-z0-9-]{2,79}){1,3}", re.ASCII)
@@ -88,9 +88,21 @@ def register_digest(register: Path) -> str:
         pairs.append((rel.as_posix(), hashlib.sha256(p.read_bytes()).hexdigest()))
     return hashlib.sha256("".join(f"{r}\t{d}\n" for r, d in sorted(pairs)).encode()).hexdigest()
 
+def entry_type(register: Path, entry: str) -> str | None:
+    if not isinstance(register, Path):
+        raise ValueError("register must be a Path")
+    if not isinstance(entry, str) or _ENTRY_RE.fullmatch(entry) is None or not register.is_dir():
+        return None
+    root, target = register.resolve(), register / f"{entry}.md"
+    if not target.resolve().is_relative_to(root) or not target.is_file():
+        return None
+    fm, _ = _front_matter(target)
+    val = fm.get("type") if fm is not None else None
+    return val if isinstance(val, str) else None
+
 def _check_entries(prior: PriorWork, register: Path, root: Path) -> list[PriorFinding]:
     out: list[PriorFinding] = []
-    etypes: dict[str, object] = {}
+    etypes: dict[str, str | None] = {}
     for part in prior.parts:
         es = part.entries
         for entry in es:
@@ -101,8 +113,7 @@ def _check_entries(prior: PriorWork, register: Path, root: Path) -> list[PriorFi
                 etypes[entry] = None
                 out.append(PriorFinding(code="P-ENTRY", message=f"missing entry: {entry}"))
             else:
-                fm, _ = _front_matter(target)
-                etypes[entry] = fm.get("type") if fm is not None else None
+                etypes[entry] = entry_type(register, entry)
                 if etypes[entry] == "Source":
                     out.append(PriorFinding(code="P-TYPE", message=f"Source entry: {entry}"))
         if part.verdict != "not_found" and not any(etypes.get(e) == "Published Claim" for e in es):
