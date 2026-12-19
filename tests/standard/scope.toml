@@ -2,7 +2,7 @@
 # A new version arrives with each stage block.
 stage = 5
 package_root = "src/honua_fire"
-total_ceiling = 8150
+total_ceiling = 8330
 
 # Line ceilings. A key ending in "/" is a folder and its ceiling is the folder total.
 # The ceilings together stay at or under total_ceiling.
@@ -24,15 +24,16 @@ total_ceiling = 8150
 "policy.py" = 210
 "netguard.py" = 378
 "workspace.py" = 65
-"cli.py" = 300
+"cli.py" = 340
 "audit.py" = 260
 "mcp.py" = 230
 "demo.py" = 200
 "scenarios.py" = 200
 "report.py" = 320
 "steps.py" = 472
-"priorwork.py" = 150
+"priorwork.py" = 160
 "telemetry.py" = 97
+"candidates.py" = 130
 "rocrate.py" = 130
 "enrolment.py" = 220
 "design.py" = 86
@@ -42,7 +43,7 @@ total_ceiling = 8150
 modules = [
   "__init__.py", "contract.py", "predictions.py", "stats.py", "claims.py",
   "run.py", "sources.py", "modelcards.py", "fit.py", "asof.py", "leakage.py", "physics/",
-  "workspace.py", "ledger.py", "bundle.py", "policy.py", "netguard.py", "steps.py", "report.py", "enrolment.py", "design.py", "cli.py", "mcp.py", "demo.py", "scenarios.py", "audit.py", "priorwork.py", "rocrate.py", "telemetry.py",
+  "workspace.py", "ledger.py", "bundle.py", "policy.py", "netguard.py", "steps.py", "report.py", "enrolment.py", "design.py", "cli.py", "mcp.py", "demo.py", "scenarios.py", "audit.py", "priorwork.py", "rocrate.py", "telemetry.py", "candidates.py",
 ]
 
 # The complete public interface of each module, described in docs/API.md.
@@ -58,7 +59,7 @@ modules = [
 ]
 "priorwork.py" = [
   "VERDICTS", "PriorPart", "SearchRecord", "PriorWork", "PriorFinding",
-  "register_digest", "check_prior_work", "prior_sentences",
+  "register_digest", "check_prior_work", "prior_sentences", "entry_type",
 ]
 "predictions.py" = [
   "PREDICTIONS_SCHEMA", "TRUTH_SCHEMA", "FormatError", "PredictionSet", "TruthSet", "Aligned",
@@ -98,6 +99,10 @@ modules = [
   "BUNDLE_SCHEMA", "MEMBERS", "MAX_MEMBER_BYTES", "MAX_BUNDLE_BYTES", "REPLAY_REL_TOL", "REPLAY_ABS_TOL",
   "NOT_SHOWN", "BundleError", "Level", "Member", "Manifest", "Receipt",
   "build_evidence", "write_bundle", "verify_bundle", "replay_bundle",
+]
+"candidates.py" = [
+  "CANDIDATES_NAME", "CANDIDATES_SCHEMA", "BASES", "STATUSES", "Candidate", "CandidateSet", "CandidateFinding",
+  "load_candidates", "check_candidates", "append_candidates", "read_candidates",
 ]
 "telemetry.py" = [
   "ATTEMPTS_NAME", "ATTEMPT_SCHEMA", "RESULTS", "Attempt", "attempt_of", "append_attempt", "read_attempts", "summarize",
@@ -143,6 +148,12 @@ modules = [
 SCHEMA_VERSION = "honua.fire.contract.v5"
 DEFAULT_ALPHA = 0.05
 EXEMPTABLE_CHECKS = ["split.label_canary"]
+
+[constants."candidates.py"]
+CANDIDATES_NAME = "candidates.jsonl"
+CANDIDATES_SCHEMA = "honua.fire.candidates.v1"
+BASES = ["gap", "contradiction", "narrow_scope", "other"]
+STATUSES = ["survivor", "replication", "dropped"]
 
 [constants."telemetry.py"]
 ATTEMPTS_NAME = "attempts.jsonl"

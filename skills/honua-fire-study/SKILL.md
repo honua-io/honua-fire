@@ -35,6 +35,22 @@ The tools decide what may be claimed. Your job is to bring them honest inputs, i
 
 `honua-fire --workspace DIR demo clean` writes a small made-up study into an empty folder; `demo leak` writes the same study with a candidate that has seen the held-out labels. Take each through the steps above and compare what `evaluate` returns.
 
+## Finding a question worth asking
+
+Do not start from what is easy to run. Start from what the field has left open and what the data can settle.
+
+1. Read the register for your topic: the search gaps (things readers looked for and did not find), pairs of published claims
+   that disagree, and claims whose scope is narrow (one station, one season, one fuel).
+2. Run `honua-fire sources` to see which data sources have a card. A question no card can score is not a candidate yet.
+3. Write several candidates, not one. Each names the register entries it grew from, the sources it would read, what it would
+   be scored against, and its prior-work search as described in the next section.
+4. Have a second reader, briefed as a sceptical referee, try to show each candidate is already answered or would not matter to
+   a fire scientist. Mark each `survivor` (with a rank), `replication` or `dropped` (with the reason).
+5. Run `honua-fire propose candidates.json`. It checks the list against the register and the source cards and keeps it for
+   the operator. Fix what it flags.
+6. Show the ranked list to the owner. Declare only the question the owner picks, word for word, with that candidate's
+   `prior_work` block.
+
 ## Before you declare: search what is already published
 
 A measured result is not a finding until you know it is not already in print. Do this before `declare`, not after the run.

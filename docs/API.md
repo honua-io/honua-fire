@@ -1997,3 +1997,104 @@ def summarize(attempts: Sequence[Attempt]) -> dict[str, Any]
 
 - Every tool records one attempt in the same way, `surface` `mcp`, before it returns its result or raises its `ToolError`.
   There is no telemetry tool: an agent is not shown the log.
+
+## Changes in version 29
+
+Stage Q1. The package checks a question once an agent has one; nothing helped the agent find a good one, and the first study
+rediscovered a 1977 result. This version adds a step before `declare`: the agent writes a list of candidate questions, each
+grown from named register entries, naming the data that would score it and carrying its prior-work search; the tool checks
+the list against the register and the source cards and keeps it in the workspace for the operator. The owner raised the total
+ceiling to 8330 for it: `candidates.py` 130 (new), `priorwork.py` 160 (was 150), `cli.py` 340 (was 300).
+
+### priorwork.py
+
+```python
+def entry_type(register: Path, entry: str) -> str | None
+```
+
+- The value of `type` in the front matter of `register / f"{entry}.md"`, when `entry` has the form of an entry id, the file
+  exists inside the register folder, its front matter reads and `type` is text. Otherwise `None`. It never raises for a bad
+  `entry`; `register` not a `Path` is a `ValueError`.
+
+### candidates.py (questions worth asking; rule R1)
+
+```python
+CANDIDATES_NAME = "candidates.jsonl"
+CANDIDATES_SCHEMA = "honua.fire.candidates.v1"
+BASES = ("gap", "contradiction", "narrow_scope", "other")
+STATUSES = ("survivor", "replication", "dropped")
+
+class Candidate(BaseModel):      # frozen, extra="forbid", strict, no NaN
+    id: str                      # [a-z0-9]+(-[a-z0-9]+)*, at most 64 characters
+    question: str                # not blank, at most 600 characters
+    basis: str                   # one of BASES
+    grew_from: tuple[str, ...]   # register entry ids, no repeats; at least one unless basis is "other"
+    sources: tuple[str, ...]     # ids of the source cards the study would read; at least one, no repeats, none blank
+    truth: str                   # what the answer would be scored against; not blank
+    prior_work: PriorWork        # the block the contract would carry, unchanged
+    status: str                  # one of STATUSES
+    rank: int | None             # a survivor's place, from 1; None for the others
+    referee: str = ""            # who tried to overturn it; not blank for a survivor
+    note: str = ""               # not blank for "dropped" (why) and for basis "other" (where the question came from)
+
+class CandidateSet(BaseModel):   # frozen, extra="forbid", strict
+    schema_version: Literal["honua.fire.candidates.v1"]
+    proposed_at: str             # YYYY-MM-DD, a real date
+    proposed_by: str             # not blank
+    candidates: tuple[Candidate, ...]
+
+class CandidateFinding(BaseModel):   # frozen, extra="forbid", strict
+    candidate: str; code: str; message: str
+
+def load_candidates(path: Path) -> CandidateSet
+def check_candidates(cs: CandidateSet, register: Path, source_ids: Collection[str]) -> tuple[CandidateFinding, ...]
+def append_candidates(workspace: Workspace, cs: CandidateSet, findings: Sequence[CandidateFinding]) -> None
+def read_candidates(workspace: Workspace) -> tuple[dict[str, Any], ...]
+```
+
+Refused by the models with `ValueError` (a list that cannot be right):
+
+- A `Candidate` whose fields break the comments above; a `rank` that is a bool or below 1; a survivor without a rank or a
+  non-survivor with one.
+- A survivor with a part of verdict `known`: a known answer is a replication or is dropped. A `replication` with no part of
+  verdict `known`.
+- A `CandidateSet` with no candidate, a repeated `id`, a repeated `question` (compared after `str.strip`), or survivors whose
+  ranks are not exactly 1 to the number of survivors.
+
+`load_candidates` reads one UTF-8 JSON object and validates it (`model_validate` of the parsed object in JSON mode); a file
+that is not JSON, or not an object, is a `ValueError`.
+
+`check_candidates` returns findings (the list is plausible in form but not grounded), for the candidates in their order and
+within a candidate sorted by code then message. It raises `ValueError` when an argument has the wrong type.
+
+| Code | Finding |
+|---|---|
+| the codes of `check_prior_work` | each finding of `check_prior_work(candidate.prior_work, register)`, code and message unchanged |
+| `C-GREW` | a `grew_from` id whose `entry_type` is not `Published Claim` or `Search Gap`; message `not a claim or gap: <id>` |
+| `C-BASIS` | basis `gap` with no `grew_from` entry of type `Search Gap`; basis `narrow_scope` with none of type `Published Claim`; basis `contradiction` with fewer than two of type `Published Claim`; message `basis <basis> needs <a Search Gap|a Published Claim|two Published Claims>` |
+| `C-SOURCE` | a `sources` id not in `source_ids`; message `no source card: <id>` |
+
+`append_candidates` adds one line to `workspace.root / CANDIDATES_NAME`:
+`canonical_json({"set": cs.model_dump(mode="json"), "findings": [f.model_dump(mode="json") for f in findings]})` and a line
+feed, creating the file when missing. `read_candidates` returns the parsed lines in order; a missing file is no lines; a line
+that is not a JSON object with exactly the keys `set` and `findings`, or whose `set` does not validate, is refused with
+`ValueError` naming its number. Like the attempts log the file is for the operator: not chained, in no bundle, read by no
+verdict, check or refusal. The module reads no clock.
+
+### cli.py
+
+Two new commands. Neither is one of the steps, neither writes to the ledger, both record an attempt as every command does.
+
+- `propose CANDIDATES`: `CANDIDATES` is a file in the workspace, resolved as the other input files are. Refused with
+  `ValueError` when the policy sets no `register_dir`. Loads the set, checks it with the policy's register and the ids of
+  `load_source_cards()`, appends it with its findings to the candidates file, and prints
+  `canonical_json({"step": "propose", "candidates": n, "survivors": n, "replications": n, "dropped": n, "findings": [...]})`
+  with the findings as dumped. Its outcome is `Outcome(step="propose", findings=...)` with one `Finding` for each candidate
+  finding: `line` the candidate's place in the set from 1, `text` `"<code> <candidate id>: <message>"`. So it returns 3 and is
+  recorded as flagged when there are findings, 0 and ok otherwise. A set the models refuse is a refusal like any other and
+  nothing is appended.
+- `sources`: prints `canonical_json({"step": "sources", "sources": [...]})`, the cards of `load_source_cards()` dumped in
+  JSON mode and sorted by id, and returns 0.
+
+`OUT` of `report`, `canary`, `questions` and `anchor` that names the candidates file is refused with `ValueError`, as for the
+ledger and the attempts log. The MCP server gets neither command in this version.
