@@ -305,7 +305,17 @@ def test_crate_entities_properties_context_conforms_to_and_manifest_agreement(
     )
     rec_json = json.loads(members["run_record.json"].decode("utf-8"))
     claim_json = json.loads(members["claims.json"].decode("utf-8"))
-    expected_end = rec_json["finished_at"]
+    ledger_lines = [
+        json.loads(line)
+        for line in members["ledger_excerpt.jsonl"].decode("utf-8").splitlines()
+        if line.strip()
+    ]
+    expected_end = next(
+        e["ts"]
+        for e in ledger_lines
+        if e.get("kind") == "result" and e.get("payload", {}).get("run_id") == record.run_id
+    )
+    assert expected_end != rec_json["finished_at"]
 
     # Entity 1: Metadata descriptor
     assert graph[0] == {
@@ -422,35 +432,149 @@ def test_crate_entities_properties_context_conforms_to_and_manifest_agreement(
 
 def test_crate_matches_standard_example_structure_and_uuid_rule() -> None:
     """R8: standard rocrate_example conforms to the same context, entity graph, and uuid5 rule."""
-    ex = json.loads(_EXAMPLE_CRATE.read_text(encoding="utf-8"))
+    raw_text = _EXAMPLE_CRATE.read_text(encoding="utf-8")
+    assert raw_text.endswith("\n") and not raw_text.endswith("\n\n")
+    ex = json.loads(raw_text)
+    assert raw_text == json.dumps(ex, indent=1, sort_keys=True, ensure_ascii=False) + "\n"
     assert ex["@context"] == [
         f"{RO_CRATE}/context",
         "https://w3id.org/ro/terms/workflow-run/context",
     ]
     g = ex["@graph"]
-    action = next(e for e in g if e["@type"] == "CreateAction")
+    assert g[0]["@id"] == CRATE_NAME and g[0]["conformsTo"] == {"@id": RO_CRATE}
+    root = g[1]
+    assert root["@id"] == "./" and root["@type"] == "Dataset"
+    assert root["conformsTo"] == {"@id": PROFILE}
+    assert g[2]["@id"] == "#licence"
+    assert g[3]["@id"] == PROFILE
+    assert g[4]["@id"] == TOOL_URL and g[4]["@type"] == "SoftwareApplication"
+    assert g[5]["@id"] == "#producer"
+    action = g[6]
+    assert action["@type"] == "CreateAction"
+    assert root["mentions"] == {"@id": action["@id"]}
+    assert root["datePublished"] == action["endTime"]
+    assert action["endTime"] != action["startTime"]
     c_digest = action["description"].split("Contract ")[1].rstrip(".")
     run_id = action["name"].removeprefix("Evaluation of run ")
     expected_uuid = "urn:uuid:" + str(
         uuid.uuid5(uuid.NAMESPACE_URL, f"honua-fire:{c_digest}:{run_id}")
     )
     assert action["@id"] == expected_uuid
-    manifest_file = next(e for e in g if e["@id"] == "manifest.json")
-    assert "sha256" not in manifest_file and "contentSize" not in manifest_file
+    part_ids = [part["@id"] for part in root["hasPart"]]
+    file_entities = g[7:]
+    assert [entity["@id"] for entity in file_entities] == part_ids
+    assert set(part_ids) <= set(MEMBERS) - {CRATE_NAME}
+    for entity in file_entities:
+        assert entity["@type"] == "File"
+        if entity["@id"] == "manifest.json":
+            assert "sha256" not in entity and "contentSize" not in entity
+        else:
+            assert "sha256" in entity and "contentSize" in entity
 
 
-def test_crate_metadata_end_time_from_matching_result_line(tmp_path: Path) -> None:
-    """R8: crate_metadata uses matching result line 'at' when present, else finished_at."""
-    bundle_path, _, _, _ = _build_bundle_fixture(tmp_path, subdir="end_at")
+def test_crate_metadata_end_time_from_ledger_result_line(tmp_path: Path) -> None:
+    """R8: crate_metadata takes endTime and datePublished from the first result line of this run."""
+    bundle_path, _, record, _ = _build_bundle_fixture(tmp_path, subdir="end_ts")
     _, members = _read_zip(bundle_path)
     other = {k: v for k, v in members.items() if k != CRATE_NAME}
-    other["ledger_excerpt.jsonl"] = (
-        json.dumps({"kind": "result", "run_id": "run-s1", "at": "2026-08-01T12:34:56.000000Z"})
-        + "\n"
-    ).encode("utf-8")
+    rec_json = json.loads(other["run_record.json"].decode("utf-8"))
+
+    # Real ledger result line timestamp is used rather than run_record.finished_at
+    first_doc = json.loads(crate_metadata(other).decode("utf-8"))
+    expected_ts = "2026-08-01T12:02:00.000000Z"
+    assert expected_ts != rec_json["finished_at"]
+    assert first_doc["@graph"][1]["datePublished"] == expected_ts
+    assert first_doc["@graph"][6]["endTime"] == expected_ts
+
+    # When two result lines exist for this run, the first matching result line wins
+    second_result = json.dumps(
+        {
+            "kind": "result",
+            "ts": "2026-08-01T12:59:00.000000Z",
+            "payload": {"run_id": record.run_id, "verdict": "SUPERIOR"},
+        }
+    )
+    other["ledger_excerpt.jsonl"] = other["ledger_excerpt.jsonl"] + (second_result + "\n").encode(
+        "utf-8"
+    )
+    doc_two = json.loads(crate_metadata(other).decode("utf-8"))
+    assert doc_two["@graph"][1]["datePublished"] == expected_ts
+    assert doc_two["@graph"][6]["endTime"] == expected_ts
+
+
+def test_crate_metadata_end_time_falls_back_when_no_matching_result(tmp_path: Path) -> None:
+    """R8: crate_metadata falls back to run_record.finished_at when no result line exists."""
+    bundle_path, _, _, _ = _build_bundle_fixture(tmp_path, subdir="end_fallback")
+    _, members = _read_zip(bundle_path)
+    other = {k: v for k, v in members.items() if k != CRATE_NAME}
+    rec_json = json.loads(other["run_record.json"].decode("utf-8"))
+
+    # Keep only non-result ledger lines (declare and look)
+    non_result_lines = [
+        line
+        for line in other["ledger_excerpt.jsonl"].decode("utf-8").splitlines()
+        if line.strip() and json.loads(line).get("kind") != "result"
+    ]
+    other["ledger_excerpt.jsonl"] = ("\n".join(non_result_lines) + "\n").encode("utf-8")
     doc = json.loads(crate_metadata(other).decode("utf-8"))
-    assert doc["@graph"][1]["datePublished"] == "2026-08-01T12:34:56.000000Z"
-    assert doc["@graph"][6]["endTime"] == "2026-08-01T12:34:56.000000Z"
+    assert doc["@graph"][1]["datePublished"] == rec_json["finished_at"]
+    assert doc["@graph"][6]["endTime"] == rec_json["finished_at"]
+
+    # Empty ledger also falls back to finished_at
+    other["ledger_excerpt.jsonl"] = b""
+    doc_empty = json.loads(crate_metadata(other).decode("utf-8"))
+    assert doc_empty["@graph"][1]["datePublished"] == rec_json["finished_at"]
+    assert doc_empty["@graph"][6]["endTime"] == rec_json["finished_at"]
+
+
+def test_crate_metadata_ignores_result_line_of_another_run(tmp_path: Path) -> None:
+    """R8: crate_metadata ignores result lines belonging to other runs and rejects missing ts."""
+    bundle_path, _, record, _ = _build_bundle_fixture(tmp_path, subdir="end_other_run")
+    _, members = _read_zip(bundle_path)
+    other = {k: v for k, v in members.items() if k != CRATE_NAME}
+    rec_json = json.loads(other["run_record.json"].decode("utf-8"))
+
+    other_run_line = json.dumps(
+        {
+            "kind": "result",
+            "ts": "2026-08-01T15:00:00.000000Z",
+            "payload": {"run_id": "some-other-run", "verdict": "SUPERIOR"},
+        }
+    )
+    v26_shape_line = json.dumps(
+        {
+            "kind": "result",
+            "run_id": record.run_id,
+            "at": "2026-08-01T16:00:00.000000Z",
+            "payload": None,
+        }
+    )
+
+    # Only another run's result line (plus malformed v26-style line) -> falls back to finished_at
+    other["ledger_excerpt.jsonl"] = (other_run_line + "\n" + v26_shape_line + "\n").encode("utf-8")
+    doc_fb = json.loads(crate_metadata(other).decode("utf-8"))
+    assert doc_fb["@graph"][1]["datePublished"] == rec_json["finished_at"]
+    assert doc_fb["@graph"][6]["endTime"] == rec_json["finished_at"]
+
+    # Another run's result line before this run's result line -> uses this run's ts
+    own_ts = "2026-08-01T17:30:00.000000Z"
+    own_run_line = json.dumps(
+        {
+            "kind": "result",
+            "ts": own_ts,
+            "payload": {"run_id": record.run_id, "verdict": "SUPERIOR"},
+        }
+    )
+    other["ledger_excerpt.jsonl"] = (other_run_line + "\n" + own_run_line + "\n").encode("utf-8")
+    doc_own = json.loads(crate_metadata(other).decode("utf-8"))
+    assert doc_own["@graph"][1]["datePublished"] == own_ts
+    assert doc_own["@graph"][6]["endTime"] == own_ts
+
+    # A matching result line without a string 'ts' is refused
+    missing_ts_line = json.dumps({"kind": "result", "payload": {"run_id": record.run_id}})
+    other["ledger_excerpt.jsonl"] = (missing_ts_line + "\n").encode("utf-8")
+    with pytest.raises(ValueError):
+        crate_metadata(other)
 
 
 def test_check_crate_and_verify_bundle_catch_missing_bad_json_char_flip_and_absent_member(

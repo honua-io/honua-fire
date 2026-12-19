@@ -58,9 +58,9 @@ def _end_time(raw: bytes, run_id: str, finished_at: str) -> str:
     for ln in lines:
         if ln.strip():
             e = _obj(ln.encode("utf-8"), "ledger")
-            if e.get("kind") == "result" and e.get("run_id") == run_id:
-                if isinstance(at := e.get("at"), str):
-                    return at
+            p = e.get("payload")
+            if e.get("kind") == "result" and isinstance(p, dict) and p.get("run_id") == run_id:
+                return _str(e, "ts", "ledger")
     return finished_at
 
 def _file(name: str, data: bytes) -> dict[str, str]:

@@ -15,3 +15,9 @@ file = "src/honua_fire/rocrate.py"
 text = "0.6"
 cited = "Process Run Crate 0.6 profile version in PROFILE standard constant"
 where = "https://w3id.org/ro/wfrun/process/0.6"
+
+[[number]]
+file = "docs/REFORMS.md"
+text = "10.1126"
+cited = "Science Advances DOI prefix for Kapoor et al. 2024 REFORMS paper"
+where = "doi:10.1126/sciadv.adk3452"

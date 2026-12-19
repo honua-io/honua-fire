@@ -25,6 +25,8 @@ honua-fire check-report report.md study.firebundle
 
 ## References
 
+See [docs/REFORMS.md](docs/REFORMS.md) for where a bundle answers each item of the REFORMS checklist and which items remain the author's responsibility.
+
 - MCP server (optional extra `honua-fire[mcp]`): `honua-fire-mcp [--workspace DIR] [--policy FILE]`
 - Agent skill: `skills/honua-fire-study/SKILL.md`
 - Specification: `docs/SPEC.md`
