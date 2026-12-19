@@ -19,6 +19,8 @@ from mcp.server.mcpserver.exceptions import ToolError
 from prior_helper import example_policy, example_prior_work, write_example_policy
 
 from honua_fire import steps
+from honua_fire.candidates import read_candidates
+from honua_fire.cli import main as cli_main
 from honua_fire.cli import open_session
 from honua_fire.contract import (
     Arms,
@@ -39,7 +41,7 @@ from honua_fire.contract import (
     cluster_digest,
 )
 from honua_fire.enrolment import make_enrolment, write_enrolment
-from honua_fire.mcp import TOOLS, build_server, main
+from honua_fire.mcp import EXTRA_TOOLS, TOOLS, build_server, main
 from honua_fire.modelcards import load_model_cards
 from honua_fire.policy import default_policy
 from honua_fire.predictions import (
@@ -49,7 +51,10 @@ from honua_fire.predictions import (
     write_predictions,
     write_truth,
 )
+from honua_fire.priorwork import register_digest
 from honua_fire.run import Area, Fold, InputUse, RunPlan, RunRecord
+from honua_fire.scenarios import Expect, Step
+from honua_fire.telemetry import read_attempts
 from honua_fire.workspace import LEDGER_NAME, open_workspace
 
 _AT_DECLARE = datetime(2026, 7, 1, 10, 0, 1, 123456, tzinfo=UTC)
@@ -271,10 +276,10 @@ def _parse_trailing_error(text: str) -> dict[str, Any]:
     return doc
 
 
-def test_server_lists_nine_tools_no_resources_or_prompts_and_ordered_instructions(
+def test_server_lists_eleven_tools_no_resources_or_prompts_and_ordered_instructions(
     tmp_path: Path,
 ) -> None:
-    """R12: server exposes exactly the nine tools with descriptions and no resources or prompts."""
+    """R12: server lists eleven tools with descriptions, no resources/prompts, ordered steps."""
     ws = tmp_path / "ws_list"
     ws.mkdir()
     session = open_session(str(ws), None)
@@ -282,15 +287,20 @@ def test_server_lists_nine_tools_no_resources_or_prompts_and_ordered_instruction
 
     assert server.name == "honua-fire"
     instructions = (server.instructions or "").lower()
+    assert "propose candidate questions first (sources, then propose)" in instructions
+    assert "declare only the question the owner picks" in instructions
     ordered_steps = ["declare", "check-fit", "run", "evaluate", "bundle", "report"]
-    positions = [instructions.index(step) for step in ordered_steps]
+    pre_pos = instructions.index("sources")
+    propose_pos = instructions.index("propose", pre_pos)
+    positions = [pre_pos, propose_pos] + [instructions.index(step) for step in ordered_steps]
     assert positions == sorted(positions), f"steps out of order in {server.instructions!r}"
 
     async def _run() -> None:
         async with Client(server) as client:
             tools_res = await client.list_tools()
             names = [tool.name for tool in tools_res.tools]
-            assert names == list(TOOLS)
+            assert names == list(TOOLS) + list(EXTRA_TOOLS)
+            assert len(names) == 11
             for tool in tools_res.tools:
                 assert tool.description and "." in tool.description
                 assert tool.output_schema is not None
@@ -710,7 +720,7 @@ def test_installed_command_over_stdio_and_main_error_handling(
     async def _run_stdio() -> None:
         async with Client(params) as client:
             listed = await client.list_tools()
-            assert [tool.name for tool in listed.tools] == list(TOOLS)
+            assert [tool.name for tool in listed.tools] == list(TOOLS) + list(EXTRA_TOOLS)
 
             refused = await client.call_tool(
                 "evaluate",
@@ -848,3 +858,134 @@ def test_importing_all_other_package_modules_never_imports_mcp() -> None:
         text=True,
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+def _example_candidate_doc(reg_dir: Path, *, sources: list[str] | None = None) -> dict[str, Any]:
+    return {
+        "schema_version": "honua.fire.candidates.v1",
+        "proposed_at": "2026-12-19",
+        "proposed_by": "agent:tester",
+        "candidates": [
+            {
+                "id": "gap-radiation",
+                "question": "Does radiation adjustment reduce afternoon fuel moisture error?",
+                "basis": "gap",
+                "grew_from": ["fuel-moisture/gaps/example-2017-not-opened"],
+                "sources": ["feds"] if sources is None else sources,
+                "truth": "FEDS satellite fire perimeters",
+                "prior_work": {
+                    "register_digest": register_digest(reg_dir),
+                    "register_version": 2,
+                    "parts": [
+                        {
+                            "part": "main effect",
+                            "verdict": "not_found",
+                            "entries": [],
+                            "note": "",
+                        }
+                    ],
+                    "search": {
+                        "searched_at": "2026-12-19",
+                        "queries": ["ten-hour fuel moisture radiation"],
+                        "searched_by": "agent:reader",
+                    },
+                },
+                "status": "survivor",
+                "rank": 1,
+                "referee": "agent:referee",
+                "note": "",
+            }
+        ],
+    }
+
+
+def test_mcp_propose_sources_match_cli_and_record_attempts(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R12: MCP propose and sources match CLI payloads, log candidates, and record attempts."""
+    reg_dir = Path(__file__).parent / "standard" / "register_example"
+    ws_mcp = tmp_path / "ws_mcp"
+    ws_cli = tmp_path / "ws_cli"
+    ws_mcp.mkdir()
+    ws_cli.mkdir()
+    pol_path = tmp_path / "pol_reg.json"
+    _write_json(
+        pol_path,
+        {
+            "licences_allowed": ["cc-by-4.0", "noaa-nodd"],
+            "network_hosts": [],
+            "spend_cap_usd": 0.0,
+            "register_dir": str(reg_dir.resolve()),
+        },
+    )
+    ok_doc = _example_candidate_doc(reg_dir)
+    flag_doc = _example_candidate_doc(reg_dir, sources=["missing_card"])
+    bad_doc = {**ok_doc, "candidates": []}
+    for ws in (ws_mcp, ws_cli):
+        _write_json(ws / "ok.json", ok_doc)
+        _write_json(ws / "flag.json", flag_doc)
+        _write_json(ws / "bad.json", bad_doc)
+
+    sess_mcp = open_session(str(ws_mcp), str(pol_path))
+    server = build_server(sess_mcp, clock=lambda: _AT_DECLARE)
+
+    cli_ok = cli_main(
+        ["--workspace", str(ws_cli), "--policy", str(pol_path), "propose", "ok.json"],
+        clock=lambda: _AT_DECLARE,
+    )
+    cli_ok_out = json.loads(capsys.readouterr().out)
+    assert cli_ok == 0
+
+    cli_flag = cli_main(
+        ["--workspace", str(ws_cli), "--policy", str(pol_path), "propose", "flag.json"],
+        clock=lambda: _AT_DECLARE,
+    )
+    cli_flag_out = json.loads(capsys.readouterr().out)
+    assert cli_flag == 3
+
+    cli_src = cli_main(["--workspace", str(ws_cli), "sources"], clock=lambda: _AT_DECLARE)
+    cli_src_out = json.loads(capsys.readouterr().out)
+    assert cli_src == 0
+
+    async def _run() -> None:
+        async with Client(server) as client:
+            res_ok = await client.call_tool("propose", {"candidates": "ok.json"})
+            assert not res_ok.is_error and res_ok.structured_content == cli_ok_out
+
+            res_flag = await client.call_tool("propose", {"candidates": "flag.json"})
+            assert not res_flag.is_error and res_flag.structured_content == cli_flag_out
+
+            res_bad = await client.call_tool("propose", {"candidates": "bad.json"})
+            assert res_bad.is_error
+            err_doc = _parse_trailing_error(_result_text(res_bad))
+            assert err_doc["error"] == "ValidationError"
+
+            with pytest.raises(ToolError):
+                await server.call_tool("propose", {"candidates": "bad.json"})
+
+            res_src = await client.call_tool("sources", {})
+            assert not res_src.is_error and res_src.structured_content is not None
+            assert res_src.structured_content == cli_src_out
+            assert len(res_src.structured_content["sources"]) == 7
+            ids = [c["id"] for c in res_src.structured_content["sources"]]
+            assert ids == sorted(ids) and "feds" in ids
+
+    asyncio.run(_run())
+    assert not (ws_mcp / LEDGER_NAME).exists()
+    assert len(read_candidates(sess_mcp.workspace)) == 2
+    attempts = read_attempts(sess_mcp.workspace)
+    assert [(a.surface, a.step, a.result) for a in attempts] == [
+        ("mcp", "propose", "ok"),
+        ("mcp", "propose", "flagged"),
+        ("mcp", "propose", "refused"),
+        ("mcp", "propose", "refused"),
+        ("mcp", "sources", "ok"),
+    ]
+    assert attempts[1].findings == 1
+
+
+def test_scenarios_accept_only_tools_not_extra_tools() -> None:
+    """R12: scenario steps accept only TOOLS and refuse EXTRA_TOOLS."""
+    for name in EXTRA_TOOLS:
+        with pytest.raises(ValueError, match="unknown tool"):
+            Step(tool=name, arguments={}, expect=Expect())

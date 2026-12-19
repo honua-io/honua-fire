@@ -5,19 +5,13 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from collections import Counter
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
 from honua_fire import steps
 from honua_fire.audit import anchor_statement, check_anchor, register, render_register
-from honua_fire.candidates import (
-    CANDIDATES_NAME,
-    append_candidates,
-    check_candidates,
-    load_candidates,
-)
+from honua_fire.candidates import CANDIDATES_NAME, load_candidates, propose
 from honua_fire.claims import CheckStatus
 from honua_fire.contract import canonical_json, sha256_hex
 from honua_fire.demo import write_demo
@@ -234,20 +228,16 @@ def _write_target(workspace: Workspace, raw: str, data: bytes) -> None:
 
 
 def _run_propose(session: steps.Session, raw: str) -> tuple[dict[str, object], int, steps.Outcome]:
-    if session.policy.register_dir is None:
-        raise ValueError("policy sets no register_dir")
-    cs = load_candidates(session.workspace.resolve(raw))
-    findings = check_candidates(cs, Path(session.policy.register_dir), load_source_cards())
-    append_candidates(session.workspace, cs, findings)
-    pos, counts = {c.id: i for i, c in enumerate(cs.candidates, 1)}, Counter(
-        c.status for c in cs.candidates)
-    rep = tuple(Finding(line=pos[f.candidate], text=f"{f.code}:{f.candidate}") for f in findings)
+    reg = None if session.policy.register_dir is None else Path(session.policy.register_dir)
+    payload, findings = propose(session.workspace, raw, reg, load_source_cards())
+    rep: tuple[Finding, ...] = ()
+    if findings:
+        cs = load_candidates(session.workspace.resolve(raw))
+        pos = {c.id: i for i, c in enumerate(cs.candidates, 1)}
+        rep = tuple(
+            Finding(line=pos[f.candidate], text=f"{f.code}:{f.candidate}") for f in findings
+        )
     out = steps.Outcome(step="propose", findings=rep)
-    payload: dict[str, object] = {
-        "step": "propose", "candidates": len(cs.candidates), "survivors": counts["survivor"],
-        "replications": counts["replication"], "dropped": counts["dropped"],
-        "findings": [f.model_dump(mode="json") for f in findings],
-    }
     return payload, _exit_code(out), out
 
 

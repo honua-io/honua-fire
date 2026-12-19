@@ -18,6 +18,7 @@ from honua_fire.candidates import (
     append_candidates,
     check_candidates,
     load_candidates,
+    propose,
     read_candidates,
 )
 from honua_fire.cli import main as cli_main
@@ -597,6 +598,7 @@ def test_cli_sources_prints_sorted_packaged_cards(
     cards = load_source_cards()
     expected_ids = sorted(cards)
     assert out["step"] == "sources"
+    assert len(out["sources"]) == 7
     assert [c["id"] for c in out["sources"]] == expected_ids
     assert out["sources"] == [cards[k].model_dump(mode="json") for k in expected_ids]
     attempts = read_attempts(ws)
@@ -625,3 +627,41 @@ def test_cli_refuses_out_naming_candidates_file(
     err = json.loads(capsys.readouterr().err)
     assert err["error"] == "ValueError"
     assert target.read_text(encoding="utf-8") == "keep\n"
+
+
+def test_propose_grounded_findings_and_no_register(tmp_path: Path) -> None:
+    """R1: candidates.propose handles grounded sets, findings, and missing register_dir."""
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    ws = open_workspace(ws_dir)
+    sources = load_source_cards().keys()
+
+    valid_file = ws_dir / "valid.json"
+    valid_file.write_text(canonical_json(_three_valid().model_dump(mode="json")), encoding="utf-8")
+    payload, findings = propose(ws, "valid.json", REG, sources)
+    assert findings == ()
+    assert payload == {
+        "step": "propose",
+        "candidates": 3,
+        "survivors": 1,
+        "replications": 1,
+        "dropped": 1,
+        "findings": [],
+    }
+    assert len(read_candidates(ws)) == 1
+    assert read_candidates(ws)[0]["findings"] == []
+
+    flagged_cs = _cset((Candidate(**_cand(sources=("missing_card",))),))
+    flagged_file = ws_dir / "flagged.json"
+    flagged_file.write_text(canonical_json(flagged_cs.model_dump(mode="json")), encoding="utf-8")
+    payload_f, findings_f = propose(ws, "flagged.json", REG, sources)
+    assert len(findings_f) == 1
+    assert findings_f[0].code == "C-SOURCE"
+    assert findings_f[0].candidate == "gap-radiation"
+    assert payload_f["findings"] == [findings_f[0].model_dump(mode="json")]
+    assert len(read_candidates(ws)) == 2
+    assert read_candidates(ws)[1]["findings"] == payload_f["findings"]
+
+    with pytest.raises(ValueError, match="register_dir"):
+        propose(ws, "valid.json", None, sources)
+    assert len(read_candidates(ws)) == 2

@@ -1,4 +1,4 @@
-"""Model Context Protocol server over the nine workflow functions of steps.py (rule R12)."""
+"""Model Context Protocol server over steps.py plus propose and sources (rule R12)."""
 
 from __future__ import annotations
 
@@ -6,31 +6,32 @@ import argparse
 import sys
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from honua_fire import steps
+from honua_fire.candidates import load_candidates, propose
 from honua_fire.cli import open_session
 from honua_fire.contract import canonical_json
+from honua_fire.report import Finding
+from honua_fire.sources import load_source_cards
 from honua_fire.telemetry import append_attempt, attempt_of
 
-__all__ = ["TOOLS", "build_server", "main"]
+__all__ = ["TOOLS", "EXTRA_TOOLS", "build_server", "main"]
 
 TOOLS = (
-    "declare",
-    "check_fit",
-    "check_run",
-    "canary",
-    "evaluate",
-    "bundle",
-    "replay",
-    "report",
-    "check_report",
+    "declare", "check_fit", "check_run", "canary", "evaluate",
+    "bundle", "replay", "report", "check_report",
 )
 
+EXTRA_TOOLS = ("propose", "sources")
+
 _INSTRUCTIONS = (
+    "Propose candidate questions first (sources, then propose) and declare only "
+    "the question the owner picks. "
     "Follow the six steps in order: "
     "declare, check-fit (check_fit), run (check_run and canary), "
     "evaluate, bundle (and replay), report (and check_report)."
@@ -46,6 +47,8 @@ _DESCRIPTIONS: dict[str, str] = {
     "replay": "Replay a .firebundle archive and check whether its ledger head is recorded.",
     "report": "Replay a .firebundle archive and write its Markdown report in the workspace.",
     "check_report": "Check numbers in a prose file against the claims of one or more bundles.",
+    "propose": "Check candidate questions against the register and source cards and record them.",
+    "sources": "List the packaged data source cards sorted by id.",
 }
 
 
@@ -76,19 +79,52 @@ def _record(
         pass
 
 
-def _run_step(
+def _run_call(
     session: steps.Session, clock: Callable[[], datetime] | None, step: str,
-    call: Callable[[datetime], steps.Outcome],
+    call: Callable[[datetime], tuple[dict[str, Any], steps.Outcome]],
 ) -> dict[str, Any]:
     started = _now(clock)
     try:
-        outcome = call(started)
+        payload, outcome = call(started)
     except (ValueError, OSError) as exc:
         _record(session, started, _now(clock), step, None, exc)
         err = {"error": type(exc).__name__, "message": str(exc)}
         raise ToolError(canonical_json(err)) from exc
     _record(session, started, _now(clock), step, outcome, None)
-    return outcome.model_dump(mode="json")
+    return payload
+
+
+def _run_step(
+    session: steps.Session, clock: Callable[[], datetime] | None, step: str,
+    call: Callable[[datetime], steps.Outcome],
+) -> dict[str, Any]:
+    def _wrap(at: datetime) -> tuple[dict[str, Any], steps.Outcome]:
+        outcome = call(at)
+        return outcome.model_dump(mode="json"), outcome
+
+    return _run_call(session, clock, step, _wrap)
+
+
+def _run_propose(session: steps.Session, candidates: str) -> tuple[dict[str, Any], steps.Outcome]:
+    reg = None if session.policy.register_dir is None else Path(session.policy.register_dir)
+    payload, findings = propose(session.workspace, candidates, reg, load_source_cards())
+    rep: tuple[Finding, ...] = ()
+    if findings:
+        cs = load_candidates(session.workspace.resolve(candidates))
+        pos = {c.id: i for i, c in enumerate(cs.candidates, 1)}
+        rep = tuple(
+            Finding(line=pos[f.candidate], text=f"{f.code}:{f.candidate}") for f in findings
+        )
+    return payload, steps.Outcome(step="propose", findings=rep)
+
+
+def _run_sources() -> tuple[dict[str, Any], steps.Outcome]:
+    cards = load_source_cards()
+    payload: dict[str, Any] = {
+        "step": "sources",
+        "sources": [cards[k].model_dump(mode="json") for k in sorted(cards)],
+    }
+    return payload, steps.Outcome(step="sources")
 
 
 def _make_tools(
@@ -154,16 +190,17 @@ def _make_tools(
             lambda _at: steps.check_report(session, text, tuple(bundles)),
         )
 
+    def _propose(candidates: str) -> dict[str, Any]:
+        return _run_call(session, clock, "propose", lambda _at: _run_propose(session, candidates))
+
+    def _sources() -> dict[str, Any]:
+        return _run_call(session, clock, "sources", lambda _at: _run_sources())
+
     return {
-        "declare": _declare,
-        "check_fit": _check_fit,
-        "check_run": _check_run,
-        "canary": _canary,
-        "evaluate": _evaluate,
-        "bundle": _bundle,
-        "replay": _replay,
-        "report": _report,
-        "check_report": _check_report,
+        "declare": _declare, "check_fit": _check_fit, "check_run": _check_run,
+        "canary": _canary, "evaluate": _evaluate, "bundle": _bundle, "replay": _replay,
+        "report": _report, "check_report": _check_report,
+        "propose": _propose, "sources": _sources,
     }
 
 
@@ -172,14 +209,14 @@ def build_server(
     *,
     clock: Callable[[], datetime] | None = None,
 ) -> MCPServer[Any]:
-    """Build an MCPServer exposing the nine steps.py functions for one fixed session."""
+    """Build an MCPServer exposing the eleven tools for one fixed session."""
     if not isinstance(session, steps.Session):
         raise ValueError("session must be a Session")
     if clock is not None and not callable(clock):
         raise ValueError("clock must be callable or None")
     server: MCPServer[Any] = MCPServer(name="honua-fire", instructions=_INSTRUCTIONS)
     tools = _make_tools(session, clock)
-    for name in TOOLS:
+    for name in (*TOOLS, *EXTRA_TOOLS):
         server.add_tool(
             tools[name],
             name=name,

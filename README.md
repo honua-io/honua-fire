@@ -5,7 +5,7 @@ It does not make a model better; it makes a claim about a model trustworthy, or 
 
 ## Prior Work
 
-Every non-synthetic contract carries a `prior_work` block recording the version and digest of a read-only register of published results, the parts of the question with their verdicts (`known`, `partly_known`, or `not_found`), and the search record. `declare` checks that block against the register folder configured in `--policy` and refuses without touching the ledger if anything disagrees; reports then state which parts replicate published work and never claim a result is new. Before declaring, run `honua-fire sources` to list the packaged data source cards sorted by id. Run `honua-fire propose CANDIDATES` to check a candidate list against the register and source cards and record it with any findings in `candidates.jsonl` for operator inspection.
+Every non-synthetic contract carries a `prior_work` block recording the version and digest of a read-only register of published results, the parts of the question with their verdicts (`known`, `partly_known`, or `not_found`), and the search record. `declare` checks that block against the register folder configured in `--policy` and refuses without touching the ledger if anything disagrees; reports then state which parts replicate published work and never claim a result is new. Before declaring, run `honua-fire sources` (or the `sources` MCP tool) to list the seven packaged data source cards sorted by id. Run `honua-fire propose CANDIDATES` (or the `propose` MCP tool) to check a candidate list against the register and source cards and record it with any findings in `candidates.jsonl` for operator inspection.
 
 ## Attempts Log
 

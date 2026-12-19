@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from collections.abc import Collection, Sequence
 from datetime import date
 from pathlib import Path
@@ -16,7 +17,7 @@ from honua_fire.workspace import Workspace
 
 __all__ = ["CANDIDATES_NAME", "CANDIDATES_SCHEMA", "BASES", "STATUSES", "Candidate",
     "CandidateSet", "CandidateFinding", "load_candidates", "check_candidates",
-    "append_candidates", "read_candidates"]
+    "append_candidates", "read_candidates", "propose"]
 CANDIDATES_NAME = "candidates.jsonl"
 CANDIDATES_SCHEMA: Literal["honua.fire.candidates.v1"] = "honua.fire.candidates.v1"
 BASES = ("gap", "contradiction", "narrow_scope", "other")
@@ -128,3 +129,19 @@ def read_candidates(workspace: Workspace) -> tuple[dict[str, Any], ...]:
         except (ValueError, TypeError) as exc:
             raise ValueError(f"invalid candidates on line {n}: {exc}") from exc
     return tuple(out)
+def propose(workspace: Workspace, place: str, register: Path | None,
+            source_ids: Collection[str]) -> tuple[dict[str, Any], tuple[_CF, ...]]:
+    if not isinstance(workspace, Workspace) or not isinstance(place, str):
+        raise ValueError("invalid arguments to propose")
+    if register is None:
+        raise ValueError("policy sets no register_dir")
+    cs = load_candidates(workspace.resolve(place))
+    findings = check_candidates(cs, register, source_ids)
+    append_candidates(workspace, cs, findings)
+    counts = Counter(c.status for c in cs.candidates)
+    payload: dict[str, Any] = {
+        "step": "propose", "candidates": len(cs.candidates), "survivors": counts["survivor"],
+        "replications": counts["replication"], "dropped": counts["dropped"],
+        "findings": [f.model_dump(mode="json") for f in findings],
+    }
+    return payload, findings
