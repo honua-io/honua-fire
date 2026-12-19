@@ -7,6 +7,10 @@ It does not make a model better; it makes a claim about a model trustworthy, or 
 
 Every non-synthetic contract carries a `prior_work` block recording the version and digest of a read-only register of published results, the parts of the question with their verdicts (`known`, `partly_known`, or `not_found`), and the search record. `declare` checks that block against the register folder configured in `--policy` and refuses without touching the ledger if anything disagrees; reports then state which parts replicate published work and never claim a result is new.
 
+## Attempts Log
+
+Every CLI command (except `telemetry`) and every MCP tool appends one JSON line to `attempts.jsonl` in the workspace for operator inspection, recording both completed and refused calls without affecting verdicts, checks, or exit codes. Run `honua-fire telemetry` from the command line to print a summary of the log; there is no telemetry tool in the MCP server.
+
 ## Quickstart
 
 Run the six steps on the bundled synthetic study from an empty directory (or pass `--workspace DIR` before each command):

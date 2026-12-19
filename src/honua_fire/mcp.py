@@ -14,6 +14,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from honua_fire import steps
 from honua_fire.cli import open_session
 from honua_fire.contract import canonical_json
+from honua_fire.telemetry import append_attempt, attempt_of
 
 __all__ = ["TOOLS", "build_server", "main"]
 
@@ -61,12 +62,32 @@ def _reruns_arg(reruns: Sequence[Sequence[str]]) -> tuple[tuple[str, str], ...]:
     return tuple(pairs)
 
 
-def _run_step(call: Callable[[], steps.Outcome]) -> dict[str, Any]:
+def _record(
+    session: steps.Session, started: datetime, finished: datetime, step: str,
+    outcome: steps.Outcome | None, refusal: BaseException | None,
+) -> None:
+    attempt = attempt_of(
+        at=started, surface="mcp", step=step,
+        seconds=max(0.0, (finished - started).total_seconds()), outcome=outcome, refusal=refusal,
+    )
     try:
-        outcome = call()
+        append_attempt(session.workspace, attempt)
+    except OSError:
+        pass
+
+
+def _run_step(
+    session: steps.Session, clock: Callable[[], datetime] | None, step: str,
+    call: Callable[[datetime], steps.Outcome],
+) -> dict[str, Any]:
+    started = _now(clock)
+    try:
+        outcome = call(started)
     except (ValueError, OSError) as exc:
+        _record(session, started, _now(clock), step, None, exc)
         err = {"error": type(exc).__name__, "message": str(exc)}
         raise ToolError(canonical_json(err)) from exc
+    _record(session, started, _now(clock), step, outcome, None)
     return outcome.model_dump(mode="json")
 
 
@@ -75,72 +96,63 @@ def _make_tools(
     clock: Callable[[], datetime] | None,
 ) -> dict[str, Callable[..., dict[str, Any]]]:
     def _declare(contract: str) -> dict[str, Any]:
-        return _run_step(lambda: steps.declare(session, contract, at=_now(clock)))
+        return _run_step(
+            session, clock, "declare", lambda at: steps.declare(session, contract, at=at)
+        )
 
     def _check_fit(contract: str, plan: str) -> dict[str, Any]:
-        return _run_step(lambda: steps.check_fit(session, contract, plan))
+        return _run_step(
+            session, clock, "check_fit", lambda _at: steps.check_fit(session, contract, plan)
+        )
 
     def _check_run(contract: str, record: str, predictions: str, enrolment: str) -> dict[str, Any]:
         return _run_step(
-            lambda: steps.check_run(session, contract, record, predictions, enrolment=enrolment)
+            session, clock, "check_run",
+            lambda _at: steps.check_run(
+                session, contract, record, predictions, enrolment=enrolment
+            ),
         )
 
     def _canary(record: str, truth: str, out: str) -> dict[str, Any]:
-        return _run_step(lambda: steps.canary(session, record, truth, out))
+        return _run_step(
+            session, clock, "canary", lambda _at: steps.canary(session, record, truth, out)
+        )
 
     def _evaluate(
-        contract: str,
-        record: str,
-        predictions: str,
-        enrolment: str,
-        truth: str | None = None,
-        reruns: tuple[list[str], ...] = (),
+        contract: str, record: str, predictions: str, enrolment: str,
+        truth: str | None = None, reruns: tuple[list[str], ...] = (),
     ) -> dict[str, Any]:
         return _run_step(
-            lambda: steps.evaluate(
-                session,
-                contract,
-                record,
-                predictions,
-                enrolment=enrolment,
-                truth=truth,
-                reruns=_reruns_arg(reruns),
-                at=_now(clock),
-            )
+            session, clock, "evaluate",
+            lambda at: steps.evaluate(
+                session, contract, record, predictions,
+                enrolment=enrolment, truth=truth, reruns=_reruns_arg(reruns), at=at,
+            ),
         )
 
     def _bundle(
-        contract: str,
-        record: str,
-        predictions: str,
-        enrolment: str,
-        out: str,
-        truth: str | None = None,
-        reruns: tuple[list[str], ...] = (),
-        include_truth: bool = True,
+        contract: str, record: str, predictions: str, enrolment: str, out: str,
+        truth: str | None = None, reruns: tuple[list[str], ...] = (), include_truth: bool = True,
     ) -> dict[str, Any]:
         return _run_step(
-            lambda: steps.bundle(
-                session,
-                contract,
-                record,
-                predictions,
-                enrolment=enrolment,
-                truth=truth,
-                reruns=_reruns_arg(reruns),
-                out=out,
-                include_truth=include_truth,
-            )
+            session, clock, "bundle",
+            lambda _at: steps.bundle(
+                session, contract, record, predictions, enrolment=enrolment,
+                truth=truth, reruns=_reruns_arg(reruns), out=out, include_truth=include_truth,
+            ),
         )
 
     def _replay(bundle: str) -> dict[str, Any]:
-        return _run_step(lambda: steps.replay(session, bundle))
+        return _run_step(session, clock, "replay", lambda _at: steps.replay(session, bundle))
 
     def _report(bundle: str, out: str) -> dict[str, Any]:
-        return _run_step(lambda: steps.report(session, bundle, out))
+        return _run_step(session, clock, "report", lambda _at: steps.report(session, bundle, out))
 
     def _check_report(text: str, bundles: list[str]) -> dict[str, Any]:
-        return _run_step(lambda: steps.check_report(session, text, tuple(bundles)))
+        return _run_step(
+            session, clock, "check_report",
+            lambda _at: steps.check_report(session, text, tuple(bundles)),
+        )
 
     return {
         "declare": _declare,

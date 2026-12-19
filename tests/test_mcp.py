@@ -311,7 +311,7 @@ def test_full_nine_tool_chain_matches_steps_py_and_ledger_bytes(tmp_path: Path) 
     pol = write_example_policy(tmp_path / "mcp_policy.json")
     sess_mcp = open_session(str(ws_mcp), str(pol))
     sess_direct = steps.Session(workspace=open_workspace(ws_direct), policy=example_policy())
-    times = iter([_AT_DECLARE, _AT_EVAL])
+    times = iter([_AT_DECLARE] * 8 + [_AT_EVAL] * 10)
     server = build_server(sess_mcp, clock=lambda: next(times))
 
     async def _run() -> None:
@@ -556,7 +556,8 @@ def test_refusals_return_canonical_json_error_and_leave_workspace_unchanged(
                 assert set(doc) == {"error", "message"}, label
                 assert doc["error"] == expected_err, (label, doc)
                 assert doc["message"], label
-                assert _snapshot_tree(ws) == before, label
+                after = {k: v for k, v in _snapshot_tree(ws).items() if k != "attempts.jsonl"}
+                assert after == {k: v for k, v in before.items() if k != "attempts.jsonl"}, label
 
     asyncio.run(_run())
 

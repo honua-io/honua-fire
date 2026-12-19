@@ -21,3 +21,18 @@ file = "docs/REFORMS.md"
 text = "10.1126"
 cited = "Science Advances DOI prefix for Kapoor et al. 2024 REFORMS paper"
 where = "doi:10.1126/sciadv.adk3452"
+
+[[fallback]]
+file = "src/honua_fire/cli.py"
+line_contains = "except OSError:"
+why = "Attempts log is best-effort operator telemetry; append failures must not alter step outcome or exit code per API.md v28."
+
+[[fallback]]
+file = "src/honua_fire/mcp.py"
+line_contains = "except OSError:"
+why = "Attempts log is best-effort operator telemetry; append failures must not alter MCP tool outcome or errors per API.md v28."
+
+[[fallback]]
+file = "src/honua_fire/telemetry.py"
+line_contains = "except FileNotFoundError:"
+why = "A missing attempts log explicitly means zero recorded attempts per API.md v28, not an invented value."

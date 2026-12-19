@@ -292,6 +292,7 @@ def test_parser_exposes_exact_commands_and_options() -> None:
         "questions": {"-h", "--help"},
         "anchor": {"-h", "--help"},
         "check-anchor": {"-h", "--help"},
+        "telemetry": {"-h", "--help"},
     }
     expected_positionals = {
         "declare": ["contract"],
@@ -307,6 +308,7 @@ def test_parser_exposes_exact_commands_and_options() -> None:
         "questions": ["out"],
         "anchor": ["out"],
         "check-anchor": ["statement"],
+        "telemetry": [],
     }
     assert set(choices) == set(expected_options)
     for name, sub in choices.items():
@@ -689,7 +691,8 @@ def test_refusals_return_1_write_stderr_json_and_leave_workspace_unchanged(
         assert set(doc) == {"error", "message"}, label
         assert doc["error"] == expected_error, (label, doc)
         assert doc["message"], label
-        assert _snapshot_tree(ws) == before, label
+        after = {k: v for k, v in _snapshot_tree(ws).items() if k != "attempts.jsonl"}
+        assert after == {k: v for k, v in before.items() if k != "attempts.jsonl"}, label
 
 
 @pytest.mark.parametrize(

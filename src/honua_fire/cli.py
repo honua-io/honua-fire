@@ -16,6 +16,13 @@ from honua_fire.contract import canonical_json, sha256_hex
 from honua_fire.demo import write_demo
 from honua_fire.ledger import read_ledger
 from honua_fire.policy import Policy, default_policy, load_policy
+from honua_fire.telemetry import (
+    ATTEMPTS_NAME,
+    append_attempt,
+    attempt_of,
+    read_attempts,
+    summarize,
+)
 from honua_fire.workspace import Workspace, open_workspace
 
 __all__ = ["build_parser", "open_session", "main"]
@@ -31,11 +38,7 @@ def _add_run_positionals(sub: argparse.ArgumentParser) -> None:
 def _add_eval_options(sub: argparse.ArgumentParser) -> None:
     sub.add_argument("--truth", default=None, metavar="FILE")
     sub.add_argument(
-        "--rerun",
-        nargs=2,
-        action="append",
-        default=[],
-        metavar=("RECORD", "PREDICTIONS"),
+        "--rerun", nargs=2, action="append", default=[], metavar=("RECORD", "PREDICTIONS")
     )
 
 
@@ -93,6 +96,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_check_anchor = subparsers.add_parser("check-anchor", allow_abbrev=False)
     p_check_anchor.add_argument("statement", metavar="STATEMENT")
+    subparsers.add_parser("telemetry", allow_abbrev=False)
 
     return parser
 
@@ -158,14 +162,19 @@ def _reruns_arg(raw: list[list[str]]) -> tuple[tuple[str, str], ...]:
     return tuple((rec, pred) for rec, pred in raw)
 
 
+def _refuse_attempts_out(workspace: Workspace, raw: str) -> None:
+    if workspace.resolve(raw) == workspace.root / ATTEMPTS_NAME:
+        raise ValueError("cannot overwrite the workspace attempts log")
+
+
 def _dispatch(
     session: steps.Session,
     args: argparse.Namespace,
-    clock: Callable[[], datetime] | None,
+    at: datetime,
 ) -> steps.Outcome:
     cmd: str = args.command
     if cmd == "declare":
-        return steps.declare(session, args.contract, at=_now(clock))
+        return steps.declare(session, args.contract, at=at)
     if cmd == "check-fit":
         return steps.check_fit(session, args.contract, args.plan)
     if cmd == "check-run":
@@ -173,33 +182,23 @@ def _dispatch(
             session, args.contract, args.record, args.predictions, enrolment=args.enrolment
         )
     if cmd == "canary":
+        _refuse_attempts_out(session.workspace, args.out)
         return steps.canary(session, args.record, args.truth, args.out)
     if cmd == "evaluate":
         return steps.evaluate(
-            session,
-            args.contract,
-            args.record,
-            args.predictions,
-            enrolment=args.enrolment,
-            truth=args.truth,
-            reruns=_reruns_arg(args.rerun),
-            at=_now(clock),
+            session, args.contract, args.record, args.predictions,
+            enrolment=args.enrolment, truth=args.truth, reruns=_reruns_arg(args.rerun), at=at,
         )
     if cmd == "bundle":
         return steps.bundle(
-            session,
-            args.contract,
-            args.record,
-            args.predictions,
-            enrolment=args.enrolment,
-            truth=args.truth,
-            reruns=_reruns_arg(args.rerun),
-            out=args.out,
-            include_truth=not args.without_truth,
+            session, args.contract, args.record, args.predictions,
+            enrolment=args.enrolment, truth=args.truth, reruns=_reruns_arg(args.rerun),
+            out=args.out, include_truth=not args.without_truth,
         )
     if cmd == "replay":
         return steps.replay(session, args.bundle)
     if cmd == "report":
+        _refuse_attempts_out(session.workspace, args.out)
         return steps.report(session, args.bundle, args.out)
     if cmd == "check-report":
         return steps.check_report(session, args.text, tuple(args.bundles))
@@ -215,26 +214,47 @@ def _exit_code(outcome: steps.Outcome) -> int:
 
 def _write_target(workspace: Workspace, raw: str, data: bytes) -> None:
     out_path = workspace.resolve(raw)
-    if out_path == workspace.ledger_path:
-        raise ValueError("cannot overwrite the workspace ledger")
+    if out_path in (workspace.ledger_path, workspace.root / ATTEMPTS_NAME):
+        raise ValueError("cannot overwrite the workspace ledger or attempts log")
     out_path.write_bytes(data)
 
 
-def _run_audit(workspace: Workspace, args: argparse.Namespace) -> tuple[dict[str, object], int]:
+def _record(workspace: Workspace, started: datetime, finished: datetime, step: str,
+            outcome: steps.Outcome | None, refusal: BaseException | None) -> None:
+    attempt = attempt_of(
+        at=started, surface="cli", step=step,
+        seconds=max(0.0, (finished - started).total_seconds()), outcome=outcome, refusal=refusal,
+    )
+    try:
+        append_attempt(workspace, attempt)
+    except OSError:
+        pass
+
+
+def _run_audit(
+    workspace: Workspace, args: argparse.Namespace
+) -> tuple[dict[str, object], int, steps.Outcome]:
     entries = read_ledger(workspace.ledger_path)
     if args.command == "questions":
         qs = [item.model_dump(mode="json") for item in register(entries)]
         if args.out is not None:
             _write_target(workspace, args.out, render_register(entries).encode("utf-8"))
-        return {"step": "questions", "questions": qs}, 0
+        out = steps.Outcome(step="questions", written=(args.out,) if args.out is not None else ())
+        return {"step": "questions", "questions": qs}, 0, out
     if args.command == "anchor":
         stmt = anchor_statement(entries)
         _write_target(workspace, args.out, stmt)
-        return {"step": "anchor", "written": [args.out], "sha256": sha256_hex(stmt)}, 0
-    stmt_bytes = workspace.resolve(args.statement).read_bytes()
-    res = check_anchor(entries, stmt_bytes)
+        out = steps.Outcome(step="anchor", written=(args.out,))
+        return {"step": "anchor", "written": [args.out], "sha256": sha256_hex(stmt)}, 0, out
+    res = check_anchor(entries, workspace.resolve(args.statement).read_bytes())
     code = 0 if res.status == CheckStatus.PASS else 3
-    return {"step": "check-anchor", "check": res.model_dump(mode="json")}, code
+    out = steps.Outcome(step="check_anchor")
+    return {"step": "check-anchor", "check": res.model_dump(mode="json")}, code, out
+
+
+def _emit_err(exc: BaseException) -> int:
+    sys.stderr.write(f"{canonical_json({'error': type(exc).__name__, 'message': str(exc)})}\n")
+    return 1
 
 
 def main(
@@ -250,19 +270,31 @@ def main(
     args = build_parser().parse_args(None if argv is None else list(argv))
     try:
         session = open_session(args.workspace, args.policy)
+    except (ValueError, OSError) as exc:
+        return _emit_err(exc)
+    if args.command == "telemetry":
+        try:
+            payload: dict[str, object] = {
+                "step": "telemetry", "summary": summarize(read_attempts(session.workspace))
+            }
+        except (ValueError, OSError) as exc:
+            return _emit_err(exc)
+        sys.stdout.write(f"{canonical_json(payload)}\n")
+        return 0
+    started, step = _now(clock), args.command.replace("-", "_")
+    try:
         if args.command == "demo":
             written = write_demo(session.workspace, args.case)
-            payload: dict[str, object] = {"step": "demo", "written": list(written)}
-            code = 0
+            outcome = steps.Outcome(step="demo", written=tuple(written))
+            payload, code = {"step": "demo", "written": list(written)}, 0
         elif args.command in ("questions", "anchor", "check-anchor"):
-            payload, code = _run_audit(session.workspace, args)
+            payload, code, outcome = _run_audit(session.workspace, args)
         else:
-            outcome = _dispatch(session, args, clock)
-            payload = outcome.model_dump(mode="json")
-            code = _exit_code(outcome)
+            outcome = _dispatch(session, args, started)
+            payload, code = outcome.model_dump(mode="json"), _exit_code(outcome)
     except (ValueError, OSError) as exc:
-        err = {"error": type(exc).__name__, "message": str(exc)}
-        sys.stderr.write(f"{canonical_json(err)}\n")
-        return 1
+        _record(session.workspace, started, _now(clock), step, None, exc)
+        return _emit_err(exc)
+    _record(session.workspace, started, _now(clock), step, outcome, None)
     sys.stdout.write(f"{canonical_json(payload)}\n")
     return code

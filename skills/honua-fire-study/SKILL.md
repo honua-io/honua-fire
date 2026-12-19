@@ -51,3 +51,7 @@ A measured result is not a finding until you know it is not already in print. Do
 The tool checks that the entries exist in that version of the register. It cannot check that you chose the right ones. A
 part marked `known` makes the study a replication, which is a fine thing to run and must be called that. Never write that a
 result is new: the strongest true sentence is that it was not found in this version of the register and this search.
+
+## Attempts log
+
+The CLI and MCP server append each invocation (including refusals) to `attempts.jsonl` in the workspace so the operator can inspect what was tried. The log is not chained, is not part of any bundle, and has no MCP tool; only the operator runs `honua-fire telemetry` to summarize it.
