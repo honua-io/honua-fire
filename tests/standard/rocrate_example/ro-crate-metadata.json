@@ -17,15 +17,11 @@
   {
    "@id": "./",
    "@type": "Dataset",
-   "name": "dfmc-confirm-more: dfmc-confirm-ca-2021-2022",
-   "description": "On June-November 2021 and 2022 at the first study's 123 California stations, at 48 to 120 hours, does the 10-hour time-lag model driven by GFS and refitted per lead with coefficients frozen from California 2023-2025 predict the measured 10-hour stick in dry spells with lower error than the weather-free line (frozen from California 2023-2025) from the stick reading at the start?",
-   "datePublished": "2026-12-18T06:36:02.000349Z",
-   "license": {
-    "@id": "#licence"
-   },
    "conformsTo": {
     "@id": "https://w3id.org/ro/wfrun/process/0.6"
    },
+   "datePublished": "2026-12-19T01:09:45.014751Z",
+   "description": "On June-November 2021 and 2022 at the first study's 123 California stations, at 48 to 120 hours, does the 10-hour time-lag model driven by GFS and refitted per lead with coefficients frozen from California 2023-2025 predict the measured 10-hour stick in dry spells with lower error than the weather-free line (frozen from California 2023-2025) from the stick reading at the start?",
    "hasPart": [
     {
      "@id": "manifest.json"
@@ -55,15 +51,19 @@
      "@id": "ledger_excerpt.jsonl"
     }
    ],
+   "license": {
+    "@id": "#licence"
+   },
    "mentions": {
-    "@id": "urn:uuid:b465a29f-30ac-5b0f-a85f-d23531334415"
-   }
+    "@id": "urn:uuid:077de447-a00f-5bb3-ba19-41fbd5987988"
+   },
+   "name": "dfmc-confirm-more: dfmc-confirm-ca-2021-2022"
   },
   {
    "@id": "#licence",
    "@type": "CreativeWork",
-   "name": "Licence not stated by the producer",
-   "description": "The bundle does not state a licence for its data."
+   "description": "The bundle does not state a licence for its data.",
+   "name": "Licence not stated by the producer"
   },
   {
    "@id": "https://w3id.org/ro/wfrun/process/0.6",
@@ -87,16 +87,18 @@
    "name": "The producer of this bundle (not identified)"
   },
   {
-   "@id": "urn:uuid:b465a29f-30ac-5b0f-a85f-d23531334415",
+   "@id": "urn:uuid:077de447-a00f-5bb3-ba19-41fbd5987988",
    "@type": "CreateAction",
-   "name": "Evaluation of run gfs-base",
-   "description": "Verdict: SUPERIOR. Contract 15817af728f02695f60f493c82262ba5b0622f3b92b07e54f5aabf2ad3ed07b0.",
-   "instrument": {
-    "@id": "https://github.com/honua-io/honua-fire"
-   },
+   "actionStatus": "http://schema.org/CompletedActionStatus",
    "agent": {
     "@id": "#producer"
    },
+   "description": "Verdict: SUPERIOR. Contract 70d59cb35e151728ad36abab889c3c9545068ccbca3a414d077bf17a9324848e.",
+   "endTime": "2026-12-19T01:09:45.014751Z",
+   "instrument": {
+    "@id": "https://github.com/honua-io/honua-fire"
+   },
+   "name": "Evaluation of run gfs-base",
    "object": [
     {
      "@id": "contract.json"
@@ -125,88 +127,86 @@
      "@id": "ledger_excerpt.jsonl"
     }
    ],
-   "startTime": "2026-12-18T06:35:36.533401Z",
-   "endTime": "2026-12-18T06:36:02.000349Z",
-   "actionStatus": "http://schema.org/CompletedActionStatus"
+   "startTime": "2026-12-18T06:35:36.533401Z"
   },
   {
    "@id": "manifest.json",
    "@type": "File",
-   "name": "manifest.json",
    "description": "Hashes and sizes of the other members.",
-   "encodingFormat": "application/json"
+   "encodingFormat": "application/json",
+   "name": "manifest.json"
   },
   {
    "@id": "contract.json",
    "@type": "File",
-   "name": "contract.json",
+   "contentSize": "1700",
    "description": "The question, arms, metric and decision rule, frozen before the look.",
    "encodingFormat": "application/json",
-   "contentSize": "1325",
-   "sha256": "15817af728f02695f60f493c82262ba5b0622f3b92b07e54f5aabf2ad3ed07b0"
+   "name": "contract.json",
+   "sha256": "70d59cb35e151728ad36abab889c3c9545068ccbca3a414d077bf17a9324848e"
   },
   {
    "@id": "predictions.parquet",
    "@type": "File",
-   "name": "predictions.parquet",
+   "contentSize": "7651683",
    "description": "Predictions of both arms for every scored unit.",
    "encodingFormat": "application/vnd.apache.parquet",
-   "contentSize": "7651683",
+   "name": "predictions.parquet",
    "sha256": "3df988b674d548affcca9f66dac798d640595bcf762c66a1fbd2e07cbce73396"
   },
   {
    "@id": "truth.parquet",
    "@type": "File",
-   "name": "truth.parquet",
+   "contentSize": "1926091",
    "description": "Measured values for the scored units.",
    "encodingFormat": "application/vnd.apache.parquet",
-   "contentSize": "1926091",
+   "name": "truth.parquet",
    "sha256": "93be3ccc916ac7a8fd793a8abc6ff13efc420221551fc3598ecb105bdf3b88de"
   },
   {
    "@id": "run_record.json",
    "@type": "File",
-   "name": "run_record.json",
+   "contentSize": "1950",
    "description": "What was run: inputs, code digest, times.",
    "encodingFormat": "application/json",
-   "contentSize": "1950",
+   "name": "run_record.json",
    "sha256": "026769a21f36299003b7f2a0ac3a6408e444fe58af688932f968efd781218012"
   },
   {
    "@id": "checks.json",
    "@type": "File",
-   "name": "checks.json",
+   "contentSize": "837",
    "description": "The checks and their status.",
    "encodingFormat": "application/json",
-   "contentSize": "837",
+   "name": "checks.json",
    "sha256": "a847cafb547439dcd597a594559f9ccd05dc05f48e1c75959ef1ac9ba5455d40"
   },
   {
    "@id": "results.json",
    "@type": "File",
-   "name": "results.json",
+   "contentSize": "7597",
    "description": "The comparison computed from predictions and truth.",
    "encodingFormat": "application/json",
-   "contentSize": "7597",
-   "sha256": "a2339ec5960b7199a75c876af81137d004f9788c2ca15dd63b9dbe64ef14f700"
+   "name": "results.json",
+   "sha256": "8b9676e0f08c7ecd68759e7850a644956f764e1fca9f1b9093e45764754dab4c"
   },
   {
    "@id": "claims.json",
    "@type": "File",
-   "name": "claims.json",
+   "contentSize": "3040",
    "description": "The claim: verdict, effect, interval, wording, limits.",
    "encodingFormat": "application/json",
-   "contentSize": "2837",
-   "sha256": "4a0ce9ee39594f4a84a224729a5e567c961063d467a1d936c0a43cfdf387c27b"
+   "name": "claims.json",
+   "sha256": "d44f4b445b3c7ea951fcf14cfc34660ea9db4bc1a71d7a0c14c181f1f27f1aac"
   },
   {
    "@id": "ledger_excerpt.jsonl",
    "@type": "File",
-   "name": "ledger_excerpt.jsonl",
+   "contentSize": "4178",
    "description": "The ledger as it stood: every declaration, look and result.",
    "encodingFormat": "application/jsonl",
-   "contentSize": "3803",
-   "sha256": "8413373672f97c825c5c712e7e317e32793e6d99890daad3959ef8fe6ffb0466"
+   "name": "ledger_excerpt.jsonl",
+   "sha256": "274efd650ea90e854a5aaab2803a7d7afefcff1db698fd8d717268a9da7d96ac"
   }
  ]
 }

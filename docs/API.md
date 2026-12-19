@@ -1913,3 +1913,20 @@ filter, which goes). Same rules, same use in `declare`; a policy file that still
 
 `rocrate-validator -y validate -p process-run-crate-0.6 -l required BUNDLE` (package `roc-validator`, Apache-2.0) accepts a bundle
 written by this version. The validator does not recompute hashes: `verify_bundle` and `replay_bundle` remain the check of content.
+
+## Changes in version 27
+
+Stage S2. Two things.
+
+### rocrate.py: the end time (corrects version 26)
+
+Version 26 named ledger fields that do not exist. `end` is the `ts` of the first line of `ledger_excerpt.jsonl` whose `kind` is
+`result` and whose `payload["run_id"]` is `man["run_id"]`, and `rec["finished_at"]` when there is none. So `endTime` of the run
+and `datePublished` of the root are the time the evaluation was recorded. Everything else in `crate_metadata` is unchanged.
+`tests/standard/rocrate_example/ro-crate-metadata.json` is replaced by a crate written under this rule.
+
+### docs/REFORMS.md
+
+A standard file: where a bundle answers each of the 32 REFORMS items, and which items the study's author must answer. The README
+links to it in one sentence. No code reads it. A test checks that it has exactly one row for each identifier 1a-1c, 2a-2e, 3a-3g,
+4a-4c, 5a-5f, 6a-6c, 7a-7c, 8a-8b, and that every bundle member it names is in `MEMBERS`.
