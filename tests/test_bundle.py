@@ -71,6 +71,7 @@ from honua_fire.predictions import (
     write_predictions,
     write_truth,
 )
+from honua_fire.rocrate import CRATE_NAME, crate_metadata
 from honua_fire.run import Fold, InputUse, RunPlan, RunRecord
 from honua_fire.stats import Comparison, compare
 from honua_fire.workspace import open_workspace
@@ -345,13 +346,21 @@ def _write_rehashed_bundle(
     if replacements:
         members.update(replacements)
     manifest_doc = json.loads(members["manifest.json"].decode("utf-8"))
+    if manifest_updates:
+        manifest_doc.update(manifest_updates)
+    members["manifest.json"] = _indep_json(manifest_doc).encode("utf-8")
+    if (replacements is None or CRATE_NAME not in replacements) and CRATE_NAME in members:
+        try:
+            members[CRATE_NAME] = crate_metadata(
+                {name: data for name, data in members.items() if name != CRATE_NAME}
+            )
+        except ValueError:
+            pass
     manifest_doc["members"] = {
         name: {"sha256": _indep_sha256(data), "size": len(data)}
         for name, data in members.items()
         if name != "manifest.json"
     }
-    if manifest_updates:
-        manifest_doc.update(manifest_updates)
     members["manifest.json"] = _indep_json(manifest_doc).encode("utf-8")
     ordered = [(name, members[name]) for name in MEMBERS if name in members]
     return _write_raw_zip(dest, ordered)

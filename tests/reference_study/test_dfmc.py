@@ -341,7 +341,7 @@ def test_evaluate_all_three_contracts_matches_independent_episode_rmse(tmp_path:
     """R5: evaluating all three contracts matches stdlib episode-RMSE differences with no FAIL."""
     archive = _study_archive()
     register = _study_register()
-    policy = default_policy().model_copy(update={"register": str(register.resolve())})
+    policy = default_policy().model_copy(update={"register_dir": str(register.resolve())})
     build = _build_fn()
     csv_gz = archive / "data" / "loeo_predictions_hourly_hrrr.csv.gz"
 
@@ -393,7 +393,7 @@ def test_bundle_replay_and_report_on_reference_study(tmp_path: Path) -> None:
     """R8: bundle, replay, report, and check_report succeed cleanly on a reference contract."""
     archive = _study_archive()
     register = _study_register()
-    policy = default_policy().model_copy(update={"register": str(register.resolve())})
+    policy = default_policy().model_copy(update={"register_dir": str(register.resolve())})
     build = _build_fn()
     contract_name = CONTRACTS[0]
 

@@ -65,6 +65,7 @@ from honua_fire.predictions import (
     write_truth,
 )
 from honua_fire.report import Finding, render_report
+from honua_fire.rocrate import CRATE_NAME, crate_metadata
 from honua_fire.run import Area, Fold, InputUse, RunPlan, RunRecord
 from honua_fire.sources import check_inputs_present, load_source_cards
 from honua_fire.steps import (
@@ -1221,7 +1222,7 @@ def test_no_knobs_policy_files_cards_and_env_ignored(
         licences_allowed=("mit",),
         network_hosts=(),
         spend_cap_usd=0.0,
-        register=str(REGISTER_EXAMPLE),
+        register_dir=str(REGISTER_EXAMPLE),
     )
     session = Session(workspace=open_workspace(ws_dir), policy=strict_policy)
     declare(session, "contract.json", at=_AT_DECLARE)
@@ -1460,6 +1461,7 @@ def test_stage5c_why_1_and_2_record_changed_after_scoring_and_hand_crafted_bundl
         members = {name: zin.read(name) for name in zin.namelist()}
     altered_rec = study["record"].model_copy(update={"seed": 9999})
     members["run_record.json"] = canonical_json(altered_rec.model_dump(mode="json")).encode("utf-8")
+    members[CRATE_NAME] = crate_metadata({k: v for k, v in members.items() if k != CRATE_NAME})
     m_doc = json.loads(members["manifest.json"].decode("utf-8"))
     m_doc["members"] = {
         name: {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}

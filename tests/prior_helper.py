@@ -43,8 +43,8 @@ def example_prior_work_dict() -> dict[str, object]:
 
 
 def example_policy() -> Policy:
-    """Return default_policy() with register set to the absolute path of register_example."""
-    return default_policy().model_copy(update={"register": str(REGISTER_EXAMPLE)})
+    """Return default_policy() with register_dir set to the absolute path of register_example."""
+    return default_policy().model_copy(update={"register_dir": str(REGISTER_EXAMPLE)})
 
 
 def write_example_policy(path: Path) -> Path:

@@ -371,15 +371,30 @@ def test_contract_prior_work_rule_and_digest_inclusion(tmp_path: Path) -> None:
         load_contract(v4_path)
 
 
-def test_policy_register_validation_and_default(tmp_path: Path) -> None:
-    """R11: Policy defaults register to None and refuses blank or relative register paths."""
-    assert default_policy().register is None
+def test_policy_register_dir_validation_and_default(tmp_path: Path) -> None:
+    """R11: Policy defaults register_dir to None, refuses bad paths and old 'register' key."""
+    assert default_policy().register_dir is None
     for bad in ("", "   ", "relative/register", "./register"):
         with pytest.raises(ValidationError):
-            Policy(licences_allowed=(), network_hosts=(), spend_cap_usd=0.0, register=bad)
+            Policy(licences_allowed=(), network_hosts=(), spend_cap_usd=0.0, register_dir=bad)
 
     pol_path = tmp_path / "policy.json"
     pol_path.write_text(
+        json.dumps(
+            {
+                "licences_allowed": ["apache-2.0"],
+                "network_hosts": [],
+                "spend_cap_usd": 0.0,
+                "register_dir": str(REGISTER_EXAMPLE),
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_policy(pol_path)
+    assert loaded.register_dir == str(REGISTER_EXAMPLE)
+
+    old_path = tmp_path / "old_policy.json"
+    old_path.write_text(
         json.dumps(
             {
                 "licences_allowed": ["apache-2.0"],
@@ -390,8 +405,8 @@ def test_policy_register_validation_and_default(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
-    loaded = load_policy(pol_path)
-    assert loaded.register == str(REGISTER_EXAMPLE)
+    with pytest.raises(ValidationError):
+        load_policy(old_path)
 
 
 def test_register_digest_matches_example_and_tracks_entry_bytes_only(tmp_path: Path) -> None:
@@ -576,7 +591,7 @@ def test_declare_refuses_and_leaves_ledger_untouched_then_accepts_valid(tmp_path
     for code, prior, reg_path in cases:
         ws_case = tmp_path / f"ws_{code}"
         _build_study(ws_case, prior=prior)
-        pol = default_policy().model_copy(update={"register": str(reg_path.resolve())})
+        pol = default_policy().model_copy(update={"register_dir": str(reg_path.resolve())})
         with pytest.raises(steps.StepError) as exc_info:
             steps.declare(
                 steps.Session(workspace=open_workspace(ws_case), policy=pol),
@@ -594,7 +609,7 @@ def test_declare_refuses_and_leaves_ledger_untouched_then_accepts_valid(tmp_path
     reg_ok = _copy_register(tmp_path, "dec_ok_reg")
     snap_before = _snapshot(reg_ok)
     ctr = _build_study(ws_ok, prior=_prior())
-    pol_ok = default_policy().model_copy(update={"register": str(reg_ok.resolve())})
+    pol_ok = default_policy().model_copy(update={"register_dir": str(reg_ok.resolve())})
     out = steps.declare(
         steps.Session(workspace=open_workspace(ws_ok), policy=pol_ok),
         "contract.json",
