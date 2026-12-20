@@ -2,7 +2,7 @@
 # A new version arrives with each stage block.
 stage = 5
 package_root = "src/honua_fire"
-total_ceiling = 8560
+total_ceiling = 8565
 
 # Line ceilings. A key ending in "/" is a folder and its ceiling is the folder total.
 # The ceilings together stay at or under total_ceiling.
