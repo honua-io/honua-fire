@@ -664,3 +664,30 @@ def test_nifc_wfigs_licence_fails_default_policy_and_passes_when_named() -> None
     assert m_allowed.status == CheckStatus.NOT_APPLICABLE
     assert l_allowed.check == "fit.licence"
     assert l_allowed.status == CheckStatus.PASS
+
+
+def test_gem15_card_is_static_cc_by_and_allowed_by_default_policy() -> None:
+    """R11: gem15 loads as static cc-by-4.0 and passes fit.licence under default policy."""
+    ctr = _contract()
+    cards = load_model_cards()
+    sources = load_source_cards()
+    card = sources["gem15"]
+    assert card.kind == "static"
+    assert card.licence == "cc-by-4.0"
+    assert card.delay_hours is None
+    allowed = default_policy().licences_allowed
+    assert card.licence in allowed
+    plan = _plan(
+        model_card=None,
+        model_inputs=[],
+        input_sources=["gem15"],
+        variables=[],
+        area=None,
+        lead_hours=[],
+        valid_from="2024-08-01T00:00:00Z",
+        valid_to="2024-08-10T00:00:00Z",
+    )
+    m_res, l_res = check_fit(ctr, plan, cards, sources, allowed)
+    assert m_res.status == CheckStatus.NOT_APPLICABLE
+    assert l_res.check == "fit.licence"
+    assert l_res.status == CheckStatus.PASS

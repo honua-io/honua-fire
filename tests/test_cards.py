@@ -380,13 +380,14 @@ def test_load_cards_folder_rules_order_and_read_only(tmp_path: Path) -> None:
 
 
 def test_shipped_cards_load_with_exact_standard_ids() -> None:
-    """R2: shipped source and model cards load read-only with the eleven standard ids."""
+    """R2: shipped source and model cards load read-only with the twelve standard ids."""
     sources = load_source_cards()
     models = load_model_cards()
     assert tuple(sources.keys()) == (
         "era5",
         "feds",
         "gefs",
+        "gem15",
         "gfs",
         "gridmet",
         "hrrr",
@@ -438,9 +439,9 @@ def test_model_card_still_refuses_content_topic_citation(topic: str) -> None:
 def test_packaged_source_cards_and_cli_sources_include_content_citations(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """R3: packaged source cards load and CLI sources lists eight cards with content citations."""
+    """R3: packaged source cards load and CLI sources lists nine cards with content citations."""
     cards = load_source_cards()
-    assert len(cards) == 8
+    assert len(cards) == 9
     content_set = set(_CONTENT_TOPICS)
     all_seen: set[str] = set()
     for card in cards.values():
@@ -456,7 +457,7 @@ def test_packaged_source_cards_and_cli_sources_include_content_citations(
     assert code == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["step"] == "sources"
-    assert len(payload["sources"]) == 8
+    assert len(payload["sources"]) == 9
     by_id = {item["id"]: item for item in payload["sources"]}
     assert sorted(by_id) == sorted(cards)
     for card_id, card in cards.items():

@@ -626,7 +626,7 @@ def test_cli_sources_prints_sorted_packaged_cards(
     expected_ids = sorted(cards)
     allowed_default = set(default_policy().licences_allowed)
     assert out["step"] == "sources"
-    assert len(out["sources"]) == 8
+    assert len(out["sources"]) == 9
     assert [c["id"] for c in out["sources"]] == expected_ids
     assert out["sources"] == [
         {**cards[k].model_dump(mode="json"), "allowed": cards[k].licence in allowed_default}

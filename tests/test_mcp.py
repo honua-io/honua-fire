@@ -972,9 +972,9 @@ def test_mcp_propose_sources_match_cli_and_record_attempts(
             res_src = await client.call_tool("sources", {})
             assert not res_src.is_error and res_src.structured_content is not None
             assert res_src.structured_content == cli_src_out
-            assert len(res_src.structured_content["sources"]) == 8
+            assert len(res_src.structured_content["sources"]) == 9
             ids = [c["id"] for c in res_src.structured_content["sources"]]
-            assert ids == sorted(ids) and "feds" in ids and "nifc_wfigs" in ids
+            assert ids == sorted(ids) and "feds" in ids and "gem15" in ids and "nifc_wfigs" in ids
             cards_out = res_src.structured_content["sources"]
             assert all(list(c.keys())[-1] == "allowed" for c in cards_out)
             assert any(c["allowed"] is True for c in cards_out)
