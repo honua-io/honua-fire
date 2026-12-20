@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import pytest
+from prior_helper import example_prior_work
 
 from honua_fire.claims import (
     CLAIM_SCHEMA,
@@ -63,6 +64,7 @@ def _make_contract(
     )
     return Contract(
         schema_version=SCHEMA_VERSION,
+        prior_work=None if synthetic else example_prior_work(),
         contract_id="ctr-r6",
         study_id="study-r6",
         question="Does candidate improve moisture error?",
@@ -459,6 +461,17 @@ def test_decide_min_clusters_exact_boundary() -> None:
     assert v_below == Verdict.INSUFFICIENT_EVIDENCE
     assert any("5" in r and "6" in r for r in reasons)
 
+    # Defined below floor, defined + undefined >= floor, undefined within allowance -> floor only
+    c_undef = _make_contract(min_clusters=6, undefined_allowed=2, bar=0.1)
+    comp_undef = _make_comparison(
+        c_undef, low=0.2, high=0.4, effect=0.3, n_clusters=5, undefined=("fire:u1", "fire:u2")
+    )
+    v_u, r_u = decide(c_undef, _all_pass(), comp_undef)
+    assert v_u == Verdict.INSUFFICIENT_EVIDENCE
+    assert len(r_u) == 1
+    assert "5" in r_u[0] and "6" in r_u[0]
+    assert "undefined" not in r_u[0].lower()
+
 
 def test_decide_refuses_non_bool_truth_available() -> None:
     """R6: decide refuses truth_available passed as text or integer values."""
@@ -607,6 +620,7 @@ def test_stage5e_zero_width_interval_is_insufficient_evidence(
     )
     contract = Contract(
         schema_version=SCHEMA_VERSION,
+        prior_work=example_prior_work(),
         contract_id="ctr-zero-width",
         study_id="study-zero-width",
         question="Does cand beat base?",
@@ -755,6 +769,7 @@ def test_stage5b_interval_without_width_up_to_rounding_is_insufficient_evidence(
     )
     contract = Contract(
         schema_version=SCHEMA_VERSION,
+        prior_work=example_prior_work(),
         contract_id=f"ctr-ulp-{n_clusters}-{rule.value}",
         study_id="study-ulp",
         question="Does cand beat base when every cluster gains one point?",

@@ -20,6 +20,7 @@ from numpy.typing import NDArray
 from honua_fire.contract import canonical_json, sha256_hex
 
 __all__ = [
+    "MAX_ROWS",
     "PREDICTIONS_SCHEMA",
     "TRUTH_SCHEMA",
     "FormatError",
@@ -35,6 +36,7 @@ __all__ = [
     "align",
 ]
 
+MAX_ROWS = 5_000_000
 PREDICTIONS_SCHEMA = "honua.fire.predictions.v1"
 TRUTH_SCHEMA = "honua.fire.truth.v1"
 
@@ -196,7 +198,10 @@ def _read_parquet(
 ) -> tuple[dict[str, list[object]], str, bool, str]:
     target = _io_target(path, "read")
     try:
-        table = pq.read_table(target)
+        pf = pq.ParquetFile(target)
+        if pf.metadata.num_rows > MAX_ROWS:
+            raise FormatError(f"row count {pf.metadata.num_rows} exceeds MAX_ROWS ({MAX_ROWS})")
+        table = pf.read()
     except (pa.ArrowInvalid, OSError) as exc:
         if isinstance(exc, OSError) and isinstance(target, Path):
             if not target.exists() or target.is_dir():

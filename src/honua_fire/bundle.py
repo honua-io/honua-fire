@@ -31,6 +31,7 @@ from honua_fire.predictions import (
     write_predictions,
     write_truth,
 )
+from honua_fire.rocrate import CRATE_NAME, check_crate, crate_metadata
 from honua_fire.run import RunRecord
 from honua_fire.stats import Comparison, compare
 
@@ -53,8 +54,9 @@ __all__ = [
     "replay_bundle",
 ]
 
-BUNDLE_SCHEMA: Literal["honua.fire.bundle.v1"] = "honua.fire.bundle.v1"
+BUNDLE_SCHEMA: Literal["honua.fire.bundle.v2"] = "honua.fire.bundle.v2"
 MEMBERS = (
+    "ro-crate-metadata.json",
     "manifest.json",
     "contract.json",
     "predictions.parquet",
@@ -118,7 +120,7 @@ class Member(_StrictModel):
 
 
 class Manifest(_StrictModel):
-    schema_version: Literal["honua.fire.bundle.v1"]
+    schema_version: Literal["honua.fire.bundle.v2"]
     package_version: str
     ledger_head: str
     contract_digest: str
@@ -260,11 +262,11 @@ def _parse_canonical_json(data: bytes, member: str) -> tuple[str, Any]:
         raise _MemberError(f"{member}: not valid UTF-8: {exc}") from exc
     try:
         doc = json.loads(text, object_pairs_hook=_unique_pairs, parse_constant=_bad_const)
-    except (json.JSONDecodeError, _MemberError) as exc:
+    except (json.JSONDecodeError, RecursionError, _MemberError) as exc:
         raise _MemberError(f"{member}: invalid JSON: {exc}") from exc
     try:
         canonical = canonical_json(doc)
-    except (TypeError, ValueError) as exc:
+    except (RecursionError, TypeError, ValueError) as exc:
         raise _MemberError(f"{member}: cannot serialize as canonical JSON: {exc}") from exc
     if text != canonical:
         raise _MemberError(f"{member}: JSON is not in canonical form")
@@ -406,6 +408,12 @@ def _verify_internal(path: Path) -> tuple[Receipt, Manifest | None, dict[str, by
     if step2_problems := _check_manifest_members(manifest, member_bytes):
         return (
             _make_receipt(bundle_sha256, None, problems=step2_problems, manifest=manifest),
+            manifest,
+            None,
+        )
+    if crate_problems := check_crate(member_bytes):
+        return (
+            _make_receipt(bundle_sha256, None, problems=crate_problems, manifest=manifest),
             manifest,
             None,
         )
@@ -658,6 +666,26 @@ def _validate_write_args(
         )
 
 
+def _build_manifest(
+    payloads: dict[str, bytes],
+    ledger_head: str,
+    contract_digest: str,
+    run_id: str,
+    truth_included: bool,
+    truth_digest: str | None,
+) -> Manifest:
+    entries = {
+        name: Member(sha256=sha256_hex(payloads[name]), size=len(payloads[name]))
+        for name in MEMBERS
+        if name != "manifest.json" and name in payloads
+    }
+    return Manifest(
+        schema_version=BUNDLE_SCHEMA, package_version=honua_fire.__version__,
+        ledger_head=ledger_head, contract_digest=contract_digest, run_id=run_id,
+        truth_included=truth_included, truth_digest=truth_digest, members=entries,
+    )
+
+
 def write_bundle(
     path: Path,
     *,
@@ -674,19 +702,10 @@ def write_bundle(
     comparison, claim = build_evidence(contract, predictions, truth, checks, entries, look)
     if run_record.digest() != look.payload["record_digest"]:
         raise BundleError("run_record.json digest does not match look record_digest")
-    c_digest = contract.digest()
-    cl_digest = claim_digest(claim)
-    if (
-        _find_result_entry(
-            entries,
-            c_digest,
-            predictions.run_id,
-            claim.verdict,
-            cl_digest,
-            look_hash=look.hash,
-        )
-        is None
-    ):
+    c_digest, cl_digest = contract.digest(), claim_digest(claim)
+    if _find_result_entry(
+        entries, c_digest, predictions.run_id, claim.verdict, cl_digest, look_hash=look.hash
+    ) is None:
         raise BundleError(
             "entries hold no matching result line for this contract, run, claim, and look"
         )
@@ -708,20 +727,14 @@ def write_bundle(
     if truth_included and truth is not None:
         payloads["truth.parquet"] = _parquet_bytes(write_truth, truth)
 
-    member_entries = {
-        name: Member(sha256=sha256_hex(payloads[name]), size=len(payloads[name]))
-        for name in MEMBERS
-        if name != "manifest.json" and name in payloads
-    }
-    manifest = Manifest(
-        schema_version=BUNDLE_SCHEMA,
-        package_version=honua_fire.__version__,
-        ledger_head=entries[-1].hash,
-        contract_digest=c_digest,
-        run_id=predictions.run_id,
-        truth_included=truth_included,
-        truth_digest=None if truth is None else truth.digest(),
-        members=member_entries,
+    truth_digest = None if truth is None else truth.digest()
+    prelim = _build_manifest(
+        payloads, entries[-1].hash, c_digest, predictions.run_id, truth_included, truth_digest
+    )
+    payloads["manifest.json"] = canonical_json(prelim.model_dump(mode="json")).encode("utf-8")
+    payloads[CRATE_NAME] = crate_metadata(payloads)
+    manifest = _build_manifest(
+        payloads, entries[-1].hash, c_digest, predictions.run_id, truth_included, truth_digest
     )
     payloads["manifest.json"] = canonical_json(manifest.model_dump(mode="json")).encode("utf-8")
 

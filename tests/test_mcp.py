@@ -16,8 +16,11 @@ import mcp
 import pytest
 from mcp.client import Client
 from mcp.server.mcpserver.exceptions import ToolError
+from prior_helper import example_policy, example_prior_work, write_example_policy
 
 from honua_fire import steps
+from honua_fire.candidates import read_candidates
+from honua_fire.cli import main as cli_main
 from honua_fire.cli import open_session
 from honua_fire.contract import (
     Arms,
@@ -38,7 +41,7 @@ from honua_fire.contract import (
     cluster_digest,
 )
 from honua_fire.enrolment import make_enrolment, write_enrolment
-from honua_fire.mcp import TOOLS, build_server, main
+from honua_fire.mcp import EXTRA_TOOLS, TOOLS, build_server, main
 from honua_fire.modelcards import load_model_cards
 from honua_fire.policy import default_policy
 from honua_fire.predictions import (
@@ -48,7 +51,10 @@ from honua_fire.predictions import (
     write_predictions,
     write_truth,
 )
+from honua_fire.priorwork import register_digest
 from honua_fire.run import Area, Fold, InputUse, RunPlan, RunRecord
+from honua_fire.scenarios import Expect, Step
+from honua_fire.telemetry import read_attempts
 from honua_fire.workspace import LEDGER_NAME, open_workspace
 
 _AT_DECLARE = datetime(2026, 7, 1, 10, 0, 1, 123456, tzinfo=UTC)
@@ -116,7 +122,8 @@ def _build_study(
         }
     )
     contract = Contract(
-        schema_version="honua.fire.contract.v4",
+        schema_version="honua.fire.contract.v5",
+        prior_work=example_prior_work(),
         contract_id="c_mcp",
         study_id="study_mcp",
         question="Does cand reduce MAE compared with base on fuel moisture?",
@@ -269,10 +276,10 @@ def _parse_trailing_error(text: str) -> dict[str, Any]:
     return doc
 
 
-def test_server_lists_nine_tools_no_resources_or_prompts_and_ordered_instructions(
+def test_server_lists_twelve_tools_no_resources_or_prompts_and_ordered_instructions(
     tmp_path: Path,
 ) -> None:
-    """R12: server exposes exactly the nine tools with descriptions and no resources or prompts."""
+    """R12: server lists twelve tools with descriptions, no resources/prompts, ordered steps."""
     ws = tmp_path / "ws_list"
     ws.mkdir()
     session = open_session(str(ws), None)
@@ -280,15 +287,23 @@ def test_server_lists_nine_tools_no_resources_or_prompts_and_ordered_instruction
 
     assert server.name == "honua-fire"
     instructions = (server.instructions or "").lower()
+    assert "propose candidate questions first (sources and studies, then propose)" in instructions
+    assert "declare only the question the owner picks" in instructions
     ordered_steps = ["declare", "check-fit", "run", "evaluate", "bundle", "report"]
-    positions = [instructions.index(step) for step in ordered_steps]
+    pre_pos = instructions.index("sources")
+    studies_pos = instructions.index("studies", pre_pos)
+    propose_pos = instructions.index("propose", studies_pos)
+    positions = [pre_pos, studies_pos, propose_pos] + [
+        instructions.index(step) for step in ordered_steps
+    ]
     assert positions == sorted(positions), f"steps out of order in {server.instructions!r}"
 
     async def _run() -> None:
         async with Client(server) as client:
             tools_res = await client.list_tools()
             names = [tool.name for tool in tools_res.tools]
-            assert names == list(TOOLS)
+            assert names == list(TOOLS) + list(EXTRA_TOOLS)
+            assert len(names) == 12
             for tool in tools_res.tools:
                 assert tool.description and "." in tool.description
                 assert tool.output_schema is not None
@@ -306,9 +321,10 @@ def test_full_nine_tool_chain_matches_steps_py_and_ledger_bytes(tmp_path: Path) 
     study_mcp = _build_study(ws_mcp, fitted=True)
     study_direct = _build_study(ws_direct, fitted=True)
 
-    sess_mcp = open_session(str(ws_mcp), None)
-    sess_direct = steps.Session(workspace=open_workspace(ws_direct), policy=default_policy())
-    times = iter([_AT_DECLARE, _AT_EVAL])
+    pol = write_example_policy(tmp_path / "mcp_policy.json")
+    sess_mcp = open_session(str(ws_mcp), str(pol))
+    sess_direct = steps.Session(workspace=open_workspace(ws_direct), policy=example_policy())
+    times = iter([_AT_DECLARE] * 8 + [_AT_EVAL] * 10)
     server = build_server(sess_mcp, clock=lambda: next(times))
 
     async def _run() -> None:
@@ -436,7 +452,8 @@ def test_bundle_without_truth_and_forecast_without_truth_via_mcp(tmp_path: Path)
     """R12: MCP evaluate omits truth for FORECAST_NO_TRUTH and bundle honors include_truth false."""
     ws = tmp_path / "ws_opt"
     _build_study(ws, fitted=False)
-    server = build_server(open_session(str(ws), None), clock=lambda: _AT_DECLARE)
+    pol = write_example_policy(tmp_path / "opt_policy.json")
+    server = build_server(open_session(str(ws), str(pol)), clock=lambda: _AT_DECLARE)
 
     async def _run() -> None:
         async with Client(server) as client:
@@ -552,7 +569,8 @@ def test_refusals_return_canonical_json_error_and_leave_workspace_unchanged(
                 assert set(doc) == {"error", "message"}, label
                 assert doc["error"] == expected_err, (label, doc)
                 assert doc["message"], label
-                assert _snapshot_tree(ws) == before, label
+                after = {k: v for k, v in _snapshot_tree(ws).items() if k != "attempts.jsonl"}
+                assert after == {k: v for k, v in before.items() if k != "attempts.jsonl"}, label
 
     asyncio.run(_run())
 
@@ -571,11 +589,12 @@ def test_unexpected_fault_is_not_turned_into_canonical_tool_error(tmp_path: Path
     """R12: non-ValueError non-OSError faults are not converted to canonical ToolError text."""
     ws = tmp_path / "ws_fault"
     _build_study(ws, fitted=False)
+    pol = write_example_policy(tmp_path / "fault_policy.json")
 
     def _bad_clock() -> datetime:
         raise RuntimeError("secret internal crash")
 
-    server = build_server(open_session(str(ws), None), clock=_bad_clock)
+    server = build_server(open_session(str(ws), str(pol)), clock=_bad_clock)
 
     async def _run() -> None:
         async with Client(server) as client:
@@ -634,8 +653,9 @@ def test_unlisted_arguments_ignored_and_missing_required_argument_refused(tmp_pa
         clock_calls += 1
         return _AT_DECLARE
 
-    server_clean = build_server(open_session(str(ws_clean), None), clock=lambda: _AT_DECLARE)
-    server_extra = build_server(open_session(str(ws_extra), None), clock=_counting_clock)
+    pol = write_example_policy(tmp_path / "extra_policy.json")
+    server_clean = build_server(open_session(str(ws_clean), str(pol)), clock=lambda: _AT_DECLARE)
+    server_extra = build_server(open_session(str(ws_extra), str(pol)), clock=_counting_clock)
 
     async def _run() -> None:
         async with Client(server_extra) as client_extra, Client(server_clean) as client_clean:
@@ -694,15 +714,16 @@ def test_installed_command_over_stdio_and_main_error_handling(
 
     ws = tmp_path / "ws_stdio"
     _build_study(ws, fitted=False)
+    pol = write_example_policy(tmp_path / "stdio_policy.json")
     params = mcp.StdioServerParameters(
         command=sys.executable,
-        args=["-m", matches[0].module, "--workspace", str(ws)],
+        args=["-m", matches[0].module, "--workspace", str(ws), "--policy", str(pol)],
     )
 
     async def _run_stdio() -> None:
         async with Client(params) as client:
             listed = await client.list_tools()
-            assert [tool.name for tool in listed.tools] == list(TOOLS)
+            assert [tool.name for tool in listed.tools] == list(TOOLS) + list(EXTRA_TOOLS)
 
             refused = await client.call_tool(
                 "evaluate",
@@ -840,3 +861,357 @@ def test_importing_all_other_package_modules_never_imports_mcp() -> None:
         text=True,
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+def _example_candidate_doc(reg_dir: Path, *, sources: list[str] | None = None) -> dict[str, Any]:
+    return {
+        "schema_version": "honua.fire.candidates.v1",
+        "proposed_at": "2026-12-19",
+        "proposed_by": "agent:tester",
+        "candidates": [
+            {
+                "id": "gap-radiation",
+                "question": "Does radiation adjustment reduce afternoon fuel moisture error?",
+                "basis": "gap",
+                "grew_from": ["fuel-moisture/gaps/example-2017-not-opened"],
+                "sources": ["feds"] if sources is None else sources,
+                "truth": "FEDS satellite fire perimeters",
+                "prior_work": {
+                    "register_digest": register_digest(reg_dir),
+                    "register_version": 2,
+                    "parts": [
+                        {
+                            "part": "main effect",
+                            "verdict": "not_found",
+                            "entries": [],
+                            "note": "",
+                        }
+                    ],
+                    "search": {
+                        "searched_at": "2026-12-19",
+                        "queries": ["ten-hour fuel moisture radiation"],
+                        "searched_by": "agent:reader",
+                    },
+                },
+                "status": "survivor",
+                "rank": 1,
+                "referee": "agent:referee",
+                "note": "",
+            }
+        ],
+    }
+
+
+def test_mcp_propose_sources_match_cli_and_record_attempts(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R12: MCP propose and sources match CLI payloads, log candidates, and record attempts."""
+    reg_dir = Path(__file__).parent / "standard" / "register_example"
+    ws_mcp = tmp_path / "ws_mcp"
+    ws_cli = tmp_path / "ws_cli"
+    ws_mcp.mkdir()
+    ws_cli.mkdir()
+    pol_path = tmp_path / "pol_reg.json"
+    _write_json(
+        pol_path,
+        {
+            "licences_allowed": ["cc-by-4.0", "noaa-nodd"],
+            "network_hosts": [],
+            "spend_cap_usd": 0.0,
+            "register_dir": str(reg_dir.resolve()),
+        },
+    )
+    ok_doc = _example_candidate_doc(reg_dir)
+    flag_doc = _example_candidate_doc(reg_dir, sources=["missing_card"])
+    bad_doc = {**ok_doc, "candidates": []}
+    for ws in (ws_mcp, ws_cli):
+        _write_json(ws / "ok.json", ok_doc)
+        _write_json(ws / "flag.json", flag_doc)
+        _write_json(ws / "bad.json", bad_doc)
+
+    sess_mcp = open_session(str(ws_mcp), str(pol_path))
+    server = build_server(sess_mcp, clock=lambda: _AT_DECLARE)
+
+    cli_ok = cli_main(
+        ["--workspace", str(ws_cli), "--policy", str(pol_path), "propose", "ok.json"],
+        clock=lambda: _AT_DECLARE,
+    )
+    cli_ok_out = json.loads(capsys.readouterr().out)
+    assert cli_ok == 0
+
+    cli_flag = cli_main(
+        ["--workspace", str(ws_cli), "--policy", str(pol_path), "propose", "flag.json"],
+        clock=lambda: _AT_DECLARE,
+    )
+    cli_flag_out = json.loads(capsys.readouterr().out)
+    assert cli_flag == 3
+
+    cli_src = cli_main(
+        ["--workspace", str(ws_cli), "--policy", str(pol_path), "sources"],
+        clock=lambda: _AT_DECLARE,
+    )
+    cli_src_out = json.loads(capsys.readouterr().out)
+    assert cli_src == 0
+
+    async def _run() -> None:
+        async with Client(server) as client:
+            res_ok = await client.call_tool("propose", {"candidates": "ok.json"})
+            assert not res_ok.is_error and res_ok.structured_content == cli_ok_out
+
+            res_flag = await client.call_tool("propose", {"candidates": "flag.json"})
+            assert not res_flag.is_error and res_flag.structured_content == cli_flag_out
+
+            res_bad = await client.call_tool("propose", {"candidates": "bad.json"})
+            assert res_bad.is_error
+            err_doc = _parse_trailing_error(_result_text(res_bad))
+            assert err_doc["error"] == "ValidationError"
+
+            with pytest.raises(ToolError):
+                await server.call_tool("propose", {"candidates": "bad.json"})
+
+            res_src = await client.call_tool("sources", {})
+            assert not res_src.is_error and res_src.structured_content is not None
+            assert res_src.structured_content == cli_src_out
+            assert len(res_src.structured_content["sources"]) == 9
+            ids = [c["id"] for c in res_src.structured_content["sources"]]
+            assert ids == sorted(ids) and "feds" in ids and "gem15" in ids and "nifc_wfigs" in ids
+            cards_out = res_src.structured_content["sources"]
+            assert all(list(c.keys())[-1] == "allowed" for c in cards_out)
+            assert any(c["allowed"] is True for c in cards_out)
+            assert any(c["allowed"] is False for c in cards_out)
+
+    asyncio.run(_run())
+    assert not (ws_mcp / LEDGER_NAME).exists()
+    assert len(read_candidates(sess_mcp.workspace)) == 2
+    attempts = read_attempts(sess_mcp.workspace)
+    assert [(a.surface, a.step, a.result) for a in attempts] == [
+        ("mcp", "propose", "ok"),
+        ("mcp", "propose", "flagged"),
+        ("mcp", "propose", "refused"),
+        ("mcp", "propose", "refused"),
+        ("mcp", "sources", "ok"),
+    ]
+    assert attempts[1].findings == 1
+
+
+def test_mcp_studies_and_propose_with_studies_index(tmp_path: Path) -> None:
+    """R1: MCP studies and propose enforce studies_file digest, stale flag, and missing file."""
+    from honua_fire.candidates import STUDIES_SCHEMA, PastStudy, StudyIndex, studies_digest
+    from honua_fire.mcp import _run_propose
+
+    reg_dir = Path(__file__).parent / "standard" / "register_example"
+    idx = StudyIndex(
+        schema_version=STUDIES_SCHEMA,
+        studies=(
+            PastStudy(
+                id="past-study",
+                question="Earlier question?",
+                finished="2026-11-01",
+                outcome="Inconclusive.",
+            ),
+        ),
+    )
+    digest = studies_digest(idx)
+    studies_path = tmp_path / "studies.json"
+    _write_json(studies_path, idx.model_dump(mode="json"))
+
+    ws = tmp_path / "ws_studies"
+    ws.mkdir()
+    pol_none = tmp_path / "pol_none.json"
+    pol_ok = tmp_path / "pol_ok.json"
+    pol_miss = tmp_path / "pol_miss.json"
+    base_pol = {"licences_allowed": ["cc-by-4.0"], "network_hosts": [], "spend_cap_usd": 0.0,
+                "register_dir": str(reg_dir.resolve())}
+    _write_json(pol_none, base_pol)
+    _write_json(pol_ok, {**base_pol, "studies_file": str(studies_path)})
+    _write_json(pol_miss, {**base_pol, "studies_file": str(tmp_path / "missing.json")})
+
+    ok_doc = {**_example_candidate_doc(reg_dir), "studies_digest": digest}
+    stale_doc = {**_example_candidate_doc(reg_dir), "studies_digest": "0" * 64}
+    _write_json(ws / "ok.json", ok_doc)
+    _write_json(ws / "stale.json", stale_doc)
+
+    sess_none = open_session(str(ws), str(pol_none))
+    sess_ok = open_session(str(ws), str(pol_ok))
+    sess_miss = open_session(str(ws), str(pol_miss))
+
+    _, stale_outcome = _run_propose(sess_ok, "stale.json")
+    assert len(stale_outcome.findings) == 1
+    assert stale_outcome.findings[0].line == 1
+    assert stale_outcome.findings[0].text == "C-STUDIES:*"
+
+    async def _run() -> None:
+        async with Client(build_server(sess_none, clock=lambda: _AT_DECLARE)) as c_none:
+            res = await c_none.call_tool("studies", {})
+            assert not res.is_error
+            assert res.structured_content == {"step": "studies", "digest": None, "studies": []}
+        async with Client(build_server(sess_ok, clock=lambda: _AT_DECLARE)) as c_ok:
+            res_s = await c_ok.call_tool("studies", {})
+            assert not res_s.is_error
+            assert res_s.structured_content == {
+                "step": "studies",
+                "digest": digest,
+                "studies": [s.model_dump(mode="json") for s in idx.studies],
+            }
+            res_ok = await c_ok.call_tool("propose", {"candidates": "ok.json"})
+            assert not res_ok.is_error and res_ok.structured_content is not None
+            assert res_ok.structured_content["findings"] == []
+            res_stale = await c_ok.call_tool("propose", {"candidates": "stale.json"})
+            assert not res_stale.is_error and res_stale.structured_content is not None
+            assert res_stale.structured_content["findings"] == [
+                {"candidate": "*", "code": "C-STUDIES",
+                 "message": f"studies digest mismatch: {digest}"}
+            ]
+        async with Client(build_server(sess_miss, clock=lambda: _AT_DECLARE)) as c_miss:
+            res_m = await c_miss.call_tool("propose", {"candidates": "ok.json"})
+            assert res_m.is_error
+            assert _parse_trailing_error(_result_text(res_m))["error"] == "FileNotFoundError"
+
+    asyncio.run(_run())
+    assert len(read_candidates(sess_ok.workspace)) == 3
+    attempts = read_attempts(sess_ok.workspace)
+    assert [(a.surface, a.step, a.result) for a in attempts] == [
+        ("mcp", "studies", "ok"),
+        ("mcp", "studies", "ok"),
+        ("mcp", "propose", "ok"),
+        ("mcp", "propose", "flagged"),
+        ("mcp", "propose", "refused"),
+    ]
+    assert attempts[3].findings == 1
+
+
+def test_scenarios_accept_only_tools_not_extra_tools() -> None:
+    """R12: scenario steps accept only TOOLS and refuse EXTRA_TOOLS."""
+    for name in EXTRA_TOOLS:
+        with pytest.raises(ValueError, match="unknown tool"):
+            Step(tool=name, arguments={}, expect=Expect())
+
+
+def test_mcp_hindcast_two_contracts_blind_looks(tmp_path: Path) -> None:
+    """R7, R12: v39 hindcast evaluate without truth via MCP writes two look lines and no claim."""
+    from honua_fire.ledger import read_ledger
+
+    ws = tmp_path / "ws_hc_mcp"
+    ws.mkdir()
+    clusters = [f"fire:c{i:02d}" for i in range(7)]
+    unit_ids = [f"u:{i}_{j}" for i in range(7) for j in range(2)]
+    cluster_ids = [cid for cid in clusters for _ in range(2)]
+    vals = [float(10 + i + j) for i in range(7) for j in range(2)]
+    enrolment = make_enrolment(
+        {
+            "unit_id": unit_ids,
+            "cluster_id": cluster_ids,
+            "valid_at": [_VALID] * len(unit_ids),
+            "decide_by": [_ISSUED] * len(unit_ids),
+        }
+    )
+
+    def _contract(cid: str, decision: Decision) -> Contract:
+        return Contract(
+            schema_version="honua.fire.contract.v5",
+            prior_work=example_prior_work(),
+            contract_id=cid,
+            study_id="study_hc_mcp",
+            question=f"Hindcast question for {cid} on fuel moisture?",
+            unit=Entity(namespace="u", description="station hour"),
+            cluster=Entity(namespace="fire", description="wildfire episode"),
+            arms=Arms(candidate="cand", baseline="base"),
+            metric=MetricSpec(name=Metric.MAE, units="pct"),
+            decision=decision,
+            inference=Inference(alpha=0.05, family_size=2, min_clusters=7, null_shape=Shape.NORMAL),
+            timing=Timing(mode=TimingMode.HINDCAST),
+            split=Split(
+                kind=SplitKind.HOLDOUT,
+                scored_clusters_digest=cluster_digest(clusters),
+                enrolment_digest=enrolment.digest(),
+            ),
+            status=Status.CONFIRMATORY,
+        )
+
+    c_dir = _contract("c_dir", Decision(rule=Rule.DIRECTIONAL, minimum_meaningful_effect=0.2))
+    c_eq = _contract("c_eq", Decision(rule=Rule.EQUIVALENCE, equivalence_margin=1.5))
+    record = RunRecord(
+        schema_version="honua.fire.run.v2",
+        run_id="run_hc_mcp",
+        plan=RunPlan(
+            model_card=None,
+            model_inputs=(),
+            input_sources=("gfs",),
+            variables=(),
+            area=None,
+            lead_hours=(),
+            valid_from=_VALID,
+            valid_to=_VALID,
+        ),
+        started_at=_DATA_TO,
+        finished_at=_ISSUED,
+        code_version="0.1.0",
+        code_digest=_HEX_A,
+        weights_sha256=None,
+        weights_licence=None,
+        fitted=False,
+        label_version=None,
+        folds=(Fold(scored=tuple(clusters), fitted_on=(), labels_until=None),),
+        inputs=(
+            InputUse(
+                source="gfs",
+                data_from=_DATA_FROM,
+                data_to=_DATA_TO,
+                latest_offset_hours=-6.0,
+                digest=_HEX_B,
+            ),
+        ),
+        seed=7,
+        device="cpu",
+        synthetic=False,
+        cost=None,
+    )
+    preds = make_predictions(
+        {
+            "unit_id": unit_ids + unit_ids,
+            "cluster_id": cluster_ids + cluster_ids,
+            "arm": ["cand"] * len(unit_ids) + ["base"] * len(unit_ids),
+            "valid_at": [_VALID] * (2 * len(unit_ids)),
+            "prediction": [v + 0.1 for v in vals] + [v + 1.0 for v in vals],
+        },
+        units="pct",
+        synthetic=False,
+        run_id="run_hc_mcp",
+    )
+    _write_json(ws / "c_dir.json", c_dir.model_dump(mode="json"))
+    _write_json(ws / "c_eq.json", c_eq.model_dump(mode="json"))
+    _write_json(ws / "record.json", record.model_dump(mode="json"))
+    write_predictions(preds, ws / "predictions.parquet")
+    write_enrolment(enrolment, ws / "enrolment.parquet")
+
+    pol = write_example_policy(tmp_path / "policy.json")
+    sess = open_session(str(ws), str(pol))
+
+    async def _run() -> None:
+        async with Client(build_server(sess, clock=lambda: _AT_DECLARE)) as client:
+            for fname in ("c_dir.json", "c_eq.json"):
+                res_d = await client.call_tool("declare", {"contract": fname})
+                assert not res_d.is_error
+            for fname, contract in (("c_dir.json", c_dir), ("c_eq.json", c_eq)):
+                res = await client.call_tool(
+                    "evaluate",
+                    {
+                        "contract": fname,
+                        "record": "record.json",
+                        "predictions": "predictions.parquet",
+                        "enrolment": "enrolment.parquet",
+                    },
+                )
+                assert not res.is_error and res.structured_content is not None
+                body = res.structured_content
+                assert body["contract_digest"] == contract.digest()
+                assert body["claim"] is None
+                assert body["in_ledger"] is True
+                assert all(chk["status"] != "FAIL" for chk in body["checks"])
+
+    asyncio.run(_run())
+    entries = read_ledger(ws / LEDGER_NAME)
+    looks = [e for e in entries if e.kind == "look"]
+    assert len(looks) == 2
+    assert all(e.payload["truth_digest"] is None for e in looks)
+    assert [e for e in entries if e.kind == "result"] == []

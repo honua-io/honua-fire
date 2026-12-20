@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import copy
 import json
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
 
+from honua_fire.cli import main as cli_main
 from honua_fire.modelcards import (
     CardInput,
     CardOutput,
@@ -379,12 +380,87 @@ def test_load_cards_folder_rules_order_and_read_only(tmp_path: Path) -> None:
 
 
 def test_shipped_cards_load_with_exact_standard_ids() -> None:
-    """R2: shipped source and model cards load read-only with the nine standard ids."""
+    """R2: shipped source and model cards load read-only with the twelve standard ids."""
     sources = load_source_cards()
     models = load_model_cards()
-    assert tuple(sources.keys()) == ("era5", "gefs", "gfs", "gridmet", "hrrr", "iem_hads")
+    assert tuple(sources.keys()) == (
+        "era5",
+        "feds",
+        "gefs",
+        "gem15",
+        "gfs",
+        "gridmet",
+        "hrrr",
+        "iem_hads",
+        "nifc_wfigs",
+    )
     assert tuple(models.keys()) == ("aifs_single_1_1", "corrdiff_us_gefs_hrrr", "fourcastnet3")
     with pytest.raises(TypeError):
         sources["x"] = sources["era5"]  # type: ignore[index]
     with pytest.raises(TypeError):
         models["x"] = models["fourcastnet3"]  # type: ignore[index]
+
+
+_CONTENT_TOPICS = ("coverage", "grid", "cadence", "variables", "members", "attributes")
+
+
+@pytest.mark.parametrize("topic", _CONTENT_TOPICS)
+def test_source_card_accepts_each_content_topic_citation(topic: str) -> None:
+    """R3: SourceCard accepts a citation naming each of the six content topics."""
+    data = _base_source_dict()
+    data["citations"].append(_cite(topic))
+    card = SourceCard.model_validate_json(json.dumps(data))
+    assert topic in {c.field for c in card.citations}
+
+
+def test_source_card_content_topics_keep_unknown_and_licence_refusals() -> None:
+    """R3: SourceCard still refuses unknown citation fields and requires licence."""
+    data_unknown = _base_source_dict()
+    data_unknown["citations"].append(_cite("coverage"))
+    data_unknown["citations"].append(_cite("unknown_topic"))
+    with pytest.raises(ValueError):
+        SourceCard.model_validate_json(json.dumps(data_unknown))
+
+    data_no_licence = _base_source_dict()
+    data_no_licence["citations"] = [_cite("delay_hours"), *(_cite(t) for t in _CONTENT_TOPICS)]
+    with pytest.raises(ValueError):
+        SourceCard.model_validate_json(json.dumps(data_no_licence))
+
+
+@pytest.mark.parametrize("topic", _CONTENT_TOPICS)
+def test_model_card_still_refuses_content_topic_citation(topic: str) -> None:
+    """R3: ModelCard refuses a citation naming any source content topic."""
+    data = _base_model_dict()
+    data["citations"].append(_cite(topic))
+    with pytest.raises(ValueError):
+        ModelCard.model_validate_json(json.dumps(data))
+
+
+def test_packaged_source_cards_and_cli_sources_include_content_citations(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R3: packaged source cards load and CLI sources lists nine cards with content citations."""
+    cards = load_source_cards()
+    assert len(cards) == 9
+    content_set = set(_CONTENT_TOPICS)
+    all_seen: set[str] = set()
+    for card in cards.values():
+        card_topics = {c.field for c in card.citations} & content_set
+        assert card_topics
+        all_seen |= card_topics
+    assert all_seen == content_set
+
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    now = datetime(2026, 12, 19, 12, 0, tzinfo=UTC)
+    code = cli_main(["--workspace", str(ws_dir), "sources"], clock=lambda: now)
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["step"] == "sources"
+    assert len(payload["sources"]) == 9
+    by_id = {item["id"]: item for item in payload["sources"]}
+    assert sorted(by_id) == sorted(cards)
+    for card_id, card in cards.items():
+        expected = [c.model_dump(mode="json") for c in card.citations]
+        assert by_id[card_id]["citations"] == expected
+        assert {c["field"] for c in by_id[card_id]["citations"]} & content_set

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from honua_fire.asof import check_asof
 from honua_fire.bundle import (
@@ -19,7 +19,7 @@ from honua_fire.bundle import (
     write_bundle,
 )
 from honua_fire.claims import CheckResult, CheckStatus, Claim
-from honua_fire.contract import Contract, load_contract
+from honua_fire.contract import Contract, TimingMode, load_contract
 from honua_fire.design import check_design
 from honua_fire.enrolment import Enrolment, check_population, check_unit_times, read_enrolment
 from honua_fire.fit import check_fit as fit_check_fit
@@ -34,7 +34,7 @@ from honua_fire.ledger import (
 )
 from honua_fire.ledger import declare as ledger_declare
 from honua_fire.modelcards import load_model_cards
-from honua_fire.policy import Policy
+from honua_fire.policy import Policy, check_spend
 from honua_fire.predictions import (
     PredictionSet,
     TruthSet,
@@ -42,6 +42,7 @@ from honua_fire.predictions import (
     read_truth,
     write_truth,
 )
+from honua_fire.priorwork import check_prior_work
 from honua_fire.report import Finding, bundle_claim, check_numbers, render_report
 from honua_fire.run import RunRecord, load_run_plan, load_run_record
 from honua_fire.sources import check_inputs_present, load_source_cards
@@ -94,6 +95,7 @@ class Outcome(BaseModel):
     written: tuple[str, ...] = ()
     findings: tuple[Finding, ...] = ()
     in_ledger: bool | None = None
+    bundle_levels: dict[str, str | None] = Field(default_factory=dict)
 
 
 def _req_session(session: object) -> Session:
@@ -128,6 +130,13 @@ def _resolve_reruns(
 
 def _rel(session: Session, path: Path) -> str:
     return path.relative_to(session.workspace.root).as_posix()
+
+
+def _check_not_protected(session: Session, resolved: Path) -> None:
+    root = session.workspace.root
+    protected = (session.workspace.ledger_path, root / "attempts.jsonl", root / "candidates.jsonl")
+    if resolved in protected:
+        raise StepError("cannot overwrite the workspace ledger, attempts, or candidates log")
 
 
 def _check_new_target(session: Session, raw: str, resolved: Path, label: str) -> None:
@@ -237,6 +246,13 @@ def declare(session: Session, contract: str, *, at: datetime) -> Outcome:
     sess = _req_session(session)
     contract_path = _resolve_place(sess, contract, "contract")
     contract_obj = load_contract(contract_path)
+    if contract_obj.prior_work is not None:
+        if sess.policy.register_dir is None:
+            raise StepError("contract has prior_work but policy sets no register_dir")
+        findings = check_prior_work(contract_obj.prior_work, Path(sess.policy.register_dir))
+        if findings:
+            detail = "; ".join(f"{item.code}: {item.message}" for item in findings)
+            raise StepError(f"prior work check refused declaration: {detail}")
     ledger_declare(sess.workspace, contract_obj, at=at)
     return Outcome(step="declare", contract_digest=contract_obj.digest())
 
@@ -270,6 +286,7 @@ def check_run(
     contract_obj, record_obj, preds_obj, enrolment_obj, _, _ = _read_run_inputs(
         contract_path, record_path, preds_path, enrolment_path, None, ()
     )
+    check_spend(record_obj.cost, sess.policy)
     checks = _run_checks_without_canary(sess, contract_obj, record_obj, preds_obj, enrolment_obj)
     return Outcome(step="check_run", contract_digest=contract_obj.digest(), checks=checks)
 
@@ -280,6 +297,7 @@ def canary(session: Session, record: str, truth: str, out: str) -> Outcome:
     record_path = _resolve_place(sess, record, "record")
     truth_path = _resolve_place(sess, truth, "truth")
     out_path = _resolve_place(sess, out, "out")
+    _check_not_protected(sess, out_path)
     _check_new_target(sess, out, out_path, "out")
     record_obj = load_run_record(record_path)
     truth_obj = read_truth(truth_path)
@@ -319,11 +337,20 @@ def evaluate(
     contract_obj, record_obj, preds_obj, enrolment_obj, truth_obj, rerun_objs = _read_run_inputs(
         contract_path, record_path, preds_path, enrolment_path, truth_path, rerun_paths
     )
+    check_spend(record_obj.cost, sess.policy)
     checks = _all_run_checks(
         sess, contract_obj, record_obj, preds_obj, enrolment_obj, truth_obj, rerun_objs
     )
     ev = evidence_of(preds_obj, truth_obj, record_obj, rerun_objs, sess.policy.licences_allowed)
     look = record_look(sess.workspace, contract_obj, ev, at=at)
+    if truth_obj is None and contract_obj.timing.mode == TimingMode.HINDCAST:
+        return Outcome(
+            step="evaluate",
+            contract_digest=contract_obj.digest(),
+            checks=checks,
+            claim=None,
+            in_ledger=True,
+        )
     entries = read_ledger(sess.workspace.ledger_path)
     _, claim = build_evidence(contract_obj, preds_obj, truth_obj, checks, entries, look)
     record_result(sess.workspace, claim, look, at=at)
@@ -362,6 +389,7 @@ def bundle(
     contract_obj, record_obj, preds_obj, enrolment_obj, truth_obj, rerun_objs = _read_run_inputs(
         contract_path, record_path, preds_path, enrolment_path, truth_path, rerun_paths
     )
+    check_spend(record_obj.cost, sess.policy)
     checks = _all_run_checks(
         sess, contract_obj, record_obj, preds_obj, enrolment_obj, truth_obj, rerun_objs
     )
@@ -423,6 +451,7 @@ def report(session: Session, bundle: str, out: str) -> Outcome:
     sess = _req_session(session)
     bundle_path = _resolve_place(sess, bundle, "bundle")
     out_path = _resolve_place(sess, out, "out")
+    _check_not_protected(sess, out_path)
     if out_path.suffix != ".md":
         raise StepError(f"report output path must end in .md: {out!r}")
     _check_new_target(sess, out, out_path, "out")
@@ -451,6 +480,11 @@ def check_report(session: Session, text: str, bundles: Sequence[str]) -> Outcome
         raise StepError("bundles must be a list or tuple of relative path texts")
     bundle_paths = tuple(_resolve_place(sess, item, "bundle") for item in bundles)
     content = text_path.read_text(encoding="utf-8")
-    claims = tuple(_read_bundle_claim(bp)[1] for bp in bundle_paths)
+    loaded = tuple(_read_bundle_claim(bp) for bp in bundle_paths)
+    claims = tuple(claim for _, claim in loaded)
+    bundle_levels = {
+        raw: (None if rcpt.level is None else rcpt.level.value)
+        for raw, (rcpt, _) in zip(bundles, loaded, strict=True)
+    }
     findings = check_numbers(content, claims)
-    return Outcome(step="check_report", findings=findings)
+    return Outcome(step="check_report", findings=findings, bundle_levels=bundle_levels)

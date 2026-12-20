@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from prior_helper import example_policy, example_prior_work, write_example_policy
 
 from honua_fire import steps
 from honua_fire.cli import build_parser, main, open_session
@@ -112,7 +113,8 @@ def _build_study(
         }
     )
     contract = Contract(
-        schema_version="honua.fire.contract.v4",
+        schema_version="honua.fire.contract.v5",
+        prior_work=example_prior_work(),
         contract_id="c_cli",
         study_id="study_cli",
         question="Does cand reduce MAE compared with base on fuel moisture?",
@@ -290,6 +292,10 @@ def test_parser_exposes_exact_commands_and_options() -> None:
         "questions": {"-h", "--help"},
         "anchor": {"-h", "--help"},
         "check-anchor": {"-h", "--help"},
+        "telemetry": {"-h", "--help"},
+        "propose": {"-h", "--help"},
+        "sources": {"-h", "--help"},
+        "studies": {"-h", "--help"},
     }
     expected_positionals = {
         "declare": ["contract"],
@@ -305,6 +311,10 @@ def test_parser_exposes_exact_commands_and_options() -> None:
         "questions": ["out"],
         "anchor": ["out"],
         "check-anchor": ["statement"],
+        "telemetry": [],
+        "propose": ["candidates"],
+        "sources": [],
+        "studies": [],
     }
     assert set(choices) == set(expected_options)
     for name, sub in choices.items():
@@ -322,8 +332,9 @@ def test_all_nine_commands_match_steps_py_and_clock_timestamps(
     ws_direct = tmp_path / "ws_direct"
     study_cli = _build_study(ws_cli, fitted=True)
     study_direct = _build_study(ws_direct, fitted=True)
-    sess = steps.Session(workspace=open_workspace(ws_direct), policy=default_policy())
-    w_flag = ["--workspace", str(ws_cli)]
+    pol = write_example_policy(tmp_path / "policy.json")
+    sess = steps.Session(workspace=open_workspace(ws_direct), policy=example_policy())
+    w_flag = ["--workspace", str(ws_cli), "--policy", str(pol)]
 
     # 1. declare
     code, out, err = _run_cli(
@@ -471,9 +482,15 @@ def test_full_cli_only_chain_without_direct_steps_calls(
     """R12: full study chain declare through check-report runs via CLI with default workspace."""
     ws = tmp_path / "chain_ws"
     _build_study(ws, fitted=False)
+    pol = write_example_policy(tmp_path / "chain_policy.json")
     monkeypatch.chdir(ws)
 
-    assert _run_cli(capsys, ["declare", "contract.json"], clock=lambda: _AT_DECLARE)[0] == 0
+    assert (
+        _run_cli(
+            capsys, ["--policy", str(pol), "declare", "contract.json"], clock=lambda: _AT_DECLARE
+        )[0]
+        == 0
+    )
     assert _run_cli(capsys, ["check-fit", "contract.json", "plan.json"])[0] == 0
     assert (
         _run_cli(
@@ -538,7 +555,8 @@ def test_exit_code_3_for_failed_check_bad_bundle_and_unbacked_report_number(
     """R12: exit code 3 on failed check, bundle with problem, or report with unbacked number."""
     ws = tmp_path / "ws_exit3"
     _build_study(ws, fitted=False, plan_model_card="corrdiff_us_gefs_hrrr")
-    w = ["--workspace", str(ws)]
+    pol = write_example_policy(tmp_path / "fail_policy.json")
+    w = ["--workspace", str(ws), "--policy", str(pol)]
 
     # Failed check in check-fit (nvidia-ai-foundation-models-community not in DEFAULT_LICENCES)
     code, out, err = _run_cli(capsys, [*w, "check-fit", "contract.json", "plan.json"])
@@ -610,7 +628,8 @@ def test_inconclusive_inferior_and_insufficient_evidence_return_zero(
     for tag, cand_off, offsets, bar, fitted, expected_verdict in cases:
         ws = tmp_path / f"ws_{tag}"
         _build_study(ws, fitted=fitted, cand_offset=cand_off, base_offsets=offsets, bar=bar)
-        w = ["--workspace", str(ws)]
+        pol = write_example_policy(tmp_path / f"pol_{tag}.json")
+        w = ["--workspace", str(ws), "--policy", str(pol)]
         assert _run_cli(capsys, [*w, "declare", "contract.json"], clock=lambda: _AT_DECLARE)[0] == 0
         # For fitted=True with no reruns, split.label_canary is NOT_RUN -> INSUFFICIENT_EVIDENCE
         code, out, err = _run_cli(
@@ -678,7 +697,8 @@ def test_refusals_return_1_write_stderr_json_and_leave_workspace_unchanged(
         assert set(doc) == {"error", "message"}, label
         assert doc["error"] == expected_error, (label, doc)
         assert doc["message"], label
-        assert _snapshot_tree(ws) == before, label
+        after = {k: v for k, v in _snapshot_tree(ws).items() if k != "attempts.jsonl"}
+        assert after == {k: v for k, v in before.items() if k != "attempts.jsonl"}, label
 
 
 @pytest.mark.parametrize(
@@ -729,7 +749,8 @@ def test_rerun_order_and_without_truth_flag(
 
     ws = tmp_path / "ws_no_truth"
     _build_study(ws, fitted=False)
-    w = ["--workspace", str(ws)]
+    pol = write_example_policy(tmp_path / "no_truth_policy.json")
+    w = ["--workspace", str(ws), "--policy", str(pol)]
     assert _run_cli(capsys, [*w, "declare", "contract.json"], clock=lambda: _AT_DECLARE)[0] == 0
     assert (
         _run_cli(
@@ -888,12 +909,16 @@ def test_unexpected_non_value_or_os_error_is_not_caught(tmp_path: Path) -> None:
     """R12: unexpected exceptions that are neither ValueError nor OSError propagate uncaught."""
     ws = tmp_path / "ws_fault"
     _build_study(ws, fitted=False)
+    pol = write_example_policy(tmp_path / "fault_policy.json")
 
     def _bad_clock() -> datetime:
         raise RuntimeError("clock fault")
 
     with pytest.raises(RuntimeError, match="clock fault"):
-        main(["--workspace", str(ws), "declare", "contract.json"], clock=_bad_clock)
+        main(
+            ["--workspace", str(ws), "--policy", str(pol), "declare", "contract.json"],
+            clock=_bad_clock,
+        )
 
 
 def test_open_session_accepts_outside_policy_and_outside_symlink_and_refuses_bad_args(
@@ -1002,8 +1027,11 @@ def test_cli_questions_anchor_and_check_anchor_commands(
     }
 
     # Declare, anchor, then evaluate so ledger grows after the anchor
+    pol = write_example_policy(tmp_path / "audit_policy.json")
     code, _, err = _run_cli(
-        capsys, [*w_flag, "declare", "contract.json"], clock=lambda: _AT_DECLARE
+        capsys,
+        [*w_flag, "--policy", str(pol), "declare", "contract.json"],
+        clock=lambda: _AT_DECLARE,
     )
     assert code == 0 and err == ""
     ledger_before_anchor = (ws / LEDGER_NAME).read_bytes()
@@ -1079,29 +1107,45 @@ def test_cli_questions_anchor_and_check_anchor_commands(
 def test_cli_questions_and_anchor_replace_existing_and_refuse_ledger(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """R1, R7: OUT of questions and anchor replaces existing files and refuses the ledger."""
+    """R1, R7: questions refuses existing OUT; anchor replaces only valid anchor statements."""
     from honua_fire.audit import anchor_statement, render_register
     from honua_fire.contract import sha256_hex
     from honua_fire.ledger import read_ledger
 
     ws = tmp_path / "ws_audit_out"
     _build_study(ws, fitted=False)
+    pol = write_example_policy(tmp_path / "audit_out_policy.json")
     w_flag = ["--workspace", str(ws)]
     assert (
-        _run_cli(capsys, [*w_flag, "declare", "contract.json"], clock=lambda: _AT_DECLARE)[0] == 0
+        _run_cli(
+            capsys,
+            [*w_flag, "--policy", str(pol), "declare", "contract.json"],
+            clock=lambda: _AT_DECLARE,
+        )[0]
+        == 0
     )
     ledger_bytes = (ws / LEDGER_NAME).read_bytes()
     entries = read_ledger(ws / LEDGER_NAME)
 
-    # OUT of questions replaces an existing file and prints no written key
-    (ws / "register.md").write_text("stale register\n", encoding="utf-8")
+    # OUT of questions creates new file, then refuses an existing file
     code, out, err = _run_cli(capsys, [*w_flag, "questions", "register.md"])
     assert code == 0 and err == ""
     assert set(json.loads(out)) == {"step", "questions"}
     assert (ws / "register.md").read_text(encoding="utf-8") == render_register(entries)
+    (ws / "register.md").write_text("stale register\n", encoding="utf-8")
+    code, out, err = _run_cli(capsys, [*w_flag, "questions", "register.md"])
+    assert code == 1 and out == ""
+    assert json.loads(err)["error"] == "ValueError"
+    assert (ws / "register.md").read_text(encoding="utf-8") == "stale register\n"
 
-    # OUT of anchor replaces an existing file
-    (ws / "anchor_latest.json").write_bytes(b"stale anchor\n")
+    # OUT of anchor refuses a non-anchor file, creates a new one, and replaces a valid anchor
+    (ws / "not_anchor.json").write_bytes(b"stale anchor\n")
+    code, out, err = _run_cli(capsys, [*w_flag, "anchor", "not_anchor.json"])
+    assert code == 1 and out == ""
+    assert json.loads(err)["error"] == "ValueError"
+    assert (ws / "not_anchor.json").read_bytes() == b"stale anchor\n"
+
+    (ws / "anchor_latest.json").write_bytes(anchor_statement(()))
     code, out, err = _run_cli(capsys, [*w_flag, "anchor", "anchor_latest.json"])
     assert code == 0 and err == ""
     latest_stmt = (ws / "anchor_latest.json").read_bytes()
@@ -1128,3 +1172,265 @@ def test_cli_questions_and_anchor_replace_existing_and_refuse_ledger(
         err_doc = json.loads(err)
         assert err_doc["error"] == expected_err, (argv, err_doc)
     assert (ws / LEDGER_NAME).read_bytes() == ledger_bytes
+
+
+def test_cli_bundle_out_help_text() -> None:
+    """R12: bundle --out help text states FILE ending in .firebundle."""
+    parser = build_parser()
+    sub_action = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    bundle_parser = sub_action.choices["bundle"]
+    out_action = next(a for a in bundle_parser._actions if "--out" in a.option_strings)
+    assert out_action.help == "FILE ending in .firebundle"
+
+
+def test_open_session_refuses_register_dir_and_studies_file_inside_workspace(
+    tmp_path: Path,
+) -> None:
+    """R11: open_session raises PolicyError for register_dir or studies_file inside workspace."""
+    from honua_fire.policy import PolicyError
+
+    ws = tmp_path / "ws_pol_paths"
+    ws.mkdir()
+    reg_in = ws / "register"
+    reg_in.mkdir()
+    studies_in = ws / "studies.json"
+    studies_in.write_text("{}", encoding="utf-8")
+
+    for label, field_val in (
+        ("reg_root", {"register_dir": str(ws.resolve())}),
+        ("reg_in", {"register_dir": str(reg_in.resolve())}),
+        ("studies_in", {"studies_file": str(studies_in.resolve())}),
+    ):
+        pol_file = tmp_path / f"{label}.json"
+        _write_json(
+            pol_file,
+            {"licences_allowed": [], "network_hosts": [], "spend_cap_usd": 0.0, **field_val},
+        )
+        with pytest.raises(PolicyError):
+            open_session(str(ws), str(pol_file))
+
+
+def test_cli_deeply_nested_json_returns_clean_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R1: CLI declare handles 100,000 opening brackets without a traceback."""
+    ws = tmp_path / "ws_deep"
+    ws.mkdir()
+    deep = "[" * 100_000 + "]" * 100_000
+    (ws / "contract.json").write_text(deep, encoding="utf-8")
+    code, out, err = _run_cli(capsys, ["--workspace", str(ws), "declare", "contract.json"])
+    assert code == 1 and out == ""
+    assert json.loads(err)["error"] == "ValueError"
+    assert "Traceback" not in err
+
+
+def _build_hindcast_pair(ws_dir: Path) -> tuple[Contract, Contract]:
+    """Write a two-contract hindcast study (same study_id, family_size=2) into ws_dir."""
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    clusters = [f"fire:c{i:02d}" for i in range(7)]
+    unit_ids: list[str] = []
+    cluster_ids: list[str] = []
+    truth_vals: list[float] = []
+    cand_preds: list[float] = []
+    base_preds: list[float] = []
+    for i, cid in enumerate(clusters):
+        for j in range(2):
+            unit_ids.append(f"u:{i}_{j}")
+            cluster_ids.append(cid)
+            t_val = float(10 + i + j)
+            truth_vals.append(t_val)
+            cand_preds.append(t_val + 0.1)
+            base_preds.append(t_val + 1.0 + 0.05 * i)
+
+    enrolment = make_enrolment(
+        {
+            "unit_id": unit_ids,
+            "cluster_id": cluster_ids,
+            "valid_at": [_VALID] * len(unit_ids),
+            "decide_by": [_ISSUED] * len(unit_ids),
+        }
+    )
+
+    def _contract(cid: str, decision: Decision) -> Contract:
+        return Contract(
+            schema_version="honua.fire.contract.v5",
+            prior_work=example_prior_work(),
+            contract_id=cid,
+            study_id="study_hindcast_pair",
+            question=f"Hindcast question for {cid} on fuel moisture?",
+            unit=Entity(namespace="u", description="station hour"),
+            cluster=Entity(namespace="fire", description="wildfire episode"),
+            arms=Arms(candidate="cand", baseline="base"),
+            metric=MetricSpec(name=Metric.MAE, units="pct"),
+            decision=decision,
+            inference=Inference(alpha=0.05, family_size=2, min_clusters=7, null_shape=Shape.NORMAL),
+            timing=Timing(mode=TimingMode.HINDCAST),
+            split=Split(
+                kind=SplitKind.HOLDOUT,
+                scored_clusters_digest=cluster_digest(clusters),
+                enrolment_digest=enrolment.digest(),
+            ),
+            status=Status.CONFIRMATORY,
+        )
+
+    c_dir = _contract("c_dir", Decision(rule=Rule.DIRECTIONAL, minimum_meaningful_effect=0.2))
+    c_eq = _contract("c_eq", Decision(rule=Rule.EQUIVALENCE, equivalence_margin=1.5))
+    record = RunRecord(
+        schema_version="honua.fire.run.v2",
+        run_id="run_hc",
+        plan=RunPlan(
+            model_card=None,
+            model_inputs=(),
+            input_sources=("gfs",),
+            variables=(),
+            area=None,
+            lead_hours=(),
+            valid_from=_VALID,
+            valid_to=_VALID,
+        ),
+        started_at=_DATA_TO,
+        finished_at=_ISSUED,
+        code_version="0.1.0",
+        code_digest=_HEX_A,
+        weights_sha256=None,
+        weights_licence=None,
+        fitted=False,
+        label_version=None,
+        folds=(Fold(scored=tuple(clusters), fitted_on=(), labels_until=None),),
+        inputs=(
+            InputUse(
+                source="gfs",
+                data_from=_DATA_FROM,
+                data_to=_DATA_TO,
+                latest_offset_hours=-6.0,
+                digest=_HEX_B,
+            ),
+        ),
+        seed=7,
+        device="cpu",
+        synthetic=False,
+        cost=None,
+    )
+    preds = make_predictions(
+        {
+            "unit_id": unit_ids + unit_ids,
+            "cluster_id": cluster_ids + cluster_ids,
+            "arm": ["cand"] * len(unit_ids) + ["base"] * len(unit_ids),
+            "valid_at": [_VALID] * (2 * len(unit_ids)),
+            "prediction": cand_preds + base_preds,
+        },
+        units="pct",
+        synthetic=False,
+        run_id="run_hc",
+    )
+    truth = make_truth(
+        {"unit_id": unit_ids, "cluster_id": cluster_ids, "truth": truth_vals},
+        units="pct",
+        synthetic=False,
+        label_version="lbl_v1",
+    )
+    _write_json(ws_dir / "c_dir.json", c_dir.model_dump(mode="json"))
+    _write_json(ws_dir / "c_eq.json", c_eq.model_dump(mode="json"))
+    _write_json(ws_dir / "record.json", record.model_dump(mode="json"))
+    write_predictions(preds, ws_dir / "predictions.parquet")
+    write_truth(truth, ws_dir / "truth.parquet")
+    write_enrolment(enrolment, ws_dir / "enrolment.parquet")
+    return c_dir, c_eq
+
+
+def test_cli_hindcast_two_contracts_blind_then_truth_bundle_replay(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R1, R5, R7, R12: v39 hindcast blind looks before truth, then verdicts and L2 replay."""
+    from honua_fire.ledger import read_ledger
+
+    ws = tmp_path / "ws_hc"
+    pol = write_example_policy(tmp_path / "policy.json")
+    c_dir, c_eq = _build_hindcast_pair(ws)
+    base = ["--workspace", str(ws), "--policy", str(pol)]
+
+    for fname in ("c_dir.json", "c_eq.json"):
+        code, _out, err = _run_cli(capsys, [*base, "declare", fname])
+        assert code == 0 and err == ""
+
+    for fname, contract in (("c_dir.json", c_dir), ("c_eq.json", c_eq)):
+        code, out, err = _run_cli(
+            capsys,
+            [*base, "evaluate", fname, "record.json", "predictions.parquet",
+             "--enrolment", "enrolment.parquet"],
+        )
+        assert code == 0 and err == ""
+        body = json.loads(out)
+        assert body["contract_digest"] == contract.digest()
+        assert body["claim"] is None
+        assert body["in_ledger"] is True
+        assert all(chk["status"] != "FAIL" for chk in body["checks"])
+
+    entries_after_blind = read_ledger(ws / LEDGER_NAME)
+    blind_looks = [e for e in entries_after_blind if e.kind == "look"]
+    assert len(blind_looks) == 2
+    assert all(e.payload["truth_digest"] is None for e in blind_looks)
+    assert [e for e in entries_after_blind if e.kind == "result"] == []
+
+    for fname, expected_verdict in (
+        ("c_dir.json", "SUPERIOR"),
+        ("c_eq.json", "PRACTICALLY_EQUIVALENT"),
+    ):
+        code, out, err = _run_cli(
+            capsys,
+            [*base, "evaluate", fname, "record.json", "predictions.parquet",
+             "--enrolment", "enrolment.parquet", "--truth", "truth.parquet"],
+        )
+        assert code == 0 and err == ""
+        claim = json.loads(out)["claim"]
+        assert claim["verdict"] == expected_verdict
+        assert "CONFIRMATORY" in claim["stamps"]
+        assert "EXPLORATORY" not in claim["stamps"]
+        assert not any("seen before" in reason for reason in claim["reasons"])
+
+    full_ledger_bytes = (ws / LEDGER_NAME).read_bytes()
+    for fname, bname in (("c_dir.json", "c_dir.firebundle"), ("c_eq.json", "c_eq.firebundle")):
+        code, _out, err = _run_cli(
+            capsys,
+            [*base, "bundle", fname, "record.json", "predictions.parquet",
+             "--enrolment", "enrolment.parquet", "--truth", "truth.parquet", "--out", bname],
+        )
+        assert code == 0 and err == ""
+        with zipfile.ZipFile(ws / bname, "r") as zf:
+            assert zf.read("ledger_excerpt.jsonl") == full_ledger_bytes
+        code, out, err = _run_cli(capsys, [*base, "replay", bname])
+        assert code == 0 and err == ""
+        rep = json.loads(out)
+        assert rep["receipt"]["level"] == "L2_RECOMPUTED"
+        assert rep["in_ledger"] is True
+
+
+def test_cli_hindcast_blind_evaluate_exits_3_on_failed_check(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R12: hindcast evaluate with no truth records the look and exits 3 on a FAIL check."""
+    from honua_fire.ledger import read_ledger
+
+    ws = tmp_path / "ws_hc_fail"
+    pol = tmp_path / "policy_fail.json"
+    fail_policy = example_policy().model_copy(update={"licences_allowed": ()})
+    _write_json(pol, fail_policy.model_dump(mode="json"))
+    c_dir, _ = _build_hindcast_pair(ws)
+    base = ["--workspace", str(ws), "--policy", str(pol)]
+
+    code, _out, err = _run_cli(capsys, [*base, "declare", "c_dir.json"])
+    assert code == 0 and err == ""
+    code, out, err = _run_cli(
+        capsys,
+        [*base, "evaluate", "c_dir.json", "record.json", "predictions.parquet",
+         "--enrolment", "enrolment.parquet"],
+    )
+    assert code == 3 and err == ""
+    body = json.loads(out)
+    assert body["contract_digest"] == c_dir.digest()
+    assert body["claim"] is None
+    assert body["in_ledger"] is True
+    assert any(chk["check"] == "fit.licence" and chk["status"] == "FAIL" for chk in body["checks"])
+    entries = read_ledger(ws / LEDGER_NAME)
+    assert [e.kind for e in entries] == ["declare", "look"]
+    assert entries[1].payload["truth_digest"] is None

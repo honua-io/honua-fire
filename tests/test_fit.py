@@ -7,6 +7,7 @@ from datetime import UTC, date, datetime
 from typing import Any
 
 import pytest
+from prior_helper import example_prior_work
 
 from honua_fire.claims import CheckStatus, Stamp
 from honua_fire.contract import (
@@ -36,6 +37,7 @@ from honua_fire.modelcards import (
     Weights,
     load_model_cards,
 )
+from honua_fire.policy import Policy, default_policy
 from honua_fire.predictions import PredictionSet, make_predictions
 from honua_fire.run import RUN_SCHEMA, Area, Fold, InputUse, RunPlan, RunRecord
 from honua_fire.sources import Citation, SourceCard, load_source_cards
@@ -51,6 +53,7 @@ DEFAULT_EVAL = Period(start=date(2023, 1, 1), end=date(2023, 6, 30))
 def _contract(*, in_sample_ok: bool = False) -> Contract:
     return Contract(
         schema_version=SCHEMA_VERSION,
+        prior_work=example_prior_work(),
         contract_id="ctr-fit",
         study_id="study-fit",
         question="Does candidate reduce error?",
@@ -587,3 +590,104 @@ def test_aifs_single_1_1_training_years_and_lead_range() -> None:
     assert m_lead.status == CheckStatus.FAIL
     assert "246" in m_lead.reason
     assert l_lead.status == CheckStatus.PASS
+
+
+def test_aifs_single_1_1_weights_hash_in_check_fit_record() -> None:
+    """R2: check_fit_record passes fit.model for AIFS card hash and fails for another hash."""
+    ctr = _contract()
+    cards = load_model_cards()
+    sources = load_source_cards()
+    allowed = ("cc-by-4.0",)
+    card_sha = cards["aifs_single_1_1"].weights.sha256
+    assert card_sha == "6acedcd2baee0e4a9ac6e8a9193b594247305801a26932aca5a3dee49ac3da8c"
+
+    plan = _plan(
+        model_card="aifs_single_1_1",
+        model_inputs=["era5"],
+        input_sources=["era5"],
+        variables=["t2m", "d2m", "tp06"],
+        area={"west": -125.0, "south": 32.0, "east": -114.0, "north": 42.0},
+        lead_hours=[6, 24, 240],
+        valid_from="2023-08-01T00:00:00Z",
+        valid_to="2023-08-10T00:00:00Z",
+    )
+    preds = _preds(
+        datetime(2023, 8, 2, 0, 0, tzinfo=UTC),
+        datetime(2023, 8, 1, 0, 0, tzinfo=UTC),
+    )
+
+    rec_match = _record(plan, weights_sha256=card_sha, weights_licence="cc-by-4.0")
+    m_match, l_match = check_fit_record(ctr, rec_match, preds, cards, sources, allowed)
+    assert m_match.check == "fit.model"
+    assert m_match.status == CheckStatus.PASS
+    assert m_match.stamp is None
+    assert m_match.reason == ""
+    assert l_match.status == CheckStatus.PASS
+
+    rec_other = _record(plan, weights_sha256=HEX_C, weights_licence="cc-by-4.0")
+    m_other, l_other = check_fit_record(ctr, rec_other, preds, cards, sources, allowed)
+    assert m_other.check == "fit.model"
+    assert m_other.status == CheckStatus.FAIL
+    assert card_sha in m_other.reason
+    assert HEX_C in m_other.reason
+    assert l_other.status == CheckStatus.PASS
+
+
+def test_nifc_wfigs_licence_fails_default_policy_and_passes_when_named() -> None:
+    """R11: nifc_wfigs fails fit.licence under default policy and passes when named."""
+    ctr = _contract()
+    cards = load_model_cards()
+    sources = load_source_cards()
+    plan = _plan(
+        model_card=None,
+        model_inputs=[],
+        input_sources=["nifc_wfigs"],
+        variables=[],
+        area=None,
+        lead_hours=[],
+        valid_from="2024-08-01T00:00:00Z",
+        valid_to="2024-08-10T00:00:00Z",
+    )
+    m_default, l_default = check_fit(ctr, plan, cards, sources, default_policy().licences_allowed)
+    assert m_default.status == CheckStatus.NOT_APPLICABLE
+    assert l_default.check == "fit.licence"
+    assert l_default.status == CheckStatus.FAIL
+    assert "nifc_wfigs" in l_default.reason
+    assert "public-no-licence-stated" in l_default.reason
+
+    explicit_policy = Policy(
+        licences_allowed=("public-no-licence-stated",),
+        network_hosts=(),
+        spend_cap_usd=0.0,
+    )
+    m_allowed, l_allowed = check_fit(ctr, plan, cards, sources, explicit_policy.licences_allowed)
+    assert m_allowed.status == CheckStatus.NOT_APPLICABLE
+    assert l_allowed.check == "fit.licence"
+    assert l_allowed.status == CheckStatus.PASS
+
+
+def test_gem15_card_is_static_cc_by_and_allowed_by_default_policy() -> None:
+    """R11: gem15 loads as static cc-by-4.0 and passes fit.licence under default policy."""
+    ctr = _contract()
+    cards = load_model_cards()
+    sources = load_source_cards()
+    card = sources["gem15"]
+    assert card.kind == "static"
+    assert card.licence == "cc-by-4.0"
+    assert card.delay_hours is None
+    allowed = default_policy().licences_allowed
+    assert card.licence in allowed
+    plan = _plan(
+        model_card=None,
+        model_inputs=[],
+        input_sources=["gem15"],
+        variables=[],
+        area=None,
+        lead_hours=[],
+        valid_from="2024-08-01T00:00:00Z",
+        valid_to="2024-08-10T00:00:00Z",
+    )
+    m_res, l_res = check_fit(ctr, plan, cards, sources, allowed)
+    assert m_res.status == CheckStatus.NOT_APPLICABLE
+    assert l_res.check == "fit.licence"
+    assert l_res.status == CheckStatus.PASS

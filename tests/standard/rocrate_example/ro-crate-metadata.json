@@ -1,0 +1,212 @@
+{
+ "@context": [
+  "https://w3id.org/ro/crate/1.3/context",
+  "https://w3id.org/ro/terms/workflow-run/context"
+ ],
+ "@graph": [
+  {
+   "@id": "ro-crate-metadata.json",
+   "@type": "CreativeWork",
+   "about": {
+    "@id": "./"
+   },
+   "conformsTo": {
+    "@id": "https://w3id.org/ro/crate/1.3"
+   }
+  },
+  {
+   "@id": "./",
+   "@type": "Dataset",
+   "conformsTo": {
+    "@id": "https://w3id.org/ro/wfrun/process/0.6"
+   },
+   "datePublished": "2026-12-19T01:09:45.014751Z",
+   "description": "On June-November 2021 and 2022 at the first study's 123 California stations, at 48 to 120 hours, does the 10-hour time-lag model driven by GFS and refitted per lead with coefficients frozen from California 2023-2025 predict the measured 10-hour stick in dry spells with lower error than the weather-free line (frozen from California 2023-2025) from the stick reading at the start?",
+   "hasPart": [
+    {
+     "@id": "manifest.json"
+    },
+    {
+     "@id": "contract.json"
+    },
+    {
+     "@id": "predictions.parquet"
+    },
+    {
+     "@id": "truth.parquet"
+    },
+    {
+     "@id": "run_record.json"
+    },
+    {
+     "@id": "checks.json"
+    },
+    {
+     "@id": "results.json"
+    },
+    {
+     "@id": "claims.json"
+    },
+    {
+     "@id": "ledger_excerpt.jsonl"
+    }
+   ],
+   "license": {
+    "@id": "#licence"
+   },
+   "mentions": {
+    "@id": "urn:uuid:077de447-a00f-5bb3-ba19-41fbd5987988"
+   },
+   "name": "dfmc-confirm-more: dfmc-confirm-ca-2021-2022"
+  },
+  {
+   "@id": "#licence",
+   "@type": "CreativeWork",
+   "description": "The bundle does not state a licence for its data.",
+   "name": "Licence not stated by the producer"
+  },
+  {
+   "@id": "https://w3id.org/ro/wfrun/process/0.6",
+   "@type": [
+    "CreativeWork",
+    "Profile"
+   ],
+   "name": "Process Run Crate",
+   "version": "0.6"
+  },
+  {
+   "@id": "https://github.com/honua-io/honua-fire",
+   "@type": "SoftwareApplication",
+   "name": "honua-fire",
+   "url": "https://github.com/honua-io/honua-fire",
+   "version": "0.3.0.dev0"
+  },
+  {
+   "@id": "#producer",
+   "@type": "Organization",
+   "name": "The producer of this bundle (not identified)"
+  },
+  {
+   "@id": "urn:uuid:077de447-a00f-5bb3-ba19-41fbd5987988",
+   "@type": "CreateAction",
+   "actionStatus": "http://schema.org/CompletedActionStatus",
+   "agent": {
+    "@id": "#producer"
+   },
+   "description": "Verdict: SUPERIOR. Contract 70d59cb35e151728ad36abab889c3c9545068ccbca3a414d077bf17a9324848e.",
+   "endTime": "2026-12-19T01:09:45.014751Z",
+   "instrument": {
+    "@id": "https://github.com/honua-io/honua-fire"
+   },
+   "name": "Evaluation of run gfs-base",
+   "object": [
+    {
+     "@id": "contract.json"
+    },
+    {
+     "@id": "predictions.parquet"
+    },
+    {
+     "@id": "truth.parquet"
+    },
+    {
+     "@id": "run_record.json"
+    }
+   ],
+   "result": [
+    {
+     "@id": "checks.json"
+    },
+    {
+     "@id": "results.json"
+    },
+    {
+     "@id": "claims.json"
+    },
+    {
+     "@id": "ledger_excerpt.jsonl"
+    }
+   ],
+   "startTime": "2026-12-18T06:35:36.533401Z"
+  },
+  {
+   "@id": "manifest.json",
+   "@type": "File",
+   "description": "Hashes and sizes of the other members.",
+   "encodingFormat": "application/json",
+   "name": "manifest.json"
+  },
+  {
+   "@id": "contract.json",
+   "@type": "File",
+   "contentSize": "1700",
+   "description": "The question, arms, metric and decision rule, frozen before the look.",
+   "encodingFormat": "application/json",
+   "name": "contract.json",
+   "sha256": "70d59cb35e151728ad36abab889c3c9545068ccbca3a414d077bf17a9324848e"
+  },
+  {
+   "@id": "predictions.parquet",
+   "@type": "File",
+   "contentSize": "7651683",
+   "description": "Predictions of both arms for every scored unit.",
+   "encodingFormat": "application/vnd.apache.parquet",
+   "name": "predictions.parquet",
+   "sha256": "3df988b674d548affcca9f66dac798d640595bcf762c66a1fbd2e07cbce73396"
+  },
+  {
+   "@id": "truth.parquet",
+   "@type": "File",
+   "contentSize": "1926091",
+   "description": "Measured values for the scored units.",
+   "encodingFormat": "application/vnd.apache.parquet",
+   "name": "truth.parquet",
+   "sha256": "93be3ccc916ac7a8fd793a8abc6ff13efc420221551fc3598ecb105bdf3b88de"
+  },
+  {
+   "@id": "run_record.json",
+   "@type": "File",
+   "contentSize": "1950",
+   "description": "What was run: inputs, code digest, times.",
+   "encodingFormat": "application/json",
+   "name": "run_record.json",
+   "sha256": "026769a21f36299003b7f2a0ac3a6408e444fe58af688932f968efd781218012"
+  },
+  {
+   "@id": "checks.json",
+   "@type": "File",
+   "contentSize": "837",
+   "description": "The checks and their status.",
+   "encodingFormat": "application/json",
+   "name": "checks.json",
+   "sha256": "a847cafb547439dcd597a594559f9ccd05dc05f48e1c75959ef1ac9ba5455d40"
+  },
+  {
+   "@id": "results.json",
+   "@type": "File",
+   "contentSize": "7597",
+   "description": "The comparison computed from predictions and truth.",
+   "encodingFormat": "application/json",
+   "name": "results.json",
+   "sha256": "8b9676e0f08c7ecd68759e7850a644956f764e1fca9f1b9093e45764754dab4c"
+  },
+  {
+   "@id": "claims.json",
+   "@type": "File",
+   "contentSize": "3040",
+   "description": "The claim: verdict, effect, interval, wording, limits.",
+   "encodingFormat": "application/json",
+   "name": "claims.json",
+   "sha256": "d44f4b445b3c7ea951fcf14cfc34660ea9db4bc1a71d7a0c14c181f1f27f1aac"
+  },
+  {
+   "@id": "ledger_excerpt.jsonl",
+   "@type": "File",
+   "contentSize": "4178",
+   "description": "The ledger as it stood: every declaration, look and result.",
+   "encodingFormat": "application/jsonl",
+   "name": "ledger_excerpt.jsonl",
+   "sha256": "274efd650ea90e854a5aaab2803a7d7afefcff1db698fd8d717268a9da7d96ac"
+  }
+ ]
+}

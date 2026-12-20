@@ -7,16 +7,97 @@ kind: forecast
 licence: noaa-nodd
 delay_hours: 6.75
 citations:
-  - field: licence
-    url: "https://registry.opendata.aws/noaa-gefs/"
-    read_on: "2026-12-14"
-    read_by: outside checker
-    says: "NOAA data disseminated through NODD are open to the public and can be used as desired."
-  - field: delay_hours
-    url: "https://www.nco.ncep.noaa.gov/pmb/nwprod/prodstat/"
-    read_on: "2026-12-14"
-    read_by: outside checker
-    says: "Page of 15 Dec 2026 01:42 GMT. 12 UTC GLOBAL ENSEMBLE, ENS PRODUCTS: 15:48:14 to 18:32:25. The average start and stop times are based upon a 30-day running average."
+- field: licence
+  url: https://registry.opendata.aws/noaa-gefs/
+  read_on: "2026-12-14"
+  read_by: outside checker
+  says: NOAA data disseminated through NODD are open to the public and can be used as desired.
+- field: delay_hours
+  url: https://www.nco.ncep.noaa.gov/pmb/nwprod/prodstat/
+  read_on: "2026-12-14"
+  read_by: outside checker
+  says: 'Page of 15 Dec 2026 01:42 GMT. 12 UTC GLOBAL ENSEMBLE, ENS PRODUCTS: 15:48:14 to 18:32:25. The average start and stop times are based upon a 30-day running average.'
+- field: coverage
+  url: https://www.weather.gov/media/notification/pdf2/scn20-75gefs_v12_changes.pdf
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Effective on or about Wednesday, September 23, 2020, beginning with the 1200 Coordinated Universal Time (UTC) run, the NCEP Global Ensemble Forecast System (GEFS) will be updated from Version 11.3 to Version 12.0. The GEFSv12 upgrade includes implementation of Finite Volume Cubed Sphere (FV3) dynamical core and integration of wave (GWESv3.0.9) and aerosol (NGACv2.5.1) components via coupling following the Unified Forecast System (UFS) framework.
+- field: coverage
+  url: https://www.weather.gov/media/notification/pdf2/scn20-75gefs_v12_changes.pdf
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Expand the number of ensemble members from 21 (20 perturbed and 1 unperturbed/control) to 31 (30 perturbed and 1 unperturbed/control) members.
+- field: coverage
+  url: https://www.emc.ncep.noaa.gov/emc/pages/numerical_forecast_systems/gefs.php
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: The Global Ensemble Forecast System (GEFS) has been operational at NCEP since December 1992
+- field: coverage
+  url: https://www.emc.ncep.noaa.gov/emc/pages/numerical_forecast_systems/gefs.php
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: On September 23, 2020, GEFS version 12 was implemented into NCEP operations with several significant upgrades.
+- field: coverage
+  url: https://www.emc.ncep.noaa.gov/emc/pages/numerical_forecast_systems/gefs.php
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: 'Table rows: V12.0* | 2020.10 | ... | C384L64 (0-35) ~25km | 16(35) | 30+1+1'
+- field: coverage
+  url: https://registry.opendata.aws/noaa-gefs/
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: made up of 21 separate forecasts, or ensemble members
+- field: grid
+  url: https://www.emc.ncep.noaa.gov/emc/pages/numerical_forecast_systems/gefs.php
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: GEFS v12 runs 4 times per day (00; 06; 12; 18UTC) with 31 members at each lead-time at C384L64 (about 25 km horizontal resolution and 64 vertical hybrid levels for atmosphere component) and out to 16 days at each cycle, except for 35 days at 0000 UTC.
+- field: grid
+  url: https://www.emc.ncep.noaa.gov/emc/pages/numerical_forecast_systems/gefs.php
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Increase model horizontal resolution to 0.25 degree (~25 km) and maintain the same resolution throughout the forecast period for the atmosphere;
+- field: cadence
+  url: https://www.weather.gov/media/notification/pdf2/scn20-75gefs_v12_changes.pdf
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: output every three hours out to 10 days, then every six hours out to 16 (35 days for 00 UTC only) days for all members.
+- field: cadence
+  url: https://www.weather.gov/media/notification/pdf2/scn20-75gefs_v12_changes.pdf
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: ${hhh}= forecast hour; e.g. 000; 003; 006; ...; 237, 240, 246, ..., 384; and (00 UTC only) 390; 396; ...; 840
+- field: cadence
+  url: https://www.weather.gov/media/notification/pdf2/scn20-75gefs_v12_changes.pdf
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: ${hhh} = forecast hour; e.g., 000; 003; 006; ...; 384
+- field: cadence
+  url: https://www.weather.gov/media/notification/pdf2/scn20-75gefs_v12_changes.pdf
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: The 0000 UTC cycle atmosphere-only forecast for 16 to 35 days are conducted in four groups outside the primary 3-hour GEFS window and the new files for 390 to 840 hours will be generated much later, up to 21 hours after the 384 hour products.
+- field: variables
+  url: https://www.nco.ncep.noaa.gov/pmb/products/gens/gec00.t00z.pgrb2s.0p25.f003.shtml
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: 'Table rows: 008 | 2 m above ground | TMP | 3 hour fcst | Temperature [K]; 009 | 2 m above ground | DPT | 3 hour fcst | Dew Point Temperature [K]; 010 | 2 m above ground | RH | 3 hour fcst | Relative Humidity [%]; 013 | 10 m above ground | UGRD | 3 hour fcst | U-Component of Wind [m/s]; 014 | 10 m above ground | VGRD | 3 hour fcst | V-Component of Wind [m/s]; 015 | surface | APCP | 0-3 hour acc | Total Precipitation [kg/m^2]; 026 | surface | DSWRF | 0-3 hour ave | Downward Short-Wave Radiation Flux [W/m^2]'
+- field: variables
+  url: https://www.nco.ncep.noaa.gov/pmb/products/gens/gec00.t00z.pgrb2a.0p50.f003.shtml
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: 'Table rows: 063 | 2 m above ground | TMP | 3 hour fcst | Temperature [K]; 064 | 2 m above ground | RH | 3 hour fcst | Relative Humidity [%]; 067 | 10 m above ground | UGRD | 3 hour fcst | U-Component of Wind [m/s]; 068 | 10 m above ground | VGRD | 3 hour fcst | V-Component of Wind [m/s]; 069 | surface | APCP | 0-3 hour acc | Total Precipitation [kg/m^2]; 078 | surface | DSWRF | 0-3 hour ave | Downward Short-Wave Radiation Flux [W/m^2]'
+- field: variables
+  url: https://www.nco.ncep.noaa.gov/pmb/products/gens/gec00.t00z.pgrb2b.0p50.f003.shtml
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: 'Table rows: 287 | 2 m above ground | SPFH | 3 hour fcst | Specific Humidity [kg/kg]; 288 | 2 m above ground | DPT | 3 hour fcst | Dew Point Temperature [K]'
+- field: members
+  url: https://www.nco.ncep.noaa.gov/pmb/products/gens/
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: NN is the number (name) of ensemble members (c00, p01-p30)
 notes:
-  - "delay_hours counts from the cycle time to the average end of the whole run, for the latest of the four daily cycles, rounded up to a quarter hour. Early forecast hours are out sooner. A late run is not covered."
-  - "NOAA requests attribution and does not permit stating or implying its endorsement."
+- delay_hours counts from the cycle time to the average end of the whole run, for the latest of the four daily cycles, rounded up to a quarter hour. Early forecast hours are out sooner. A late run is not covered.
+- NOAA requests attribution and does not permit stating or implying its endorsement.
+- Citations for coverage, grid, cadence, variables, members and attributes say what the source holds. They are the publisher's words on the day read; they are not checked by the package and a study must still confirm what it reads.

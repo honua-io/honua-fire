@@ -14,7 +14,10 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, ValidationInfo, field_validator, model_validator
 
+from honua_fire.priorwork import PriorWork
+
 __all__ = [
+    "MAX_ALPHA",
     "SCHEMA_VERSION",
     "DEFAULT_ALPHA",
     "EXEMPTABLE_CHECKS",
@@ -41,8 +44,9 @@ __all__ = [
     "load_contract",
 ]
 
-SCHEMA_VERSION: Literal["honua.fire.contract.v4"] = "honua.fire.contract.v4"
+SCHEMA_VERSION: Literal["honua.fire.contract.v5"] = "honua.fire.contract.v5"
 DEFAULT_ALPHA = 0.05
+MAX_ALPHA = 0.10
 EXEMPTABLE_CHECKS = ("split.label_canary",)
 
 _NAMESPACE_RE = re.compile(r"[a-z][a-z0-9_]*")
@@ -209,6 +213,8 @@ class Inference(_StrictModel):
     @model_validator(mode="after")
     def _check_inference(self) -> Inference:
         floor = min_clusters_floor(self.alpha, self.family_size)
+        if self.alpha > MAX_ALPHA:
+            raise ValueError(f"alpha ({self.alpha}) is above the largest allowed ({MAX_ALPHA})")
         if self.undefined_clusters_allowed < 0:
             raise ValueError("undefined_clusters_allowed must be non-negative")
         if self.min_clusters < floor:
@@ -277,9 +283,10 @@ def _diff_mappings(
 
 
 class Contract(_StrictModel):
-    """Immutable evaluation contract (honua.fire.contract.v4)."""
+    """Immutable evaluation contract (honua.fire.contract.v5)."""
 
-    schema_version: Literal["honua.fire.contract.v4"]
+    schema_version: Literal["honua.fire.contract.v5"]
+    prior_work: PriorWork | None = None
     contract_id: str
     study_id: str
     question: str
@@ -318,6 +325,8 @@ class Contract(_StrictModel):
             seen.add(item.check)
         if self.status == Status.CONFIRMATORY and self.exempt:
             raise ValueError("confirmatory contracts cannot exempt checks")
+        if self.prior_work is None and not self.synthetic:
+            raise ValueError("prior_work is required unless synthetic is true")
         return self
 
     @property
@@ -436,7 +445,10 @@ def read_document(path: Path) -> str:
         raise ValueError(f"unsupported document file suffix: {file_path.suffix!r}")
     text = file_path.read_text(encoding="utf-8")
     if suffix == ".json":
-        loaded: object = json.loads(text, object_pairs_hook=_unique_pairs)
+        try:
+            loaded: object = json.loads(text, object_pairs_hook=_unique_pairs)
+        except RecursionError as exc:
+            raise ValueError(f"JSON nesting is too deep: {exc}") from exc
     else:
         try:
             docs = list(yaml.compose_all(text, Loader=yaml.SafeLoader))
@@ -445,11 +457,11 @@ def read_document(path: Path) -> str:
             if docs:
                 _check_yaml_node(docs[0], set())
             loaded = yaml.safe_load(text)
-        except yaml.YAMLError as exc:
+        except (yaml.YAMLError, RecursionError) as exc:
             raise ValueError(f"invalid YAML document: {exc}") from exc
     try:
         return canonical_json(loaded)
-    except TypeError as exc:
+    except (RecursionError, TypeError, ValueError) as exc:
         raise ValueError(f"document contains a value JSON cannot express: {exc}") from exc
 
 

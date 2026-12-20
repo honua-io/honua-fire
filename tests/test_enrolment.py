@@ -12,6 +12,7 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from prior_helper import example_prior_work
 
 from honua_fire.claims import CheckStatus
 from honua_fire.contract import (
@@ -80,6 +81,7 @@ def _make_contract(
     cids = enrolment.table.column("cluster_id").to_pylist()
     return Contract(
         schema_version=SCHEMA_VERSION,
+        prior_work=example_prior_work(),
         contract_id="ctr-enr",
         study_id="study-enr",
         question="Does cand reduce error on enrolled units?",
@@ -704,3 +706,22 @@ def test_read_enrolment_refuses_non_string_unit_id_arrow_types(tmp_path: Path) -
         buf.seek(0)
         with pytest.raises(FormatError):
             read_enrolment(buf)
+
+
+def test_read_enrolment_checks_max_rows_before_reading_columns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1: read_enrolment rejects Parquet files over predictions.MAX_ROWS before reading."""
+    from honua_fire import predictions as pred_mod
+
+    enr = _base_enrolment(4)
+    path = tmp_path / "enr_cap.parquet"
+    write_enrolment(enr, path)
+    monkeypatch.setattr(pred_mod, "MAX_ROWS", 2)
+
+    def _forbid_read(self: Any, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("columns must not be read when footer row count exceeds MAX_ROWS")
+
+    monkeypatch.setattr(pq.ParquetFile, "read", _forbid_read)
+    with pytest.raises(FormatError, match="MAX_ROWS"):
+        read_enrolment(path)

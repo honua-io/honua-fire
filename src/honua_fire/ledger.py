@@ -216,7 +216,7 @@ def _parse_line(raw_line: str, seq: int, prev: str) -> Entry:
         if raw_line != canonical_json(doc):
             raise LedgerError(f"line {seq} is not in canonical form")
         entry = Entry.model_validate(doc)
-    except (json.JSONDecodeError, TypeError, ValidationError, ValueError) as exc:
+    except (json.JSONDecodeError, RecursionError, TypeError, ValidationError, ValueError) as exc:
         raise LedgerError(f"invalid ledger line {seq}: {exc}") from exc
     if entry.seq != seq or entry.prev != prev:
         raise LedgerError(f"chain mismatch at line {seq}")
@@ -465,23 +465,54 @@ def _declared_before(
     return True
 
 
+def _family_look(
+    earlier: Sequence[Entry],
+    declared: dict[str, tuple[int, Contract]],
+    c: Contract,
+    want: str,
+    ecd: str,
+    idx: int,
+    pred_digest: str,
+) -> bool:
+    study = c.study_id
+    if ecd == want or declared[ecd][1].study_id != study or declared[want][0] >= idx:
+        return False
+    fam = [
+        d_c.inference.family_size
+        for d_i, d_c in declared.values()
+        if d_c.study_id == study and d_i < idx
+    ]
+    if len(fam) > c.inference.family_size or any(size != c.inference.family_size for size in fam):
+        return False
+    blind = {
+        x.payload["predictions_digest"]
+        for x in earlier[:idx]
+        if x.kind == "look" and x.contract_digest == want and x.payload["truth_digest"] is None
+    }
+    return blind == {pred_digest}
+
+
 def _seen_before_look(
     earlier: Sequence[Entry],
     declared: dict[str, tuple[int, Contract]],
-    want: str,
-    ns: str,
+    contract: Contract,
     mp: dict[str, Any],
 ) -> set[str]:
+    want, ns = contract.digest(), contract.cluster.namespace
     has_truth, seen = mp["truth_digest"] is not None, set[str]()
-    for e in earlier:
+    for idx, e in enumerate(earlier):
         p = e.payload
         if e.kind == "prior" and p["namespace"] == ns:
             seen.update(p["clusters"])
         elif e.kind == "look" and p["truth_digest"] is not None:
-            if e.contract_digest not in declared:
-                raise LedgerError(f"contract {e.contract_digest} is not declared in ledger")
-            same = e.contract_digest == want and p == mp
-            if declared[e.contract_digest][1].cluster.namespace == ns and not same:
+            ecd = e.contract_digest
+            if ecd is None or ecd not in declared:
+                raise LedgerError(f"contract {ecd} is not declared in ledger")
+            same = ecd == want and p == mp
+            family = _family_look(
+                earlier, declared, contract, want, ecd, idx, mp["predictions_digest"]
+            )
+            if declared[ecd][1].cluster.namespace == ns and not same and not family:
                 seen.update(p["clusters"])
         elif has_truth and e.kind == "look" and p["truth_digest"] is None:
             replaced = (
@@ -512,7 +543,7 @@ def exposure(entries: Sequence[Entry], contract: Contract, look: Entry) -> Expos
     if want not in declared:
         raise LedgerError(f"contract {want} is not declared in ledger")
     mp = checked[match_idx].payload
-    seen = _seen_before_look(checked[:match_idx], declared, want, contract.cluster.namespace, mp)
+    seen = _seen_before_look(checked[:match_idx], declared, contract, mp)
     clusters_seen = tuple(sorted(set(mp["clusters"]) & seen))
     ok = _declared_before(checked, declared, contract, declared[want][0])
     return Exposure(declared_before_look=ok, clusters_seen_before=clusters_seen)

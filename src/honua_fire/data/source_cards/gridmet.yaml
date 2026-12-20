@@ -7,18 +7,99 @@ kind: analysis
 licence: cc0-1.0
 delay_hours: null
 citations:
-  - field: licence
-    url: "https://www.climatologylab.org/gridmet.html"
-    read_on: "2026-12-15"
-    read_by: outside checker
-    says: "To the extent possible under law, John Abatzoglou has waived all copyright and related or neighboring rights to gridMET. This work is published from: United States."
-  - field: delay_hours
-    url: "https://www.climatologylab.org/gridmet.html"
-    read_on: "2026-12-15"
-    read_by: outside checker
-    says: "Data for dates within the last 60 days are considered preliminary and subject to change."
+- field: licence
+  url: https://www.climatologylab.org/gridmet.html
+  read_on: "2026-12-15"
+  read_by: outside checker
+  says: 'To the extent possible under law, John Abatzoglou has waived all copyright and related or neighboring rights to gridMET. This work is published from: United States.'
+- field: delay_hours
+  url: https://www.climatologylab.org/gridmet.html
+  read_on: "2026-12-15"
+  read_by: outside checker
+  says: Data for dates within the last 60 days are considered preliminary and subject to change.
+- field: coverage
+  url: https://www.climatologylab.org/gridmet.html
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: gridMET is a dataset of daily high-spatial resolution (~4-km, 1/24th degree) surface meteorological data covering the contiguous US from 1979-yesterday. We have also extended these data to cover southern British Columbia in our real time products.
+- field: coverage
+  url: https://www.climatologylab.org/gridmet.html
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: These data are updated daily.
+- field: coverage
+  url: https://www.climatologylab.org/gridmet.html
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Data for dates within the last 60 days are considered preliminary and subject to change.
+- field: coverage
+  url: https://www.climatologylab.org/gridmet.html
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Operational data from gridMET (2013-) makes use of anomalies derived from daily PRISM data for temperature and precipitation as well as anomalies from the Climate Forecast System version 2 (CFSV2) analysis fields.
+- field: coverage
+  url: https://www.climatologylab.org/gridmet.html
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: The primary input dataset for daily precipitation (NLDAS-2) contains inhomogeneities due to changes in data sources through time that are currently entrained into gridMET precipitation. We caution against using gridMET to infer changes in precipitation intensity and frequency.
+- field: coverage
+  url: https://www.climatologylab.org/gridmet.html
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: To improve latency issues, daily gridMET temperature and precipitation data now make use of daily PRISM maximum temperature, minimum temperature and precipitation that have been bias corrected to adhere to the gridMET fields.
+- field: coverage
+  url: https://www.climatologylab.org/gridmet.html
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: very slight ~400m offset in the reported centroid of the grid
+- field: coverage
+  url: https://www.climatologylab.org/gridmet.html
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: File formats have been updated to NETCDF4 format to improve data efficiency.
+- field: coverage
+  url: https://www.climatologylab.org/gridmet.html
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Data for dates 2023-02-19, 2024-08-16, and 2022-02-27 were reprocessed to correct for missing values in hourly NLDAS2 data. Likewise, gridMET was recomputed from 2022-08-01 to 2024-03-01 incorporating new NLDAS2 hourly data for this time period due to an NLDAS2 bug.
+- field: grid
+  url: https://www.climatologylab.org/gridmet.html
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: (~4-km, 1/24th degree) surface meteorological data covering the contiguous US
+- field: grid
+  url: https://www.climatologylab.org/gridmet.html
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: extended these data to cover southern British Columbia in our real time products.
+- field: grid
+  url: https://www.climatologylab.org/gridmet.html
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: gridMET wind fields and solar radiation are interpolated from NARR/NLDAS-2 which has a 32-km spatial resolution. This will be insufficient for capturing mesoscale influences of terrain on wind fields.
+- field: grid
+  url: https://www.climatologylab.org/gridmet.html
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Solar radiation from gridMET is not adjusted for topographic effects, but instead is provided for a planar surface.
+- field: cadence
+  url: https://www.climatologylab.org/gridmet.html
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: daily high-spatial resolution (~4-km, 1/24th degree)
+- field: variables
+  url: https://www.climatologylab.org/gridmet.html
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: 'Derived variables: Reference evapotranspiration (ASCE Penman-Montieth), Energy Release Component*, Burning Index*, 100-hour and 1000-hour dead fuel moisture, mean vapor pressure deficit, 10-day Palmer Drought Severity Index *fuel model G (conifer forest)'
+- field: variables
+  url: https://www.climatologylab.org/gridmet.html
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Some studies have shown that NLDAS2 downward shortwave radiation shows a positive bias over much of North America.
 notes:
-  - "The page gives the waiver in the words of the CC0 1.0 deed without naming it; the licence id is the checker's reading of those words."
-  - "No delay in hours is stated, so delay_hours is empty: values of recent days are filled from other sources and replaced later, so a forecast-mode study cannot take a gridMET value as known at a stated hour."
-  - "A day runs from midnight to midnight Mountain Standard Time (7 UTC). Daily values, about 4 km, contiguous United States, from 1979."
-  - "Built from PRISM and NLDAS-2 by climatically aided interpolation; the publisher compared it with RAWS stations, among others, so it is not independent of station observations in the sense of never having been checked against them."
+- The page gives the waiver in the words of the CC0 1.0 deed without naming it; the licence id is the checker's reading of those words.
+- 'No delay in hours is stated, so delay_hours is empty: values of recent days are filled from other sources and replaced later, so a forecast-mode study cannot take a gridMET value as known at a stated hour.'
+- A day runs from midnight to midnight Mountain Standard Time (7 UTC). Daily values, about 4 km, contiguous United States, from 1979.
+- Built from PRISM and NLDAS-2 by climatically aided interpolation; the publisher compared it with RAWS stations, among others, so it is not independent of station observations in the sense of never having been checked against them.
+- Citations for coverage, grid, cadence, variables, members and attributes say what the source holds. They are the publisher's words on the day read; they are not checked by the package and a study must still confirm what it reads.

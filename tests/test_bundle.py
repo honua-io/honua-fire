@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from prior_helper import example_prior_work
 
 import honua_fire
 from honua_fire import steps
@@ -70,6 +71,7 @@ from honua_fire.predictions import (
     write_predictions,
     write_truth,
 )
+from honua_fire.rocrate import CRATE_NAME, crate_metadata
 from honua_fire.run import Fold, InputUse, RunPlan, RunRecord
 from honua_fire.stats import Comparison, compare
 from honua_fire.workspace import open_workspace
@@ -127,7 +129,8 @@ def _make_contract(
 ) -> Contract:
     c_digest = _indep_sha256(_indep_json(sorted(set(_CLUSTERS))).encode("utf-8"))
     return Contract(
-        schema_version="honua.fire.contract.v4",
+        schema_version="honua.fire.contract.v5",
+        prior_work=example_prior_work(),
         contract_id=contract_id,
         study_id="study-bundle",
         question=question,
@@ -343,13 +346,21 @@ def _write_rehashed_bundle(
     if replacements:
         members.update(replacements)
     manifest_doc = json.loads(members["manifest.json"].decode("utf-8"))
+    if manifest_updates:
+        manifest_doc.update(manifest_updates)
+    members["manifest.json"] = _indep_json(manifest_doc).encode("utf-8")
+    if (replacements is None or CRATE_NAME not in replacements) and CRATE_NAME in members:
+        try:
+            members[CRATE_NAME] = crate_metadata(
+                {name: data for name, data in members.items() if name != CRATE_NAME}
+            )
+        except ValueError:
+            pass
     manifest_doc["members"] = {
         name: {"sha256": _indep_sha256(data), "size": len(data)}
         for name, data in members.items()
         if name != "manifest.json"
     }
-    if manifest_updates:
-        manifest_doc.update(manifest_updates)
     members["manifest.json"] = _indep_json(manifest_doc).encode("utf-8")
     ordered = [(name, members[name]) for name in MEMBERS if name in members]
     return _write_raw_zip(dest, ordered)
@@ -987,7 +998,9 @@ def test_verify_bundle_membership_size_and_non_zip_problems(tmp_path: Path) -> N
                 zf.writestr(k, base[k])
     r_big = verify_bundle(p_big_member)
     assert r_big.level is None
-    assert any("results.json" in msg for msg in r_big.problems)
+    assert any(
+        "results.json" in msg and "exceeds MAX_MEMBER_BYTES" in msg for msg in r_big.problems
+    )
 
     # 6. Combined stated sizes > MAX_BUNDLE_BYTES (five 220 MiB zero members)
     p_big_total = tmp_path / "big_total.firebundle"
@@ -1003,7 +1016,11 @@ def test_verify_bundle_membership_size_and_non_zip_problems(tmp_path: Path) -> N
                 zf.writestr(k, base[k])
     r_big_tot = verify_bundle(p_big_total)
     assert r_big_tot.level is None
-    assert any(name in msg for msg in r_big_tot.problems for name in big_names)
+    assert any(
+        name in msg and "combined stated sizes exceed MAX_BUNDLE_BYTES" in msg
+        for msg in r_big_tot.problems
+        for name in big_names
+    )
 
     # 7. Not a zip file
     p_nozip = tmp_path / "not_a_zip.firebundle"
@@ -1047,7 +1064,10 @@ def test_verify_bundle_lying_size_encrypted_and_compression_problems(tmp_path: P
         )
         r_more = verify_bundle(p_more)
         assert r_more.level is None
-        assert any("claims.json" in msg for msg in r_more.problems)
+        expected = (
+            "yielded more bytes than stated" if suffix == "crc21" else "Bad CRC-32"
+        )
+        assert any("claims.json" in msg and expected in msg for msg in r_more.problems)
 
     # 3. Stored member whose file_size differs from compress_size
     p_stored = _write_raw_zip(
@@ -2128,3 +2148,28 @@ def test_stage6c_bundle_with_claim_schema_v2_does_not_replay(tmp_path: Path) -> 
     assert rcpt_fields.verdict is None
     assert any("claims.json" in msg for msg in rcpt_fields.problems)
     assert rcpt_fields.does_not_show == NOT_SHOWN
+
+
+def test_verify_and_replay_bundle_handle_deep_json_nesting(tmp_path: Path) -> None:
+    """R8: verify_bundle and replay_bundle report problems instead of RecursionError."""
+    fix = _build_fixture(tmp_path, subdir="deep_json")
+    base = _read_zip_members(fix.bundle_path)
+    deep = ("[" * 100_000 + "]" * 100_000).encode("utf-8")
+
+    p_manifest = _write_raw_zip(
+        tmp_path / "deep_manifest.firebundle",
+        [(k, deep if k == "manifest.json" else base[k]) for k in MEMBERS],
+    )
+    rcpt_m = verify_bundle(p_manifest)
+    assert rcpt_m.level is None
+    assert any("manifest.json" in msg for msg in rcpt_m.problems)
+
+    p_results = _write_rehashed_bundle(
+        base,
+        tmp_path / "deep_results.firebundle",
+        replacements={"results.json": deep},
+    )
+    assert verify_bundle(p_results).level == Level.L1_INTACT
+    rcpt_r = replay_bundle(p_results)
+    assert rcpt_r.level == Level.L1_INTACT
+    assert any("results.json" in msg for msg in rcpt_r.problems)

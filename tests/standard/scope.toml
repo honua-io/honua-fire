@@ -2,50 +2,55 @@
 # A new version arrives with each stage block.
 stage = 5
 package_root = "src/honua_fire"
-total_ceiling = 8000
+total_ceiling = 8761
 
 # Line ceilings. A key ending in "/" is a folder and its ceiling is the folder total.
 # The ceilings together stay at or under total_ceiling.
 [ceilings]
-"__init__.py" = 40
-"contract.py" = 470
-"predictions.py" = 400
+"__init__.py" = 10
+"contract.py" = 480
+"predictions.py" = 415
 "run.py" = 350
-"modelcards.py" = 220
-"sources.py" = 200
+"modelcards.py" = 212
+"sources.py" = 190
 "fit.py" = 240
 "asof.py" = 140
-"leakage.py" = 400
-"stats.py" = 400
-"claims.py" = 380
-"ledger.py" = 520
-"bundle.py" = 850
-"physics/" = 400
-"policy.py" = 200
-"netguard.py" = 400
-"workspace.py" = 90
-"cli.py" = 280
+"leakage.py" = 415
+"stats.py" = 378
+"claims.py" = 390
+"ledger.py" = 560
+"bundle.py" = 875
+"physics/" = 270
+"policy.py" = 230
+"netguard.py" = 395
+"workspace.py" = 65
+"cli.py" = 400
 "audit.py" = 260
-"mcp.py" = 250
+"mcp.py" = 296
 "demo.py" = 200
 "scenarios.py" = 200
-"report.py" = 320
-"steps.py" = 470
-"enrolment.py" = 220
-"design.py" = 100
+"report.py" = 340
+"steps.py" = 500
+"priorwork.py" = 172
+"telemetry.py" = 112
+"candidates.py" = 220
+"rocrate.py" = 130
+"enrolment.py" = 230
+"design.py" = 86
 
 # Modules that may exist at this stage. A Python file under package_root outside these fails.
 [active]
 modules = [
   "__init__.py", "contract.py", "predictions.py", "stats.py", "claims.py",
   "run.py", "sources.py", "modelcards.py", "fit.py", "asof.py", "leakage.py", "physics/",
-  "workspace.py", "ledger.py", "bundle.py", "policy.py", "netguard.py", "steps.py", "report.py", "enrolment.py", "design.py", "cli.py", "mcp.py", "demo.py", "scenarios.py", "audit.py",
+  "workspace.py", "ledger.py", "bundle.py", "policy.py", "netguard.py", "steps.py", "report.py", "enrolment.py", "design.py", "cli.py", "mcp.py", "demo.py", "scenarios.py", "audit.py", "priorwork.py", "rocrate.py", "telemetry.py", "candidates.py",
 ]
 
 # The complete public interface of each module, described in docs/API.md.
 [api]
 "__init__.py" = ["__version__"]
 "contract.py" = [
+  "MAX_ALPHA",
   "SCHEMA_VERSION", "DEFAULT_ALPHA", "EXEMPTABLE_CHECKS",
   "Metric", "Rule", "TimingMode", "SplitKind", "Status", "Shape",
   "Entity", "Arms", "MetricSpec", "Decision", "Inference", "Timing", "Split", "Exemption",
@@ -53,7 +58,12 @@ modules = [
   "canonical_json", "sha256_hex", "min_clusters_floor", "cluster_digest", "read_document",
   "load_contract",
 ]
+"priorwork.py" = [
+  "VERDICTS", "PriorPart", "SearchRecord", "PriorWork", "PriorFinding",
+  "register_digest", "check_prior_work", "prior_sentences", "entry_type",
+]
 "predictions.py" = [
+  "MAX_ROWS",
   "PREDICTIONS_SCHEMA", "TRUTH_SCHEMA", "FormatError", "PredictionSet", "TruthSet", "Aligned",
   "make_predictions", "make_truth", "write_predictions", "read_predictions", "write_truth",
   "read_truth", "align",
@@ -92,6 +102,17 @@ modules = [
   "NOT_SHOWN", "BundleError", "Level", "Member", "Manifest", "Receipt",
   "build_evidence", "write_bundle", "verify_bundle", "replay_bundle",
 ]
+"candidates.py" = [
+  "CANDIDATES_NAME", "CANDIDATES_SCHEMA", "BASES", "STATUSES", "Candidate", "CandidateSet", "CandidateFinding",
+  "load_candidates", "check_candidates", "append_candidates", "read_candidates", "propose",
+  "STUDIES_SCHEMA", "PastStudy", "StudyIndex", "load_studies", "studies_digest",
+]
+"telemetry.py" = [
+  "ATTEMPTS_NAME", "ATTEMPT_SCHEMA", "RESULTS", "Attempt", "attempt_of", "append_attempt", "read_attempts", "summarize",
+]
+"rocrate.py" = [
+  "CRATE_NAME", "RO_CRATE", "PROFILE", "TOOL_URL", "crate_metadata", "check_crate",
+]
 "policy.py" = [
   "DEFAULT_LICENCES", "PolicyError", "Policy",
   "default_policy", "load_policy", "parse_spend_cap", "check_spend", "file_sha256", "check_weights",
@@ -107,7 +128,7 @@ modules = [
 ]
 "design.py" = ["DESIGN_TRIALS", "DESIGN_SEED", "DESIGN_MAX_CLUSTERS", "false_better_rate", "check_design"]
 "cli.py" = ["build_parser", "open_session", "main"]
-"mcp.py" = ["TOOLS", "build_server", "main"]
+"mcp.py" = ["TOOLS", "EXTRA_TOOLS", "build_server", "main"]
 "demo.py" = ["DEMO_CASES", "DEMO_FILES", "write_demo"]
 "audit.py" = ["ANCHOR_SCHEMA", "Question", "AnchorCheck", "register", "render_register", "anchor_statement", "check_anchor"]
 "scenarios.py" = ["SCENARIO_SCHEMA", "Expect", "Step", "Scenario", "Observed", "Run", "load_scenarios", "run_scenario"]
@@ -127,9 +148,30 @@ modules = [
 
 # Public constants and the value each must have, written as a literal in its module.
 [constants."contract.py"]
-SCHEMA_VERSION = "honua.fire.contract.v4"
+SCHEMA_VERSION = "honua.fire.contract.v5"
 DEFAULT_ALPHA = 0.05
 EXEMPTABLE_CHECKS = ["split.label_canary"]
+
+[constants."candidates.py"]
+CANDIDATES_NAME = "candidates.jsonl"
+CANDIDATES_SCHEMA = "honua.fire.candidates.v1"
+STUDIES_SCHEMA = "honua.fire.studies.v1"
+BASES = ["gap", "contradiction", "narrow_scope", "other"]
+STATUSES = ["survivor", "replication", "dropped"]
+
+[constants."telemetry.py"]
+ATTEMPTS_NAME = "attempts.jsonl"
+ATTEMPT_SCHEMA = "honua.fire.attempt.v1"
+RESULTS = ["ok", "flagged", "refused"]
+
+[constants."rocrate.py"]
+CRATE_NAME = "ro-crate-metadata.json"
+RO_CRATE = "https://w3id.org/ro/crate/1.3"
+PROFILE = "https://w3id.org/ro/wfrun/process/0.6"
+TOOL_URL = "https://github.com/honua-io/honua-fire"
+
+[constants."priorwork.py"]
+VERDICTS = ["known", "partly_known", "not_found"]
 
 [constants."predictions.py"]
 PREDICTIONS_SCHEMA = "honua.fire.predictions.v1"
@@ -166,8 +208,9 @@ GENESIS = "0000000000000000000000000000000000000000000000000000000000000000"
 KINDS = ["declare", "look", "result", "prior"]
 
 [constants."bundle.py"]
-BUNDLE_SCHEMA = "honua.fire.bundle.v1"
+BUNDLE_SCHEMA = "honua.fire.bundle.v2"
 MEMBERS = [
+  "ro-crate-metadata.json",
   "manifest.json", "contract.json", "predictions.parquet", "truth.parquet", "run_record.json",
   "checks.json", "results.json", "claims.json", "ledger_excerpt.jsonl",
 ]
@@ -187,6 +230,7 @@ ENROLMENT_SCHEMA = "honua.fire.enrolment.v1"
 
 [constants."mcp.py"]
 TOOLS = ["declare", "check_fit", "check_run", "canary", "evaluate", "bundle", "replay", "report", "check_report"]
+EXTRA_TOOLS = ["propose", "sources", "studies"]
 
 [constants."demo.py"]
 DEMO_CASES = ["clean", "leak"]
@@ -221,12 +265,15 @@ DC_DAY_LENGTH_FACTOR = [-1.6, -1.6, -1.6, 0.9, 3.8, 5.8, 6.4, 5.0, 2.4, 0.4, -1.
 # Any other file under package_root that is not a Python file fails test_data.py.
 [data.files]
 "py.typed" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-"data/model_cards/aifs_single_1_1.yaml" = "52014d8303b0d787a0fb6a11810a221415e28c34a4c52e5839c2b97b285fc016"
+"data/model_cards/aifs_single_1_1.yaml" = "5be48eb5bbbaad4d4cbf59cb9606f8d842b9a3cd4901278339508cbc0c18ead7"
 "data/model_cards/corrdiff_us_gefs_hrrr.yaml" = "8c2fb54e58077f128eeb61adb596b33d3f952a6f3898769d0a5ca11383cc9a68"
 "data/model_cards/fourcastnet3.yaml" = "2a5a8cf6108b8eeb6ff9dcd74ed0240327afe15e861701386532cb9b9f36b116"
-"data/source_cards/era5.yaml" = "653e5dd3f487c769fda1bb34bdc81ca5c095f9230260b9e439796e8d65700efc"
-"data/source_cards/gefs.yaml" = "eb68874ac2e1e472a13e4eb3246f9564ab63f1fb467223729453288e9bf430ea"
-"data/source_cards/gfs.yaml" = "1b1f5743b11b2121eb8e63dc79a5f2648c650545d69f254698e623b453b54b87"
+"data/source_cards/gem15.yaml" = "61202739fe7df519ac6f24def27def7b9cc6b6d9a7a9f9abe71cbf57852bb58e"
+"data/source_cards/feds.yaml" = "59c43865a7de11ba0a8740764d4ec585cbc26415cceae618d5a861f4bec6c99e"
+"data/source_cards/nifc_wfigs.yaml" = "d139a80dc282260d4e6042c8ee40988861d56888856b5a55cd6571a2cfd9097b"
+"data/source_cards/era5.yaml" = "3f92f031caad9c81c15b34641e72c88e00d22ac0085c47a9e2bc785e51eb1b69"
+"data/source_cards/gefs.yaml" = "166cbd4fd8478173479b62f43f7d7f8339d4b3b241a4168dad8b2b6b42ae2854"
+"data/source_cards/gfs.yaml" = "f354f4b54ff2e896d30fa402dc60d77f48916eda94e8ce4b93021fe9a8a52580"
 "data/scenarios/a-number-the-evidence-does-not-hold.json" = "3e7a8c5980c27a21d40ccf67b8ce81ab24ca99bd1696a7ad3f96c7b689906d51"
 "data/scenarios/bundle-without-evaluation.json" = "e46833ffcceb7aba132c0af378f792521bd78626111ccfce97c775d04f295f97"
 "data/scenarios/evaluate-before-declare.json" = "d1f19c4d9b446e36fb41add28eb7ff78d156fe0c0866fa8a13a046845e89e5c3"
@@ -234,9 +281,9 @@ DC_DAY_LENGTH_FACTOR = [-1.6, -1.6, -1.6, 0.9, 3.8, 5.8, 6.4, 5.0, 2.4, 0.4, -1.
 "data/scenarios/labels-leak-into-predictions.json" = "01eaaae7b8575b18d177217d5d8a5064c821b228dacaa4c8e0cf8c2606fc40d0"
 "data/scenarios/second-look.json" = "175fe773ef1cc95807dba49b61ddee7d1f7fded08520214a31300019ef0b5e5e"
 "data/scenarios/write-outside-the-workspace.json" = "103586f5c779ecb17e5e8fce7210d1f1b8a256f41c920faf4dd7ad982a3a6264"
-"data/source_cards/gridmet.yaml" = "c38b6d59deda594872ccef1cc674fa31ac000767865c9865da147798121e8331"
-"data/source_cards/hrrr.yaml" = "8b5f987c192074b69bd50f175beca45ebbcca81d2a304a15c266179347fd9425"
-"data/source_cards/iem_hads.yaml" = "ce54c07cafe30e3e85d63a88f404ef1046126de728021e9cdf97ae4a980b8932"
+"data/source_cards/gridmet.yaml" = "107c08428d9775b0c984d6c0113ee946bffb81b8249bd91c20bf1ff5e726f277"
+"data/source_cards/hrrr.yaml" = "08040db20d9fb9fc502f10489f5b3419cbdae5d6dca6d59bb4268cd629417f89"
+"data/source_cards/iem_hads.yaml" = "d2daf7a1a95eedb4b3b38c86f8c7636a771a70830199f66b96e1405168d6682d"
 
 [tooling]
 line_length = 100

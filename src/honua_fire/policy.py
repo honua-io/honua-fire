@@ -7,7 +7,7 @@ import math
 import re
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, ValidationInfo, field_validator
 
 from honua_fire.contract import read_document
 from honua_fire.modelcards import ModelCard
@@ -71,11 +71,13 @@ class _StrictModel(BaseModel):
 
 
 class Policy(_StrictModel):
-    """Policy governing allowed licences, outbound host allow-list, and spend cap."""
+    """Policy governing allowed licences, host allow-list, spend cap, and optional paths."""
 
     licences_allowed: tuple[str, ...]
     network_hosts: tuple[str, ...]
     spend_cap_usd: float
+    register_dir: str | None = None
+    studies_file: str | None = None
 
     @field_validator("licences_allowed")
     @classmethod
@@ -107,6 +109,13 @@ class Policy(_StrictModel):
         if not math.isfinite(value) or value < 0.0:
             raise ValueError(f"spend_cap_usd must be finite and non-negative, got {value!r}")
         return float(value)
+
+    @field_validator("register_dir", "studies_file")
+    @classmethod
+    def _check_abs_path(cls, value: str | None, info: ValidationInfo) -> str | None:
+        if value is not None and (not value.strip() or not Path(value).is_absolute()):
+            raise ValueError(f"{info.field_name} must be an absolute path, got {value!r}")
+        return value
 
 
 def default_policy() -> Policy:

@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 
 import numpy as np
 import pytest
+from prior_helper import example_prior_work
 from scipy import stats as scipy_stats
 
 from honua_fire.claims import CLAIM_SCHEMA, REQUIRED_CHECKS
@@ -63,6 +64,7 @@ def _contract_for(
 ) -> Contract:
     return Contract(
         schema_version=SCHEMA_VERSION,
+        prior_work=example_prior_work(),
         contract_id="ctr-r5",
         study_id="study-r5",
         question="Does candidate beat baseline?",
@@ -452,7 +454,7 @@ def test_compare_zero_and_one_defined_clusters() -> None:
 
 def test_public_constants_and_default_bootstrap_replay() -> None:
     """R5: all stage 2 public constants and default bootstrap match literal docs/API.md values."""
-    assert SCHEMA_VERSION == "honua.fire.contract.v4"
+    assert SCHEMA_VERSION == "honua.fire.contract.v5"
     assert DEFAULT_ALPHA == 0.05
     assert EXEMPTABLE_CHECKS == ("split.label_canary",)
     assert PREDICTIONS_SCHEMA == "honua.fire.predictions.v1"

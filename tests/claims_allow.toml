@@ -3,3 +3,47 @@ file = "src/honua_fire/policy.py"
 text = "1.0"
 cited = "CC0 1.0 Universal licence identifier in DEFAULT_LICENCES standard constant"
 where = "https://creativecommons.org/publicdomain/zero/1.0/"
+
+[[number]]
+file = "src/honua_fire/rocrate.py"
+text = "1.3"
+cited = "RO-Crate 1.3 specification identifier in RO_CRATE standard constant"
+where = "https://w3id.org/ro/crate/1.3"
+
+[[number]]
+file = "src/honua_fire/rocrate.py"
+text = "0.6"
+cited = "Process Run Crate 0.6 profile version in PROFILE standard constant"
+where = "https://w3id.org/ro/wfrun/process/0.6"
+
+[[number]]
+file = "docs/REFORMS.md"
+text = "10.1126"
+cited = "Science Advances DOI prefix for Kapoor et al. 2024 REFORMS paper"
+where = "doi:10.1126/sciadv.adk3452"
+
+[[fallback]]
+file = "src/honua_fire/cli.py"
+line_contains = "except OSError:"
+why = "Attempts log is best-effort operator telemetry; append failures must not alter step outcome or exit code per API.md v28."
+
+[[fallback]]
+file = "src/honua_fire/mcp.py"
+line_contains = "except OSError:"
+why = "Attempts log is best-effort operator telemetry; append failures must not alter MCP tool outcome or errors per API.md v28."
+
+[[fallback]]
+file = "src/honua_fire/telemetry.py"
+line_contains = "except FileNotFoundError:"
+why = "A missing attempts log explicitly means zero recorded attempts per API.md v28, not an invented value."
+
+[[fallback]]
+file = "src/honua_fire/candidates.py"
+line_contains = "except FileNotFoundError:"
+why = "A missing candidates file explicitly means zero recorded candidate sets per API.md v29, not an invented value."
+
+[[word]]
+file = "src/honua_fire/data/source_cards/nifc_wfigs.yaml"
+line_contains = "Currently only certified perimeters"
+backed_by = "tests/test_cards.py::test_packaged_source_cards_and_cli_sources_include_content_citations"
+checked = "Verbatim publisher quote inside standard file nifc_wfigs.yaml; checked against scope.toml SHA-256 and loaded in sources output."

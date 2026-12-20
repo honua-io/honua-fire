@@ -30,7 +30,54 @@ The tools decide what may be claimed. Your job is to bring them honest inputs, i
 - Splits are by cluster, never by row, and no label of a scored cluster reaches the fit.
 - The wording of a result is the tool's wording. Do not strengthen it, and do not add a number the bundle does not hold.
 - You cannot set a tolerance, a level, a time or a policy through a tool, and you do not ask the person to loosen one so that a claim passes.
+- Building the enrolment before `declare` may read whether a truth value exists and whether it lies in the valid range the contract's unit description states. It reads nothing else of the truth: no model is run against it, no error is computed, no value is printed or plotted.
+- When the fit data and the scored data cover the same periods or groups under different units (other stations in the same weeks), give the fit clusters another namespace and the same label (`week_fit:2025-06-02` beside `week:2025-06-02`). The split check then passes and says the labels are shared; repeat that sentence in your write-up. Do not rename a cluster to hide an overlap of the same units.
+- Declare all contracts of one study before the first `evaluate`, give them one `study_id`, and set `family_size` to their number. Then run `evaluate` without `--truth` once for each contract, so that every contract's predictions are on the ledger before any truth is read. Only then evaluate with `--truth`. In that order their looks do not count against each other; in any other order they do.
+- A `directional` contract can only return `SUPERIOR`, `INFERIOR` or `INCONCLUSIVE`. When "no difference that matters" is a likely and useful answer, declare the `equivalence` rule with a margin, or a second contract with it, before the look. The tool cannot call two arms equivalent afterwards.
+- `bundle --out` needs a file name ending in `.firebundle`. `sources` shows for each card whether the active policy allows it.
 
 ## Trying it out
 
 `honua-fire --workspace DIR demo clean` writes a small made-up study into an empty folder; `demo leak` writes the same study with a candidate that has seen the held-out labels. Take each through the steps above and compare what `evaluate` returns.
+
+## Finding a question worth asking
+
+Do not start from what is easy to run. Start from what the field has left open and what the data can settle.
+
+1. Read the register for your topic: the search gaps (things readers looked for and did not find), pairs of published claims
+   that disagree, and claims whose scope is narrow (one station, one season, one fuel).
+2. Run `honua-fire sources` to see which data sources have a card. A question no card can score is not a candidate yet.
+   Run `honua-fire studies` to see what has already been run here: the register holds published work only. A candidate
+   near a past study names it in `overlaps` and says in `differs` what it adds, or it is dropped. Put the digest that
+   `studies` prints in the list as `studies_digest`.
+3. Write several candidates, not one. Each names the register entries it grew from, the sources it would read, what it would
+   be scored against, and its prior-work search as described in the next section.
+4. Have a second reader, briefed as a sceptical referee, try to show each candidate is already answered or would not matter to
+   a fire scientist. Give the referee the text of the entries and past studies you cite; it may not be able to open them. Mark each `survivor` (with a rank), `replication` or `dropped` (with the reason).
+5. Run `honua-fire propose candidates.json`. It checks the list against the register and the source cards and keeps it for
+   the operator. Fix what it flags.
+6. Show the ranked list to the owner. Declare only the question the owner picks, word for word, with that candidate's
+   `prior_work` block.
+
+## Before you declare: search what is already published
+
+A measured result is not a finding until you know it is not already in print. Do this before `declare`, not after the run.
+
+1. Split the question into parts that could each be known on their own (the effect, its cause, the method, the baseline).
+2. Search the register for each part with several wordings (the field's words and plain words: "afternoon" and "1400 LST",
+   "sun" and "radiation"). Read the entries you find and the search gaps beside them. Keyword search misses plain wording:
+   when the operator gives you a semantic search over the register and the wider literature, use it too. A hit outside the
+   register is a lead to read, not an entry; name the search in your queries.
+3. Give each part a verdict: `known` (a published claim answers it), `partly_known` (say in the note what is left), or
+   `not_found`. List the nearest entries even for `not_found`.
+4. Have a second reader, briefed as a sceptical referee who expects the result to be known, try to overturn each `not_found`.
+5. Write the `prior_work` block with the register's version and digest, the parts and the search record. `declare` refuses
+   without it.
+
+The tool checks that the entries exist in that version of the register. It cannot check that you chose the right ones. A
+part marked `known` makes the study a replication, which is a fine thing to run and must be called that. Never write that a
+result is new: the strongest true sentence is that it was not found in this version of the register and this search.
+
+## Attempts log
+
+The CLI and MCP server append each invocation (including refusals) to `attempts.jsonl` in the workspace so the operator can inspect what was tried. The log is not chained, is not part of any bundle, and has no MCP tool; only the operator runs `honua-fire telemetry` to summarize it.

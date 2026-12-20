@@ -14,5 +14,5 @@ Nothing missing is filled, skipped, clipped, or replaced; any missing file, colu
 
 ## Producer Steps
 
-1. `raw_forecasts` linearly interpolates six-hourly marks to hourly temperature and relative humidity (`hourly`), steps ten-hour fuel moisture hour by hour with `honua_fire.physics` (`drive`), and records uncorrected values alongside `persistence` without reading any truth table. Each station start is driven once for all of its leads.
+1. `raw_forecasts` linearly interpolates six-hourly marks to hourly temperature and relative humidity (`hourly`), capping dewpoint at the air temperature before computing relative humidity, steps ten-hour fuel moisture hour by hour with `honua_fire.physics` (`drive`), and records uncorrected values alongside `persistence` without reading any truth table. Each station start is driven once for all of its leads.
 2. `produce` takes the `Raw` output and a `TruthSet`, computes weekly mean errors over `training_weeks` (weeks whose Monday is more than seven days from the scored week's Monday), subtracts the plain mean of those weekly errors from forecast arms only, and returns `(RunRecord, PredictionSet)`.

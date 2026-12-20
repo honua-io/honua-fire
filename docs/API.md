@@ -1,7 +1,7 @@
 # honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b, 4c, 5a, 5c, 5d, 5e, 5b, 5g, 5h, 6, 6b, 6c, 6d, 6e and 6f
 
-Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build.
-Version 23. Text marked **(v23)** is new since version 22, **(v22)** since version 21, **(v21)** since version 20, **(v20)** since version 19, **(v19)** since version 18, **(v18)** or **(v17)** since version 16; **(v16)** to **(v2)** mark what those versions brought. The last sections list every change.
+Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build. Version 39; the sections "Changes in version N" at the end are part of it and win over earlier text.
+Through version 24, text marked **(v24)** is new since version 23, **(v23)** since version 22, **(v22)** since version 21, **(v21)** since version 20, **(v20)** since version 19, **(v19)** since version 18, **(v18)** or **(v17)** since version 16; **(v16)** to **(v2)** mark what those versions brought. The last sections list every change.
 
 It lists every public name of the modules built so far. Each module sets `__all__` to exactly the names listed for it.
 `tests/standard/test_api.py` checks this, and the values of the public constants. Everything else starts with an underscore.
@@ -18,7 +18,7 @@ Common rules:
 ## contract.py (rule R1)
 
 ```python
-SCHEMA_VERSION = "honua.fire.contract.v4"      # (v11)
+SCHEMA_VERSION = "honua.fire.contract.v5"      # (v25)
 DEFAULT_ALPHA = 0.05
 EXEMPTABLE_CHECKS = ("split.label_canary",)
 
@@ -39,7 +39,8 @@ class Split(BaseModel):      kind: SplitKind; scored_clusters_digest: str; enrol
 class Exemption(BaseModel):  check: str; reason: str
 
 class Contract(BaseModel):
-    schema_version: Literal["honua.fire.contract.v4"]
+    schema_version: Literal["honua.fire.contract.v5"]
+    prior_work: PriorWork | None = None     # (v25) see "Changes in version 25"; refused when None unless synthetic is true
     contract_id: str; study_id: str; question: str
     unit: Entity; cluster: Entity; arms: Arms; metric: MetricSpec
     decision: Decision; inference: Inference; timing: Timing; split: Split
@@ -733,8 +734,9 @@ Writers in several processes at once lose no line and leave a valid file. A refu
 ## bundle.py (evidence that can be recomputed; rule R8) **(v6)**
 
 ```python
-BUNDLE_SCHEMA = "honua.fire.bundle.v1"
-MEMBERS = ("manifest.json", "contract.json", "predictions.parquet", "truth.parquet", "run_record.json",
+BUNDLE_SCHEMA = "honua.fire.bundle.v2"      # (v26)
+MEMBERS = ("ro-crate-metadata.json", "manifest.json",      # (v26) the crate member, see "Changes in version 26"
+           "contract.json", "predictions.parquet", "truth.parquet", "run_record.json",
            "checks.json", "results.json", "claims.json", "ledger_excerpt.jsonl")
 MAX_MEMBER_BYTES = 268_435_456
 MAX_BUNDLE_BYTES = 1_073_741_824
@@ -751,7 +753,7 @@ class BundleError(ValueError)
 class Level(StrEnum):       L1_INTACT = "L1_INTACT"; L2_RECOMPUTED = "L2_RECOMPUTED"
 class Member(BaseModel):    sha256: str; size: int
 class Manifest(BaseModel):
-    schema_version: Literal["honua.fire.bundle.v1"]
+    schema_version: Literal["honua.fire.bundle.v2"]
     package_version: str; ledger_head: str; contract_digest: str; run_id: str
     truth_included: bool; truth_digest: str | None
     members: dict[str, Member]
@@ -1675,7 +1677,7 @@ Refused: a file that is missing or is not Parquet; a column missing, unknown or 
 - `clusters` names the weeks to score; `None` is all. The correction of a week does not depend on which weeks are asked for.
 - Predictions: units `percent`, `synthetic` that of the truth, the columns without `issued_at`, the arms of `raw.values`.
 - Record: `fitted` true; one fold for each scored week, in order, with `training_weeks` as `fitted_on` and `labels_until` `None`; `label_version` that of the truth; `seed` and `cost` `None`; `device` `cpu`; `code_version` `studies/dfmc_forecast`; `code_digest` the SHA-256 of `produce.py`; `synthetic` that of the truth; `inputs` those of `raw`; the two times from `clock`, called once at the beginning and once at the end.
-- Plan: `valid_from` and `valid_to` the earliest and latest enrolled `valid_at`; `input_sources` the sources of `inputs`. With the arm `aifs`: model card `aifs_single_1_1`, model inputs `era5`, variables `d2m` and `t2m`, lead hours 6, 12, ..., 120, and the area; `weights_sha256` is required and `weights_licence` is `cc-by-4.0`. Without it: no model card, and the five fields that go with one are empty; a `weights_sha256` is refused.
+- Plan: `valid_from` and `valid_to` the earliest and latest enrolled `valid_at`; `input_sources` the sources of `inputs`. With the arm `aifs`: model card `aifs_single_1_1`, model inputs `era5`, variables `d2m` and `t2m`, lead hours 6, 12, ..., 120, and the area; `weights_sha256` is required, **(v24)** the hash of the checkpoint file as the card gives it, and `weights_licence` is `cc-by-4.0`. Without it: no model card, and the five fields that go with one are empty; a `weights_sha256` is refused.
 
 **Your tests** run offline on tables they write themselves, made up and `synthetic`. At least: each function against values worked out by hand or by a second way of computing in the test; every refusal above; that a changed label in a scored week changes no prediction of that week, and in a week three weeks away does; that `check_label_canary` passes on the producer with reruns made from `canary_tasks`, and fails for a producer that uses all weeks for the correction; that `check_fit` of the AIFS plan passes against the shipped cards for a scored period after 2022.
 
@@ -1740,3 +1742,637 @@ Stage 6e, fix 1: the lead range of the card `aifs_single_1_1`.
 ## Changes in version 23
 
 Stage 6f: the source card `data/source_cards/iem_hads.yaml` and the producer of the forecast study, `studies/dfmc_forecast/`. No module changes.
+
+## Changes in version 24
+
+Stage 6g: the card `aifs_single_1_1` states the publisher's hash of the weights file, so that a run can be tied to the card. No module changes.
+
+## Changes in version 25
+
+Stage K5. A study re-measured a result that had been in print since 1977. A contract now says what was searched before the
+question was asked, and the report says only what that search supports. A register of published results is a folder kept
+elsewhere (an Open Knowledge Format bundle); this package reads it and never writes it. No new dependency.
+
+Ceilings moved, the total unchanged: `priorwork.py` 150 (new), `claims.py` 405 (was 380), `steps.py` 480 (was 470),
+`policy.py` 210 (was 200), `contract.py` 475 (was 470), paid for by `physics/` 270 (was 400), `mcp.py` 205 (was 250) and
+`workspace.py` 65 (was 90).
+
+### priorwork.py (what was searched before the question was asked; rule R1)
+
+```python
+VERDICTS = ("known", "partly_known", "not_found")
+
+class PriorPart(BaseModel):     part: str; verdict: str; entries: tuple[str, ...] = (); note: str = ""
+class SearchRecord(BaseModel):  searched_at: str; queries: tuple[str, ...]; searched_by: str
+class PriorWork(BaseModel):     register_digest: str; register_version: int; parts: tuple[PriorPart, ...]; search: SearchRecord
+class PriorFinding(BaseModel):  code: str; message: str
+
+def register_digest(register: Path) -> str
+def check_prior_work(prior: PriorWork, register: Path) -> tuple[PriorFinding, ...]
+def prior_sentences(prior: PriorWork | None) -> tuple[str, tuple[str, ...]]
+```
+
+All four models are frozen, strict and forbid extra keys, like the models of contract.py. priorwork.py imports nothing from
+this package (contract.py imports it).
+
+- `PriorPart` is refused when `part` is blank; when `verdict` is not in `VERDICTS`; when an entry is given twice or does not match
+  `[a-z0-9][a-z0-9-]{2,79}(/[a-z0-9][a-z0-9-]{2,79}){1,3}`; when the verdict is `known` or `partly_known` and there is no entry;
+  when the verdict is `partly_known` and `note` is blank (the note says what is not yet published).
+- `SearchRecord` is refused when `searched_at` is not a real date written `YYYY-MM-DD`; when there is no query or one is blank or
+  given twice; when `searched_by` is blank.
+- `PriorWork` is refused when `register_digest` is not 64 lower-case hex characters; when `register_version` is under 1 or a boolean;
+  when there is no part or two parts have the same text.
+- `Contract` (contract.py) is refused when `prior_work` is `None` and `synthetic` is false. The block is part of the contract and of
+  its digest: it cannot change after the declaration.
+- `register_digest(register)` is the SHA-256, as lower-case hex, of the UTF-8 text made of one line per file, sorted by path:
+  `<path relative to register, with "/">\t<sha256 of the file's bytes>\n`, over every file under `register` whose name ends in `.md`,
+  except files named `index.md` or `log.md` and any path with a part that starts with a dot. It raises `ValueError` when
+  `register` is not a folder.
+- `check_prior_work(prior, register)` returns the findings, sorted by code then message, and an empty tuple when there is none:
+  `P-REGISTER` when `register` is not a folder, has no `index.md`, or the front matter of `index.md` (YAML between the first two
+  `---` lines, read with `yaml.safe_load`) is not a mapping holding `x-hf-register-version` and `x-hf-register-digest` (after this
+  finding nothing else is checked); `P-DIGEST` when `register_digest(register)` differs from `prior.register_digest` or from the
+  digest in `index.md`; `P-VERSION` when the version in `index.md` differs from `prior.register_version`; `P-ENTRY`, once per entry,
+  when `register/<entry>.md` is not a file; `P-TYPE`, once per part, when the verdict is `known` or `partly_known` and none of its
+  entries that exist has `type: Published Claim` in its front matter, and once per entry whose type is `Source`.
+  It reads files only under `register`; it never follows an entry outside it (the pattern admits no `..`).
+- `prior_sentences(prior)` returns `("", ())` for `None`. Otherwise the first value is `""` when no part is `known`, and else one
+  sentence that contains the word "replicates" and the text `f"{k} of {n}"` (parts known, parts in all). The second value has
+  one sentence per part, in the order of the parts, each containing the part's text and its entries joined by ", ":
+  for `known`, a sentence saying that this is not a new result because it is published; for `partly_known`, that it is not
+  wholly new, with the note; for `not_found`, a sentence containing
+  `f"not found in register version {prior.register_version}"`, the first 12 characters of the digest and
+  `f"the search of {prior.search.searched_at}"`, and saying that this is not proof that nobody has published it.
+  No sentence says that a result is new, novel or first, or uses the word "discover" in any form. The same input gives the same text.
+
+### policy.py
+
+`Policy` gains `register: str | None = None`: the folder of the register, written by a person in the policy file. It is refused
+when it is blank or not an absolute path. `default_policy()` has `None`.
+
+### steps.py
+
+`declare`: when the contract has a `prior_work` block, the step refuses with `StepError` when the session's policy has no
+`register`, and when `check_prior_work(contract.prior_work, Path(policy.register))` returns a finding; the message holds every
+finding's code and message. Nothing is written to the ledger when it refuses. The register is read, never written, and it may lie
+outside the workspace: it is named by the policy, not by the caller. No other step reads the register.
+cli.py and mcp.py do not change: the register comes with `--policy`.
+
+### claims.py
+
+With `w, extra = prior_sentences(contract.prior_work)`: the claim's `wording` ends with `w` (after one space) when `w` is not
+empty, and `does_not_show` ends with the entries of `extra`. So every report states, for each part of the question, whether it
+is published, and bundles made from a contract carry it. The claim schema does not change.
+
+### The reference study and the tests
+
+The three contracts of `studies/dfmc_hourly/` are at contract v5 with a `prior_work` block written by the checker (a keyword
+search of register version 5; every part `not_found`). Their digests changed. Tests that declare them need that register:
+tests under `tests/reference_study/` take its folder from the environment variable `HONUA_FIRE_REGISTER`, in the same way and
+under the same mark as they take the archive.
+`tests/standard/register_example/` is a small made-up register (version 2, digest `19be52e978b37c165d7df8664020ddf31687dcd3568a4fc4fffed3b4157f574f`) for all other tests. Its claim is
+`fuel-moisture/model-bias/afternoon-wet-bias-example-1977`, its gap `fuel-moisture/gaps/example-2017-not-opened`, its sources
+`sources/example-1977` and `sources/example-2017`.
+
+### The skill
+
+`skills/honua-fire-study/SKILL.md` gains the section "Before you declare: search what is already published".
+
+## Changes in version 26
+
+Stage S1. The owner asked for accepted open standards in place of private formats. A bundle is now also a research object
+that other tools can read: an RO-Crate 1.3 that follows the Process Run Crate profile 0.6 (https://w3id.org/ro/crate/1.3,
+https://w3id.org/ro/wfrun/process/0.6). Nothing a bundle proved before is weakened: the manifest, the hashes and the replay stay.
+No new dependency: the crate is JSON written with the standard library.
+
+Ceilings moved, the total unchanged: `rocrate.py` 130 (new) and `bundle.py` 865 (was 850), paid for by `__init__.py` 10 (was 40),
+`stats.py` 378, `netguard.py` 378, `design.py` 86, `sources.py` 190, `modelcards.py` 212, `claims.py` 390, `contract.py` 467,
+`cli.py` 272, `steps.py` 472.
+
+### rocrate.py (the bundle as a research object; rule R8)
+
+```python
+CRATE_NAME = "ro-crate-metadata.json"
+RO_CRATE = "https://w3id.org/ro/crate/1.3"
+PROFILE = "https://w3id.org/ro/wfrun/process/0.6"
+TOOL_URL = "https://github.com/honua-io/honua-fire"
+
+def crate_metadata(members: Mapping[str, bytes]) -> bytes
+def check_crate(members: Mapping[str, bytes]) -> tuple[str, ...]
+```
+
+`members` maps each member name of a bundle, other than `CRATE_NAME`, to its bytes. rocrate.py imports nothing from bundle.py
+(bundle.py imports it); it reads the JSON members as plain JSON.
+
+`crate_metadata` returns the UTF-8 bytes of `json.dumps(document, indent=1, sort_keys=True, ensure_ascii=False)` followed by one
+newline, where `document` has `"@context": [RO_CRATE + "/context", "https://w3id.org/ro/terms/workflow-run/context"]` and a
+`"@graph"` list with exactly these entities, in this order (`man`, `con`, `rec`, `claim` are the parsed `manifest.json`,
+`contract.json`, `run_record.json`, `claims.json`; `names` is the member names in the order of `MEMBERS` without `CRATE_NAME`):
+
+1. `{"@id": CRATE_NAME, "@type": "CreativeWork", "about": {"@id": "./"}, "conformsTo": {"@id": RO_CRATE}}`
+2. the root: `"@id": "./"`, `"@type": "Dataset"`, `"name": f"{con['study_id']}: {con['contract_id']}"`, `"description": con["question"]`,
+   `"datePublished": end`, `"license": {"@id": "#licence"}`, `"conformsTo": {"@id": PROFILE}`, `"hasPart"`: one `{"@id": name}` per
+   name, `"mentions": {"@id": run}`
+3. `{"@id": "#licence", "@type": "CreativeWork", "name": "Licence not stated by the producer", "description": "The bundle does not state a licence for its data."}`
+4. `{"@id": PROFILE, "@type": ["CreativeWork", "Profile"], "name": "Process Run Crate", "version": "0.6"}`
+5. `{"@id": TOOL_URL, "@type": "SoftwareApplication", "name": "honua-fire", "url": TOOL_URL, "version": man["package_version"]}`
+6. `{"@id": "#producer", "@type": "Organization", "name": "The producer of this bundle (not identified)"}`
+7. the run: `"@id": run`, `"@type": "CreateAction"`, `"name": f"Evaluation of run {man['run_id']}"`,
+   `"description": f"Verdict: {claim['verdict']}. Contract {man['contract_digest']}."`, `"instrument": {"@id": TOOL_URL}`,
+   `"agent": {"@id": "#producer"}`, `"object"`: the names among `contract.json`, `predictions.parquet`, `truth.parquet`,
+   `run_record.json` that are present, `"result"`: `checks.json`, `results.json`, `claims.json`, `ledger_excerpt.jsonl`, each as
+   `{"@id": name}`, `"startTime": rec["started_at"]`, `"endTime": end`, `"actionStatus": "http://schema.org/CompletedActionStatus"`
+8. one `File` per name, in order: `"@id": name`, `"@type": "File"`, `"name": name`, a `"description"` of one sentence (your wording,
+   fixed per member), `"encodingFormat"` (`application/json` for `.json`, `application/vnd.apache.parquet` for `.parquet`,
+   `application/jsonl` for `.jsonl`), and, for every name but `manifest.json`, `"contentSize": str(len(data))` and
+   `"sha256"` of the bytes as lower-case hex. `manifest.json` has no hash here because the manifest holds the hash of the crate.
+
+`run` is `"urn:uuid:" + str(uuid.uuid5(uuid.NAMESPACE_URL, f"honua-fire:{man['contract_digest']}:{man['run_id']}"))`.
+`end` is the `at` of the first line of `ledger_excerpt.jsonl` whose `kind` is `result` and whose `run_id` is `man["run_id"]`,
+and `rec["finished_at"]` when there is none. The status says that the evaluation ran to its end; the verdict is in the description
+and in `claims.json`. The same members always give the same bytes. `tests/standard/rocrate_example/ro-crate-metadata.json` is a
+crate the checker's own writer made from a real bundle and the official validator accepted.
+
+`check_crate(members)` is given the members with `CRATE_NAME` among them and returns the problems, each naming `CRATE_NAME`; an empty
+tuple when there is none: the crate member is missing; it is not JSON; and, the one rule that covers everything else, its bytes
+differ from `crate_metadata` of the other members. So a crate cannot say anything about a bundle that its members do not say.
+
+### bundle.py
+
+`BUNDLE_SCHEMA` is `honua.fire.bundle.v2`. `MEMBERS` begins with `CRATE_NAME`. `write_bundle` writes the crate member first, made by
+`crate_metadata` from the bytes of the other members; the manifest lists it with its hash and size like every other member.
+`verify_bundle`, after step 2 and only when steps 1 and 2 found no problem, adds the problems of `check_crate`; with one the level
+is `None`. A bundle of schema v1 is refused at step 2 as before any other schema it does not know.
+
+### policy.py
+
+The field `register` of `Policy` is now `register_dir` (the old name shadowed a method of the base class and needed a warning
+filter, which goes). Same rules, same use in `declare`; a policy file that still says `register` is refused as an unknown key.
+
+### Checking by outsiders
+
+`rocrate-validator -y validate -p process-run-crate-0.6 -l required BUNDLE` (package `roc-validator`, Apache-2.0) accepts a bundle
+written by this version. The validator does not recompute hashes: `verify_bundle` and `replay_bundle` remain the check of content.
+
+## Changes in version 27
+
+Stage S2. Two things.
+
+### rocrate.py: the end time (corrects version 26)
+
+Version 26 named ledger fields that do not exist. `end` is the `ts` of the first line of `ledger_excerpt.jsonl` whose `kind` is
+`result` and whose `payload["run_id"]` is `man["run_id"]`, and `rec["finished_at"]` when there is none. So `endTime` of the run
+and `datePublished` of the root are the time the evaluation was recorded. Everything else in `crate_metadata` is unchanged.
+`tests/standard/rocrate_example/ro-crate-metadata.json` is replaced by a crate written under this rule.
+
+### docs/REFORMS.md
+
+A standard file: where a bundle answers each of the 32 REFORMS items, and which items the study's author must answer. The README
+links to it in one sentence. No code reads it. A test checks that it has exactly one row for each identifier 1a-1c, 2a-2e, 3a-3g,
+4a-4c, 5a-5f, 6a-6c, 7a-7c, 8a-8b, and that every bundle member it names is in `MEMBERS`.
+
+## Changes in version 28
+
+Stage T1. The owner wants to see what agents try and where they are stopped. The ledger holds only what went through; a refused
+step leaves no line. This version adds a second file, the attempts log, written by the two shells. The owner raised the total
+ceiling to 8150 for it: `telemetry.py` 97 (new), `cli.py` 300 (was 272), `mcp.py` 230 (was 205). docs/REFORMS.md row 2b is
+corrected (the tool's entity, not the root entity, names the package version).
+
+### telemetry.py (what was tried; rule R12)
+
+```python
+ATTEMPTS_NAME = "attempts.jsonl"
+ATTEMPT_SCHEMA = "honua.fire.attempt.v1"
+RESULTS = ("ok", "flagged", "refused")
+
+class Attempt(BaseModel):        # frozen, extra="forbid", strict, no NaN
+    schema_version: Literal["honua.fire.attempt.v1"]
+    at: str                      # when the step started, text of the ledger's form YYYY-MM-DDTHH:MM:SS.ffffffZ
+    surface: Literal["cli", "mcp"]
+    step: str                    # the name as steps.py has it, with "_" (check_fit); for the commands that are not steps, the command with "-" read as "_"
+    result: Literal["ok", "flagged", "refused"]
+    error: str | None            # for "refused": the name of the exception's class; else None
+    message: str | None          # for "refused": str(exception), cut to 300 characters; else None
+    seconds: float               # >= 0
+    contract_digest: str | None  # the outcome's, when there is an outcome
+    verdict: str | None          # the verdict of the outcome's claim, when the outcome carries a claim
+    failed_checks: tuple[str, ...]   # names of the outcome's checks whose status is FAIL, in order
+    findings: int                # number of the outcome's findings
+    receipt_level: str | None    # the level of the outcome's receipt, when there is one and it has a level
+
+def attempt_of(*, at: datetime, surface: str, step: str, seconds: float,
+               outcome: Outcome | None, refusal: BaseException | None) -> Attempt
+def append_attempt(workspace: Workspace, attempt: Attempt) -> None
+def read_attempts(workspace: Workspace) -> tuple[Attempt, ...]
+def summarize(attempts: Sequence[Attempt]) -> dict[str, Any]
+```
+
+- `attempt_of` needs exactly one of `outcome` and `refusal` (else `ValueError`). With a refusal the result is `refused`. With an
+  outcome it is `flagged` when the outcome has a check of status `FAIL`, a receipt with problems, or findings (the cases in
+  which the command line returns 3), and `ok` otherwise. `at` must be aware; it is written in UTC.
+- `append_attempt` adds `canonical_json(attempt.model_dump(mode="json"))` and a line feed to `workspace.root / ATTEMPTS_NAME`,
+  creating the file when it is missing. It is the one function of this module that writes.
+- `read_attempts` returns the lines in order; a missing file is no attempts; a line that does not validate is refused with
+  `ValueError` naming its number.
+- `summarize` returns exactly:
+  `{"attempts": n, "first_at": <at of the first or None>, "last_at": <at of the last or None>,
+    "by_step": {step: {"ok": n, "flagged": n, "refused": n, "seconds_total": <sum rounded to 3 places>}},
+    "refusals": {error: n}, "failed_checks": {check name: n}, "verdicts": {verdict: n}}`,
+  every mapping with its keys sorted, steps with no attempt left out.
+- The attempts log is for the operator. It is not chained, not part of any bundle, and proves nothing: an agent can write in the
+  workspace. No verdict, check or refusal of the package reads it. The module imports nothing that reads a clock.
+
+### cli.py
+
+- `main` records one attempt for every command except `telemetry`, after the step returned or refused and before it writes to a
+  stream: `at` is the clock read before the step, `seconds` the difference to the clock read after it, `surface` is `cli`.
+  Nothing is recorded when the workspace or the policy could not be opened (there is no session to record in) or when the
+  command line itself is wrong. An `OSError` while appending is ignored: telemetry never changes what a step returns.
+- A new command that is not a step: `telemetry` prints
+  `canonical_json({"step": "telemetry", "summary": summarize(read_attempts(workspace))})` and a newline and returns 0. A refusal
+  is reported like any other. `OUT` of `report`, `canary`, `questions` and `anchor` that names the attempts log is refused with
+  `ValueError`, as for the ledger.
+
+### mcp.py
+
+- Every tool records one attempt in the same way, `surface` `mcp`, before it returns its result or raises its `ToolError`.
+  There is no telemetry tool: an agent is not shown the log.
+
+## Changes in version 29
+
+Stage Q1. The package checks a question once an agent has one; nothing helped the agent find a good one, and the first study
+rediscovered a 1977 result. This version adds a step before `declare`: the agent writes a list of candidate questions, each
+grown from named register entries, naming the data that would score it and carrying its prior-work search; the tool checks
+the list against the register and the source cards and keeps it in the workspace for the operator. The owner raised the total
+ceiling to 8330 for it: `candidates.py` 130 (new), `priorwork.py` 160 (was 150), `cli.py` 340 (was 300).
+
+### priorwork.py
+
+```python
+def entry_type(register: Path, entry: str) -> str | None
+```
+
+- The value of `type` in the front matter of `register / f"{entry}.md"`, when `entry` has the form of an entry id, the file
+  exists inside the register folder, its front matter reads and `type` is text. Otherwise `None`. It never raises for a bad
+  `entry`; `register` not a `Path` is a `ValueError`.
+
+### candidates.py (questions worth asking; rule R1)
+
+```python
+CANDIDATES_NAME = "candidates.jsonl"
+CANDIDATES_SCHEMA = "honua.fire.candidates.v1"
+BASES = ("gap", "contradiction", "narrow_scope", "other")
+STATUSES = ("survivor", "replication", "dropped")
+
+class Candidate(BaseModel):      # frozen, extra="forbid", strict, no NaN
+    id: str                      # [a-z0-9]+(-[a-z0-9]+)*, at most 64 characters
+    question: str                # not blank, at most 600 characters
+    basis: str                   # one of BASES
+    grew_from: tuple[str, ...]   # register entry ids, no repeats; at least one unless basis is "other"
+    sources: tuple[str, ...]     # ids of the source cards the study would read; at least one, no repeats, none blank
+    truth: str                   # what the answer would be scored against; not blank
+    prior_work: PriorWork        # the block the contract would carry, unchanged
+    status: str                  # one of STATUSES
+    rank: int | None             # a survivor's place, from 1; None for the others
+    referee: str = ""            # who tried to overturn it; not blank for a survivor
+    note: str = ""               # not blank for "dropped" (why) and for basis "other" (where the question came from)
+
+class CandidateSet(BaseModel):   # frozen, extra="forbid", strict
+    schema_version: Literal["honua.fire.candidates.v1"]
+    proposed_at: str             # YYYY-MM-DD, a real date
+    proposed_by: str             # not blank
+    candidates: tuple[Candidate, ...]
+
+class CandidateFinding(BaseModel):   # frozen, extra="forbid", strict
+    candidate: str; code: str; message: str
+
+def load_candidates(path: Path) -> CandidateSet
+def check_candidates(cs: CandidateSet, register: Path, source_ids: Collection[str]) -> tuple[CandidateFinding, ...]
+def append_candidates(workspace: Workspace, cs: CandidateSet, findings: Sequence[CandidateFinding]) -> None
+def read_candidates(workspace: Workspace) -> tuple[dict[str, Any], ...]
+```
+
+Refused by the models with `ValueError` (a list that cannot be right):
+
+- A `Candidate` whose fields break the comments above; a `rank` that is a bool or below 1; a survivor without a rank or a
+  non-survivor with one.
+- A survivor with a part of verdict `known`: a known answer is a replication or is dropped. A `replication` with no part of
+  verdict `known`.
+- A `CandidateSet` with no candidate, a repeated `id`, a repeated `question` (compared after `str.strip`), or survivors whose
+  ranks are not exactly 1 to the number of survivors.
+
+`load_candidates` reads one UTF-8 JSON object and validates it (`model_validate` of the parsed object in JSON mode); a file
+that is not JSON, or not an object, is a `ValueError`.
+
+`check_candidates` returns findings (the list is plausible in form but not grounded), for the candidates in their order and
+within a candidate sorted by code then message. It raises `ValueError` when an argument has the wrong type.
+
+| Code | Finding |
+|---|---|
+| the codes of `check_prior_work` | each finding of `check_prior_work(candidate.prior_work, register)`, code and message unchanged |
+| `C-GREW` | a `grew_from` id whose `entry_type` is not `Published Claim` or `Search Gap`; message `not a claim or gap: <id>` |
+| `C-BASIS` | basis `gap` with no `grew_from` entry of type `Search Gap`; basis `narrow_scope` with none of type `Published Claim`; basis `contradiction` with fewer than two of type `Published Claim`; message `basis <basis> needs <a Search Gap|a Published Claim|two Published Claims>` |
+| `C-SOURCE` | a `sources` id not in `source_ids`; message `no source card: <id>` |
+
+`append_candidates` adds one line to `workspace.root / CANDIDATES_NAME`:
+`canonical_json({"set": cs.model_dump(mode="json"), "findings": [f.model_dump(mode="json") for f in findings]})` and a line
+feed, creating the file when missing. `read_candidates` returns the parsed lines in order; a missing file is no lines; a line
+that is not a JSON object with exactly the keys `set` and `findings`, or whose `set` does not validate, is refused with
+`ValueError` naming its number. Like the attempts log the file is for the operator: not chained, in no bundle, read by no
+verdict, check or refusal. The module reads no clock.
+
+### cli.py
+
+Two new commands. Neither is one of the steps, neither writes to the ledger, both record an attempt as every command does.
+
+- `propose CANDIDATES`: `CANDIDATES` is a file in the workspace, resolved as the other input files are. Refused with
+  `ValueError` when the policy sets no `register_dir`. Loads the set, checks it with the policy's register and the ids of
+  `load_source_cards()`, appends it with its findings to the candidates file, and prints
+  `canonical_json({"step": "propose", "candidates": n, "survivors": n, "replications": n, "dropped": n, "findings": [...]})`
+  with the findings as dumped. Its outcome is `Outcome(step="propose", findings=...)` with one `Finding` for each candidate
+  finding: `line` the candidate's place in the set from 1, `text` `"<code>:<candidate id>"` (a `Finding` holds no white space; the message is in the printed findings). So it returns 3 and is
+  recorded as flagged when there are findings, 0 and ok otherwise. A set the models refuse is a refusal like any other and
+  nothing is appended.
+- `sources`: prints `canonical_json({"step": "sources", "sources": [...]})`, the cards of `load_source_cards()` dumped in
+  JSON mode and sorted by id, and returns 0.
+
+`OUT` of `report`, `canary`, `questions` and `anchor` that names the candidates file is refused with `ValueError`, as for the
+ledger and the attempts log. The MCP server gets neither command in this version.
+
+## Changes in version 30
+
+Version 29 asked `propose` for a `Finding` whose text held spaces, which `report.Finding` refuses. The text is now
+`"<code>:<candidate id>"`. Nothing else changed.
+
+## Changes in version 31
+
+Stage Q2. The two commands of version 29 reach an agent that works through the MCP server, and fire perimeters get a source
+card. The owner raised the total ceiling to 8380: `candidates.py` 150 (was 130), `mcp.py` 260 (was 230).
+
+### candidates.py
+
+```python
+def propose(workspace: Workspace, place: str, register: Path | None, source_ids: Collection[str]) -> tuple[dict[str, Any], tuple[CandidateFinding, ...]]
+```
+
+- What the command `propose` does, in one place for both shells: `register` `None` is a `ValueError` (`policy sets no
+  register_dir`); loads `workspace.resolve(place)`, checks the set, appends it with its findings, and returns the payload
+  `{"step": "propose", "candidates": n, "survivors": n, "replications": n, "dropped": n, "findings": [...]}` (findings as
+  dumped) and the findings. `cli.py` calls it and prints the payload as before; nothing the command prints or returns changes.
+
+### mcp.py
+
+```python
+EXTRA_TOOLS = ("propose", "sources")
+```
+
+- `build_server` returns the nine tools of `TOOLS` followed by the two of `EXTRA_TOOLS`: eleven tools, still no resource, no
+  resource template and no prompt. This replaces "exactly the nine tools" of the earlier section. `TOOLS` is unchanged, and
+  scenarios still take their steps from `TOOLS` only.
+- `propose(candidates: str)` returns the payload of `candidates.propose` with the session's workspace, the policy's
+  `register_dir` (as a `Path`, or `None`) and the ids of `load_source_cards()`. `sources()` returns
+  `{"step": "sources", "sources": [...]}` as the command prints it. Neither takes a time, neither writes to the ledger.
+- Both record one attempt, `surface` `mcp`, with the outcome built as the command line builds it (`propose`: one `Finding`
+  for each candidate finding, so a list with findings is recorded as flagged; `sources`: `Outcome(step="sources")`). A
+  refusal raises `ToolError` as for the other tools and is recorded as refused.
+- The server's `instructions` text also says, before the six steps: propose candidate questions first (`sources`, then
+  `propose`) and declare only the question the owner picks. Each new tool has a description of one sentence.
+
+### data/source_cards/feds.yaml
+
+A seventh source card, `feds`: satellite-estimated fire perimeters every 12 hours, CC BY 4.0 as its Zenodo record states.
+`sources` therefore lists seven cards.
+
+## Changes in version 32
+
+Stage Q3. An eighth source card, `nifc_wfigs`: the official interagency fire perimeters. Their publisher's open data site
+states public access and a disclaimer but no licence, so the card's licence id is `public-no-licence-stated`, which no default
+policy allows: the owner names it in a policy to let a study read the source. `sources` lists eight cards. No code changes.
+
+## Changes in version 33
+
+Stage Q4. The first trial of the candidate step showed that an agent proposes studies this project has already run: the
+register holds published work only, by its own rule. This version gives the agent and the tool a list of the studies already
+run here. The owner raised the total ceiling to 8510: `candidates.py` 215 (was 150), `policy.py` 225 (was 210), `cli.py`
+365 (was 340), `mcp.py` 285 (was 260). The skill tells the agent to use a semantic search when the operator provides one and
+to hand the referee the entry texts. The line under this file's title now gives the version.
+
+### policy.py
+
+- `Policy` gains `studies_file: str | None = None`: the absolute path of the studies index, checked as `register_dir` is
+  (an absolute path or `None`; whether the file exists is found out when it is read).
+
+### candidates.py
+
+```python
+STUDIES_SCHEMA = "honua.fire.studies.v1"
+
+class PastStudy(BaseModel):      # frozen, extra="forbid", strict
+    id: str                      # [a-z0-9]+(-[a-z0-9]+)*, at most 64 characters
+    question: str                # not blank, at most 600 characters
+    finished: str                # YYYY-MM-DD, a real date
+    outcome: str                 # what was found, in words; not blank, at most 600 characters
+    bundle_sha256: str | None = None   # 64 lower-case hex characters when given
+
+class StudyIndex(BaseModel):     # frozen, extra="forbid", strict
+    schema_version: Literal["honua.fire.studies.v1"]
+    studies: tuple[PastStudy, ...]     # may be empty; ids unique
+
+def load_studies(path: Path) -> StudyIndex
+def studies_digest(index: StudyIndex) -> str
+```
+
+- `load_studies` reads one UTF-8 JSON object as `load_candidates` does. `studies_digest` is the SHA-256, in hex, of
+  `canonical_json(index.model_dump(mode="json"))` encoded as UTF-8.
+- `Candidate` gains `overlaps: tuple[str, ...] = ()` (ids of past studies the candidate comes near; each of the form of a study
+  id, no repeats) and `differs: str = ""`. A survivor with `overlaps` and a blank `differs` is refused by the model: a question
+  near a study already run survives only by saying what it adds.
+- `CandidateSet` gains `studies_digest: str | None = None` (64 lower-case hex characters when given): the digest of the studies
+  index the agent read.
+- `check_candidates(cs, register, source_ids, studies: StudyIndex | None = None)`. With `studies` `None` nothing about past
+  studies is checked. With an index, two more findings:
+
+| Code | Finding |
+|---|---|
+| `C-STUDIES` | `cs.studies_digest` is not `studies_digest(studies)`; one finding for the set, `candidate` `"*"`, message `studies digest mismatch: <the index's digest>`. It comes before every candidate's findings. |
+| `C-OVERLAP` | an `overlaps` id that is not in the index; message `no past study: <id>` |
+
+- `propose(workspace, place, register, source_ids, studies: StudyIndex | None = None)` passes the index on. Its payload is
+  unchanged in shape.
+- Lines of the candidates file written before this version still read: the new fields have defaults.
+
+### cli.py and mcp.py
+
+- `propose` loads the policy's `studies_file` when it is set and passes the index; a file that is missing or does not validate
+  is a refusal and nothing is appended. For the `C-STUDIES` finding the outcome's `Finding` has `line` 1 and text
+  `"C-STUDIES:*"`.
+- A new command `studies`, and a third tool in `EXTRA_TOOLS = ("propose", "sources", "studies")`: prints (returns)
+  `{"step": "studies", "digest": <studies_digest or None>, "studies": [...]}` with the studies dumped in JSON mode in the
+  file's order; with no `studies_file` the digest is `None` and the list empty. It records an attempt like `sources`. The
+  server lists twelve tools; its instructions name `studies` beside `sources`.
+
+## Changes in version 34
+
+Stage Q5. Agents proposing studies could not tell what a source holds. A source card's citations may now also name one of six
+content topics, which are not fields of the card: `coverage`, `grid`, `cadence`, `variables`, `members`, `attributes`. A
+`SourceCard` refuses a citation whose `field` is neither `licence`, `delay_hours` nor one of the six. Nothing else in
+`sources.py` changes, and no check of the package reads these citations: they inform the agent through `sources`. The eight
+cards carry such citations, each a sentence or table rows found on the publisher's page on the day read. This replaces
+"a citation names a field other than `licence` and `delay_hours`" in the earlier section. No ceiling changes.
+
+## Changes in version 35
+
+Stage Q6. The first study an agent ran end to end through the tool met four places where it had to work around the tool or
+guess. This version removes them. The owner raised the total ceiling to 8565 (version 35 said 8560, a sum error of the standard; version 36 corrects it and changes nothing else): `ledger.py` 540 (was 520), `leakage.py` 415
+(was 400), `cli.py` 378 (was 365), `mcp.py` 292 (was 285). No schema, verdict, digest or exit code changes.
+
+### ledger.py: contracts of one study declared together are one look
+
+In `exposure`, rule 2 of `clusters_seen_before` gains an exception. A `look` line with a truth digest is not an earlier line
+for this purpose when all of these hold:
+
+1. its contract is declared in the ledger and has the same `study_id` as `contract`, and is not `contract`;
+2. the `declare` line of `contract` stands before that look line;
+3. the number of distinct contracts with that `study_id` whose `declare` lines stand before that look line is at most
+   `contract.inference.family_size`.
+
+So a family of contracts declared before the first look does not mark its own later members as seen; a contract declared
+after a look of its study, or a study with more contracts than the declared family size, is still marked. Rules 1 and 3 and
+`declared_before_look` are unchanged.
+
+### leakage.py: the split check says when fit and scored data share labels under another name
+
+The *label* of a cluster id is the text after its first `:`. In `check_clusters_disjoint`, when nothing fails and some fold
+has a cluster in `scored` and a cluster in `fitted_on` that have different namespaces and the same label, the `PASS` carries
+this reason, with N the number of distinct shared labels over all folds and the labels sorted, at most five listed:
+
+`Fitted and scored clusters share N label(s) under different namespaces: <labels joined by ", ">. The fit and the scored data cover the same periods or groups; the check does not show they are independent.`
+
+With no shared label the `PASS` has no reason, as before. A `FAIL` is unchanged. The report prints a check's reason when it
+has one, so the sentence reaches the reader with no further change.
+
+### cli.py and mcp.py
+
+- `sources`: each card in the answer gains the key `allowed`, after the card's own keys: `true` when the card's `licence`
+  is in the active policy's `licences_allowed`, else `false`. Nothing else in the answer changes.
+- `bundle`: the help text of `--out` is `FILE ending in .firebundle`. The refusal is unchanged.
+
+### skills/honua-fire-study/SKILL.md
+
+Four additions under "Rules you keep yourself" and the steps: what building the enrolment may read; how to name fit clusters
+that cover the same periods as scored ones; declaring a study's contracts together; choosing the `equivalence` rule when
+"no difference that matters" is a likely and useful answer.
+
+## Changes in version 37
+
+Stage Q7. A ninth source card, `gem15.yaml`: Google's GEM-15 elevation models, version 1.1, kind `static`, licence
+`cc-by-4.0`, no `delay_hours`. No code changes: the card loads under the rules of version 34. Tests and texts that count
+eight packaged source cards count nine.
+
+## Changes in version 38
+
+Stage Q8: fixes from an outside audit of the whole package. Where this section disagrees with earlier text, this section holds.
+Every item needs a test that fails without it. `total_ceiling` is 8761.
+
+### ledger.py: the same-study exception needs the predictions fixed first
+
+Version 35 let a second contract of a study be tuned after the first one's truth look and still count as unseen. A truth look at
+line `i` by another contract of the same study is now left out of `clusters_seen_before` only when ALL of these hold:
+1. this contract's declare line stands before `i` (as before);
+2. every contract of the study declared before `i`, this one included, has the same `inference.family_size`, and their number is
+   at most it;
+3. before `i` this contract has at least one look with no truth, all its looks before `i` with no truth carry one and the same
+   `predictions_digest`, and that digest is the one of the look being judged.
+Otherwise the look counts, as it did before version 35. Nothing else in `exposure` changes. A bundle whose ledger has no look
+without truth therefore recomputes the exposure it was written with.
+
+### contract.py
+
+- `MAX_ALPHA = 0.10`. `Inference` refuses `alpha` above it: `alpha (<alpha>) is above the largest allowed (0.1)`.
+- A prior-work `part` or `note` holding a character for which `str.isprintable()` is false is refused.
+
+### predictions.py and enrolment.py: a row limit
+
+`MAX_ROWS = 5_000_000` in predictions.py. `read_predictions`, `read_truth` and the enrolment reader read the row count from the
+Parquet footer, before any column, and raise the module's usual error for a file with more. Replay of a bundle goes through the
+same readers. Tests patch the constant down; they write no large file.
+
+### bundle.py, ledger.py, contract.py: nesting
+
+A `RecursionError` from parsing JSON is handled wherever the same call's `JSONDecodeError` or `ValueError` is. No traceback
+reaches the command line from a bundle, ledger or contract of a hundred thousand opening brackets.
+
+### policy.py, steps.py: limits that were stated and not applied
+
+- `check-run` and `evaluate` (steps.py, so both surfaces) call `check_spend(record.cost, policy)`. The refusal comes before any
+  ledger line is written.
+- Opening a session refuses with `PolicyError` a `register_dir` or `studies_file` that resolves to the workspace root or inside it.
+- `canary` and `report` refuse an output place that is the ledger, attempts or candidates file in steps.py, so that the MCP
+  tools refuse it as the command line does.
+- The `check-report` answer gains `bundle_levels`: each bundle given, with the receipt level reached.
+
+### telemetry.py and candidates.py: appends stay in the workspace
+
+Both logs are opened with `os.open` and `O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW`, mode `0o600`. Failure to write an attempt is
+treated as today; `propose` on a linked candidates file is refused.
+
+### priorwork.py
+
+An entry whose last segment is `index` or `log` is `P-ENTRY`.
+
+### netguard.py
+
+`check_address` refuses every IPv6 address outside `2000::/3`, and inside it `2001::/23`, `2001:db8::/32`, `2002::/16` and
+`3fff::/20`; IPv4 `192.88.99.0/24` is refused. An IPv4-mapped address is judged as its IPv4 address, as before.
+
+### cli.py
+
+`anchor OUT` and `questions OUT` create the file and refuse one that exists, with one exception: `anchor` replaces a file that parses
+as an anchor statement.
+
+### report.py: numbers the check missed
+
+These are findings when no claim backs them: a number inside Markdown emphasis (`_0.4242_`, `__99.9__`, `*0.5*`); a number followed
+directly by letters when it has a decimal point or the letters begin with `percent`, `point` or `pct` (`77percent`, `0.777points`);
+a number with a decimal point after a letter and a hyphen (`RMSE-0.777`); digits grouped by underscores standing alone (`1_000`).
+These stay free of findings: `run_12`, `sun_vs_blind_2`, `gem15`, `v1.1`, `10-h`, `f042`, dates, and everything the check passes
+today in the repository's own generated reports.
+
+### tools/telemetry_page.py
+
+- Every cell that comes from a file is escaped, whatever its type. Output for a well-formed workspace is unchanged, byte for byte.
+- A line that is not an object with the expected keys and types is skipped; the page states `N unreadable line(s) skipped` for that
+  workspace. No input file ends the `--watch` loop.
+
+### Documents
+
+- AGENTS.md names the modules that exist: `honua_fire.netguard`, and the licence list where it is now.
+- studies/dfmc_forecast README: the producer caps dewpoint at the air temperature. No change to `produce.py`.
+- docs/SPEC.md as given with this version (the ledger's last lines, skewed shapes, `results.json` of a refused evaluation).
+
+### Tests that could not fail
+
+1. `decide`: defined clusters below `min_clusters`, defined plus undefined at or above it, undefined within the allowance: refused,
+   with the floor as the only reason.
+2. `check_design`: a declared shape whose simulated rate lies between the limit and one and a half times it (`left_skewed`, 200
+   clusters) is `FAIL`.
+3. bundle.py: the per-member cap, the cap on the sum, and "more bytes than stated" each asserted by their own message.
+
+## Changes in version 39
+
+Stage Q8b. Version 38 asks an agent to enter every contract's predictions before any truth is read. For a hindcast contract that
+step wrote its ledger line and then failed with a `ValueError`. This version makes it a proper step.
+
+- steps.py `evaluate`, with no truth and a contract whose timing mode is hindcast: the same reading, spend check, run checks and
+  `look` line as always; then no comparison, no claim and no `result` line. It returns an `Outcome` with the contract digest, the
+  checks, `claim=None` and `in_ledger=True`. The exit code follows the checks, as for every step. With a forecast contract, or with
+  truth, nothing changes.
+- cli.py and mcp.py: the answer is the outcome as it is; no new text.
+- Evaluating the same contract later with truth works as always, and a bundle holds the whole ledger, the extra look included.
+- report.py: a licence name is not a result. A number with a decimal point after a letter and a hyphen is no finding when the
+  letters before the hyphen are, in any case, `apache`, `by`, `sa`, `nc`, `nd`, `gpl`, `lgpl`, `agpl`, `mpl`, `epl`, `cecill` or `bsd`:
+  `Apache-2.0`, `CC-BY-4.0`, `cc-by-nc-nd-4.0`, `MPL-2.0` are clean. `RMSE-0.777` stays a finding. Change the test that version 38
+  altered back to what it asserted before.
+- Tests: the order of version 38's skill text on a hindcast study of two contracts, through the command line: two looks without truth
+  (exit 0, no claim, two `look` lines), two with truth (verdicts, nothing seen before), then bundle and replay of both at
+  `L2_RECOMPUTED`. The same first step through MCP.

@@ -6,9 +6,9 @@
 - Zero raw raster downloads. Keep public fixtures small, redistributable, and free of workstation absolute paths.
 
 ## Licensing & Security
-- Core and optional software/data dependencies MUST satisfy `honua_fire.governance.PERMISSIVE_OPEN_LICENSES`.
+- Core and optional software/data dependencies MUST satisfy `honua_fire.policy.DEFAULT_LICENCES`.
 - `pyretechnics` and copyleft/noncommercial/share-alike/no-derivatives/proprietary/unknown licenses are prohibited.
-- Never load or emit pickle/joblib/dill executable serializations. Extract `.firebundle` archives exclusively through `honua_fire.security.netguard.safe_extract_zip`.
+- Never load or emit pickle/joblib/dill executable serializations. Handle `.firebundle` archives exclusively through `honua_fire.bundle` and outbound HTTPS checks through `honua_fire.netguard`.
 - Block `/vsi*` GDAL virtual paths, non-HTTPS URLs, redirects, private IPs, and cloud IMDS endpoints.
 
 ## Scientific Integrity

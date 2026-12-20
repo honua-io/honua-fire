@@ -7,21 +7,92 @@ kind: reanalysis
 licence: cc-by-4.0
 delay_hours: 120.0
 citations:
-  - field: licence
-    url: "https://cds.climate.copernicus.eu/datasets/reanalysis-era5-single-levels?tab=overview"
-    read_on: "2026-12-14"
-    read_by: outside checker
-    says: "Licence: CC-BY licence"
-  - field: licence
-    url: "https://cds.climate.copernicus.eu/api/catalogue/v1/collections/reanalysis-era5-single-levels"
-    read_on: "2026-12-14"
-    read_by: outside checker
-    says: '"license":"CC-BY-4.0"'
-  - field: delay_hours
-    url: "https://cds.climate.copernicus.eu/datasets/reanalysis-era5-single-levels?tab=overview"
-    read_on: "2026-12-14"
-    read_by: outside checker
-    says: "ERA5 is updated daily with a latency of about 5 days."
+- field: licence
+  url: https://cds.climate.copernicus.eu/datasets/reanalysis-era5-single-levels?tab=overview
+  read_on: "2026-12-14"
+  read_by: outside checker
+  says: 'Licence: CC-BY licence'
+- field: licence
+  url: https://cds.climate.copernicus.eu/api/catalogue/v1/collections/reanalysis-era5-single-levels
+  read_on: "2026-12-14"
+  read_by: outside checker
+  says: '"license":"CC-BY-4.0"'
+- field: delay_hours
+  url: https://cds.climate.copernicus.eu/datasets/reanalysis-era5-single-levels?tab=overview
+  read_on: "2026-12-14"
+  read_by: outside checker
+  says: ERA5 is updated daily with a latency of about 5 days.
+- field: coverage
+  url: https://cds.climate.copernicus.eu/api/catalogue/v1/collections/reanalysis-era5-single-levels
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Data is available from 1940 onwards.
+- field: coverage
+  url: https://cds.climate.copernicus.eu/api/catalogue/v1/collections/reanalysis-era5-single-levels
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: ERA5 is updated daily with a latency of about 5 days. In case that serious flaws are detected in this early release (called ERA5T), this data could be different from the final release 2 to 3 months later.
+- field: coverage
+  url: https://confluence.ecmwf.int/display/CKB/ERA5%3A+data+documentation
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Last modified on Dec 15, 2026 15:11
+- field: coverage
+  url: https://confluence.ecmwf.int/display/CKB/ERA5%3A+data+documentation
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: The original ERA5 release contained data from 1979 onwards. The final ERA5 back extension for 1940-1978 has been produced and is available alongside the original/main release.
+- field: coverage
+  url: https://confluence.ecmwf.int/display/CKB/ERA5%3A+data+documentation
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: An ERA5 back extension 1950-1978 (Preliminary version) was produced. Although in many other respects the quality was relatively good, this preliminary data did suffer from excessively intense tropical cyclones. This dataset is now deprecated.
+- field: coverage
+  url: https://confluence.ecmwf.int/display/CKB/ERA5%3A+data+documentation
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: For the production on the Cray HPC (1 January 1940 to 24 October 2022 inclusive) this was an early version of MIR, while for the production on ATOS (25 October 2022 onwards) this is based on the MIR version of the ECMWF MARS client. Differences between both versions are in general small, very localized and not meteorologically significant.
+- field: coverage
+  url: https://confluence.ecmwf.int/display/CKB/ERA5%3A+data+documentation
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: from 1 September to 13 December 2021, the final ERA5 product is different to ERA5T due to the correction of the assimilation of incorrect snow observations in central Asia.
+- field: coverage
+  url: https://confluence.ecmwf.int/display/CKB/ERA5%3A+data+documentation
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: from 1 July to 17 November 2024, the final ERA5 product is different to ERA5T due to the correction of the assimilation of incorrect snow observations on the Alps.
+- field: grid
+  url: https://cds.climate.copernicus.eu/api/catalogue/v1/collections/reanalysis-era5-single-levels
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Data has been regridded to a regular lat-lon grid of 0.25 degrees for the reanalysis and 0.5 degrees for the uncertainty estimate (0.5 and 1 degree respectively for ocean waves).
+- field: grid
+  url: https://confluence.ecmwf.int/display/CKB/ERA5%3A+data+documentation
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: regular latitude/longitude grid
+- field: grid
+  url: https://confluence.ecmwf.int/display/CKB/ERA5%3A+data+documentation
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: The ERA5 HRES atmospheric data has a resolution of 31km, 0.28125 degrees, and the EDA has a resolution of 63km, 0.5625 degrees.
+- field: cadence
+  url: https://confluence.ecmwf.int/display/CKB/ERA5%3A+data+documentation
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: For sub-daily data for the HRES (stream=oper/wave) the analyses (type=an) are available hourly. The short forecasts, run twice daily from 06 and 18 UTC, provide hourly output forecast steps from 0 to 18 hours (only steps 1 to 12 hours are available on the CDS disks). For the EDA, the sub-daily non-wave data (stream=enda) are available every 3 hours but the sub-daily wave data (stream=ewda) are available hourly in MARS and 3 hourly on the CDS disks.
+- field: cadence
+  url: https://confluence.ecmwf.int/display/CKB/ERA5%3A+data+documentation
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: On the CDS disks, where single level and pressure level data are available, analyses are provided rather than forecasts, unless the parameter is only available from the forecasts.
+- field: variables
+  url: https://confluence.ecmwf.int/display/CKB/ERA5%3A+data+documentation
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: 'Table rows: 48 | 2 metre temperature | K | 2m_temperature | 2t | 167; 49 | 2 metre dewpoint temperature | K | 2m_dewpoint_temperature | 2d | 168; Relative humidity | % | relative_humidity | r | 157; 46 | 10 metre U wind component | m s**-1 | 10m_u_component_of_wind | 10u | 165; 47 | 10 metre V wind component | m s**-1 | 10m_v_component_of_wind | 10v | 166; Total precipitation | m | total_precipitation | tp | 228; Surface solar radiation downwards | J m**-2 | surface_solar_radiation_downwards | ssrd | 169'
 notes:
-  - "delay_hours is the publisher's about 5 days written as 120 hours, counted from the valid time."
-  - "The publisher says the early release, ERA5T, could differ from the final release 2 to 3 months later."
+- delay_hours is the publisher's about 5 days written as 120 hours, counted from the valid time.
+- The publisher says the early release, ERA5T, could differ from the final release 2 to 3 months later.
+- Citations for coverage, grid, cadence, variables, members and attributes say what the source holds. They are the publisher's words on the day read; they are not checked by the package and a study must still confirm what it reads.

@@ -50,6 +50,27 @@ def _check_split_shape(contract: Contract, record: RunRecord, fails: list[str]) 
             )
 
 
+def _shared_label_reason(folds: Sequence[Fold]) -> str:
+    shared: set[str] = set()
+    for fold in folds:
+        scored: dict[str, set[str]] = {}
+        for cid in fold.scored:
+            ns, label = cid.split(":", 1)
+            scored.setdefault(label, set()).add(ns)
+        for cid in fold.fitted_on:
+            ns, label = cid.split(":", 1)
+            if any(s_ns != ns for s_ns in scored.get(label, ())):
+                shared.add(label)
+    if not shared:
+        return ""
+    shown = ", ".join(sorted(shared)[:5])
+    return (
+        f"Fitted and scored clusters share {len(shared)} label(s) under different namespaces: "
+        f"{shown}. The fit and the scored data cover the same periods or groups; "
+        "the check does not show they are independent."
+    )
+
+
 def check_clusters_disjoint(
     contract: Contract, record: RunRecord, predictions: PredictionSet
 ) -> CheckResult:
@@ -84,7 +105,8 @@ def check_clusters_disjoint(
         return CheckResult(
             check="split.clusters_disjoint", status=CheckStatus.FAIL, reason=" ".join(fails)
         )
-    return CheckResult(check="split.clusters_disjoint", status=CheckStatus.PASS)
+    reason = _shared_label_reason(record.folds)
+    return CheckResult(check="split.clusters_disjoint", status=CheckStatus.PASS, reason=reason)
 
 
 def _mirror_labels(

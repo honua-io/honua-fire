@@ -7,12 +7,143 @@ kind: observation
 licence: us-public-domain
 delay_hours: null
 citations:
-  - field: licence
-    url: "https://mesonet.agron.iastate.edu/disclaimer.php"
-    read_on: "2026-12-17"
-    read_by: outside checker
-    says: "The materials found on this website are in the public domain and may be used freely by anyone for any lawful purpose."
+- field: licence
+  url: https://mesonet.agron.iastate.edu/disclaimer.php
+  read_on: "2026-12-17"
+  read_by: outside checker
+  says: The materials found on this website are in the public domain and may be used freely by anyone for any lawful purpose.
+- field: coverage
+  url: https://mesonet.agron.iastate.edu/request/dcp/fe.phtml
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Times are specified in UTC. Archive starts in 2002 for Iowa and on 9 Dec 2010 for all others. You can request up to one year of data when requesting multiple stations. When requesting all stations, you can only request 24 hours worth of data.
+- field: coverage
+  url: https://mesonet.agron.iastate.edu/request/dcp/fe.phtml
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: A static dump of the database was made on 22 December 2022 and may be useful for those of you wanting it all!
+- field: coverage
+  url: https://hads.ncep.noaa.gov/parms/parms.shtml
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: 'Most Recent Report: View Today (12/20) December 2026'
+- field: coverage
+  url: https://mesonet.agron.iastate.edu/cgi-bin/request/hads.py?help
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: '2026-10-05: The AI Bots now seem to love this service, so a serial request throttle per remote client IP is now in place.'
+- field: coverage
+  url: https://mesonet.agron.iastate.edu/cgi-bin/request/hads.py?help
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: '2024-04-18: Allowed cross-year requests, but limited to 365 days when requesting more than one station.'
+- field: grid
+  url: https://hads.ncep.noaa.gov/WhatIsHADS.shtml
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: 'Page Updated: May 6, 2026'
+- field: grid
+  url: https://hads.ncep.noaa.gov/WhatIsHADS.shtml
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: HADS collects raw hydrological and meteorological observations from Geostationary Operational Environmental Satellites (GOES) Data Collection Platforms (DCPs). These platforms are managed by over 200 cooperators, including agencies like the U.S. Geological Survey (USGS), U.S. Army Corps of Engineers, Tennessee Valley Authority, Bureau of Land Management, U.S. Forest Service, Bureau of Reclamation, and various state and local natural resource departments.
+- field: grid
+  url: https://hads.ncep.noaa.gov/WhatIsHADS.shtml
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: extensive site-specific information for over 18,500 locations.
+- field: grid
+  url: https://hads.ncep.noaa.gov/
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Over 18,000 sites on the map
+- field: grid
+  url: https://hads.ncep.noaa.gov/
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Data values presented on HADS web pages are provisional and have not been evaluated through quality control tests.
+- field: cadence
+  url: https://hads.ncep.noaa.gov/WhatIsHADS.shtml
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: 'Self-Timed Mode: Most DCPs transmit on a one-hour cycle, but some transmit at intervals as frequent as 6 minutes. Actual data intervals within self-timed messages range from 1 to 60 minutes.'
+- field: cadence
+  url: https://hads.ncep.noaa.gov/WhatIsHADS.shtml
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: 'Random Mode: Also known as critical mode, these generate short messages when a water level or precipitation rate exceeds a predefined threshold.'
+- field: cadence
+  url: https://hads.ncep.noaa.gov/WhatIsHADS.shtml
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: HADS continuously receives data from Wallops Island and the USGS EDDN every 5-8 seconds, buffering and processing it in two-minute cycles.
+- field: variables
+  url: https://mesonet.agron.iastate.edu/request/dcp/fe.phtml
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: SHEF uses a series of identifiers to label various reported values. These labels are explicitly stored within the database without any translation into more common terms.
+- field: variables
+  url: https://www.weather.gov/media/mdl/SHEF_CodeManual_5July2012.pdf
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: TA  Temperature, Air (Dry Bulb) - Technically, the temperature registered by the dry-bulb thermometer of a psychrometer. However, it is identified with the temperature of the air and may also be used in that sense.
+- field: variables
+  url: https://www.weather.gov/media/mdl/SHEF_CodeManual_5July2012.pdf
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: TD  Temperature, Dew Point - The temperature to which a given parcel of air must be cooled at constant pressure and constant water vapor content in order for saturation to occur.
+- field: variables
+  url: https://www.weather.gov/media/mdl/SHEF_CodeManual_5July2012.pdf
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: XR  Humidity, Relative - The ratio of the actual vapor pressure of the air to the saturation vapor pressure expressed in percent.
+- field: variables
+  url: https://www.weather.gov/media/mdl/SHEF_CodeManual_5July2012.pdf
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: US  Wind, Speed - The velocity of air in motion relative to the surface of the earth.
+- field: variables
+  url: https://www.weather.gov/media/mdl/SHEF_CodeManual_5July2012.pdf
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: UD  Wind, Direction - The wind direction most frequently observed during a given period,.
+- field: variables
+  url: https://www.weather.gov/media/mdl/SHEF_CodeManual_5July2012.pdf
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: PP  Precipitation, Actual Increment - The discrete increase in precipitation amount over a specified duration.
+- field: variables
+  url: https://www.weather.gov/media/mdl/SHEF_CodeManual_5July2012.pdf
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: PC  Precipitation, Accumulator - The summation of precipitation collected beginning at a specified date.
+- field: variables
+  url: https://www.weather.gov/media/mdl/SHEF_CodeManual_5July2012.pdf
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: RW  Radiation, Total Incoming Solar Radiation - Electromagnetic radiation that originates from the sun.
+- field: variables
+  url: https://www.weather.gov/media/mdl/SHEF_CodeManual_5July2012.pdf
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Radiation, accumulated incoming solar over specified duration in langleys (LY)
+- field: variables
+  url: https://www.weather.gov/media/mdl/SHEF_CodeManual_5July2012.pdf
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: MM  Fuel Moisture, Wood - The water content of a fuel particle expressed as a percent of the oven dry weight of the fuel particle.
+- field: variables
+  url: https://www.weather.gov/media/mdl/SHEF_CodeManual_5July2012.pdf
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: MT  Fuel Temperature, Wood Probe - A physical element measured by a thermistor temperature element embedded within a ponderosa pine dowel. The sensor simulates short-time (10-hour) constant fuels located on the floor of forests and provides a composite temperature affected by precipitation, relative humidity, air temperature, and solar radiation.
+- field: variables
+  url: https://www.weather.gov/media/mdl/SHEF_CodeManual_5July2012.pdf
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Fuel temperature, wood probe (DF, DC)
 notes:
-  - "The page says public domain without naming a licence; the licence id is the checker's reading of those words."
-  - "The publisher gives the data without any warranty of accuracy."
-  - "No delay in hours was read, so delay_hours is empty: a forecast-mode study cannot take an observation as known at a stated hour."
+- The page says public domain without naming a licence; the licence id is the checker's reading of those words.
+- The publisher gives the data without any warranty of accuracy.
+- 'No delay in hours was read, so delay_hours is empty: a forecast-mode study cannot take an observation as known at a stated hour.'
+- Citations for coverage, grid, cadence, variables, members and attributes say what the source holds. They are the publisher's words on the day read; they are not checked by the package and a study must still confirm what it reads.

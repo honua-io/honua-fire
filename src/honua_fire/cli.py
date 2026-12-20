@@ -10,12 +10,35 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from honua_fire import steps
-from honua_fire.audit import anchor_statement, check_anchor, register, render_register
+from honua_fire.audit import (
+    _parse_anchor,
+    anchor_statement,
+    check_anchor,
+    register,
+    render_register,
+)
+from honua_fire.candidates import (
+    CANDIDATES_NAME,
+    StudyIndex,
+    load_candidates,
+    load_studies,
+    propose,
+    studies_digest,
+)
 from honua_fire.claims import CheckStatus
 from honua_fire.contract import canonical_json, sha256_hex
 from honua_fire.demo import write_demo
 from honua_fire.ledger import read_ledger
-from honua_fire.policy import Policy, default_policy, load_policy
+from honua_fire.policy import Policy, PolicyError, default_policy, load_policy
+from honua_fire.report import Finding
+from honua_fire.sources import load_source_cards
+from honua_fire.telemetry import (
+    ATTEMPTS_NAME,
+    append_attempt,
+    attempt_of,
+    read_attempts,
+    summarize,
+)
 from honua_fire.workspace import Workspace, open_workspace
 
 __all__ = ["build_parser", "open_session", "main"]
@@ -31,11 +54,7 @@ def _add_run_positionals(sub: argparse.ArgumentParser) -> None:
 def _add_eval_options(sub: argparse.ArgumentParser) -> None:
     sub.add_argument("--truth", default=None, metavar="FILE")
     sub.add_argument(
-        "--rerun",
-        nargs=2,
-        action="append",
-        default=[],
-        metavar=("RECORD", "PREDICTIONS"),
+        "--rerun", nargs=2, action="append", default=[], metavar=("RECORD", "PREDICTIONS")
     )
 
 
@@ -68,7 +87,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bundle = subparsers.add_parser("bundle", allow_abbrev=False)
     _add_run_positionals(p_bundle)
     _add_eval_options(p_bundle)
-    p_bundle.add_argument("--out", required=True, metavar="FILE")
+    p_bundle.add_argument("--out", required=True, metavar="FILE", help="FILE ending in .firebundle")
     p_bundle.add_argument("--without-truth", action="store_true", default=False)
 
     p_replay = subparsers.add_parser("replay", allow_abbrev=False)
@@ -93,6 +112,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_check_anchor = subparsers.add_parser("check-anchor", allow_abbrev=False)
     p_check_anchor.add_argument("statement", metavar="STATEMENT")
+    subparsers.add_parser("telemetry", allow_abbrev=False)
+    p_propose = subparsers.add_parser("propose", allow_abbrev=False)
+    p_propose.add_argument("candidates", metavar="CANDIDATES")
+    subparsers.add_parser("sources", allow_abbrev=False)
+    subparsers.add_parser("studies", allow_abbrev=False)
 
     return parser
 
@@ -145,6 +169,10 @@ def open_session(workspace: str, policy: str | None) -> steps.Session:
         raise ValueError("workspace path must not be empty")
     ws = open_workspace(Path(workspace))
     loaded_policy = _load_session_policy(policy, ws)
+    for field_name in ("register_dir", "studies_file"):
+        value = getattr(loaded_policy, field_name)
+        if value is not None and _policy_inside_workspace(Path(value), ws):
+            raise PolicyError(f"{field_name} must lie outside workspace: {value!r}")
     return steps.Session(workspace=ws, policy=loaded_policy)
 
 
@@ -158,14 +186,19 @@ def _reruns_arg(raw: list[list[str]]) -> tuple[tuple[str, str], ...]:
     return tuple((rec, pred) for rec, pred in raw)
 
 
+def _refuse_attempts_out(workspace: Workspace, raw: str) -> None:
+    if workspace.resolve(raw) in (workspace.root / ATTEMPTS_NAME, workspace.root / CANDIDATES_NAME):
+        raise ValueError("cannot overwrite the workspace attempts or candidates log")
+
+
 def _dispatch(
     session: steps.Session,
     args: argparse.Namespace,
-    clock: Callable[[], datetime] | None,
+    at: datetime,
 ) -> steps.Outcome:
     cmd: str = args.command
     if cmd == "declare":
-        return steps.declare(session, args.contract, at=_now(clock))
+        return steps.declare(session, args.contract, at=at)
     if cmd == "check-fit":
         return steps.check_fit(session, args.contract, args.plan)
     if cmd == "check-run":
@@ -173,33 +206,23 @@ def _dispatch(
             session, args.contract, args.record, args.predictions, enrolment=args.enrolment
         )
     if cmd == "canary":
+        _refuse_attempts_out(session.workspace, args.out)
         return steps.canary(session, args.record, args.truth, args.out)
     if cmd == "evaluate":
         return steps.evaluate(
-            session,
-            args.contract,
-            args.record,
-            args.predictions,
-            enrolment=args.enrolment,
-            truth=args.truth,
-            reruns=_reruns_arg(args.rerun),
-            at=_now(clock),
+            session, args.contract, args.record, args.predictions,
+            enrolment=args.enrolment, truth=args.truth, reruns=_reruns_arg(args.rerun), at=at,
         )
     if cmd == "bundle":
         return steps.bundle(
-            session,
-            args.contract,
-            args.record,
-            args.predictions,
-            enrolment=args.enrolment,
-            truth=args.truth,
-            reruns=_reruns_arg(args.rerun),
-            out=args.out,
-            include_truth=not args.without_truth,
+            session, args.contract, args.record, args.predictions,
+            enrolment=args.enrolment, truth=args.truth, reruns=_reruns_arg(args.rerun),
+            out=args.out, include_truth=not args.without_truth,
         )
     if cmd == "replay":
         return steps.replay(session, args.bundle)
     if cmd == "report":
+        _refuse_attempts_out(session.workspace, args.out)
         return steps.report(session, args.bundle, args.out)
     if cmd == "check-report":
         return steps.check_report(session, args.text, tuple(args.bundles))
@@ -213,28 +236,122 @@ def _exit_code(outcome: steps.Outcome) -> int:
     return 3 if (has_fail or has_problems or has_findings) else 0
 
 
-def _write_target(workspace: Workspace, raw: str, data: bytes) -> None:
+def _write_target(workspace: Workspace, raw: str, data: bytes, *, replace_anchor: bool) -> None:
     out_path = workspace.resolve(raw)
-    if out_path == workspace.ledger_path:
-        raise ValueError("cannot overwrite the workspace ledger")
-    out_path.write_bytes(data)
+    protected = (workspace.ledger_path, workspace.root / ATTEMPTS_NAME,
+                 workspace.root / CANDIDATES_NAME)
+    if out_path in protected:
+        raise ValueError("cannot overwrite the workspace ledger, attempts, or candidates log")
+    if out_path.exists() or (workspace.root / raw).is_symlink():
+        if not replace_anchor or not out_path.is_file():
+            raise ValueError(f"output file already exists: {raw!r}")
+        if _parse_anchor(out_path.read_bytes())[0] is None:
+            raise ValueError(f"existing file is not an anchor statement: {raw!r}")
+        out_path.write_bytes(data)
+        return
+    with out_path.open("xb") as fh:
+        fh.write(data)
 
 
-def _run_audit(workspace: Workspace, args: argparse.Namespace) -> tuple[dict[str, object], int]:
+def _load_policy_studies(session: steps.Session) -> StudyIndex | None:
+    if session.policy.studies_file is None:
+        return None
+    return load_studies(Path(session.policy.studies_file))
+
+
+def _run_propose(session: steps.Session, raw: str) -> tuple[dict[str, object], int, steps.Outcome]:
+    reg = None if session.policy.register_dir is None else Path(session.policy.register_dir)
+    studies = _load_policy_studies(session)
+    payload, findings = propose(session.workspace, raw, reg, load_source_cards(), studies)
+    rep: tuple[Finding, ...] = ()
+    if findings:
+        cs = load_candidates(session.workspace.resolve(raw))
+        pos = {c.id: i for i, c in enumerate(cs.candidates, 1)}
+        rep = tuple(
+            Finding(line=1 if f.candidate == "*" else pos[f.candidate],
+                    text=f"{f.code}:{f.candidate}")
+            for f in findings
+        )
+    out = steps.Outcome(step="propose", findings=rep)
+    return payload, _exit_code(out), out
+
+
+def _run_studies(session: steps.Session) -> tuple[dict[str, object], int, steps.Outcome]:
+    idx = _load_policy_studies(session)
+    payload: dict[str, object] = {
+        "step": "studies",
+        "digest": None if idx is None else studies_digest(idx),
+        "studies": [] if idx is None else [s.model_dump(mode="json") for s in idx.studies],
+    }
+    return payload, 0, steps.Outcome(step="studies")
+
+
+def _run_command(
+    session: steps.Session, args: argparse.Namespace, started: datetime
+) -> tuple[dict[str, object], int, steps.Outcome]:
+    if args.command == "demo":
+        written = write_demo(session.workspace, args.case)
+        out = steps.Outcome(step="demo", written=tuple(written))
+        return {"step": "demo", "written": list(written)}, 0, out
+    if args.command in ("questions", "anchor", "check-anchor"):
+        return _run_audit(session.workspace, args)
+    if args.command == "propose":
+        return _run_propose(session, args.candidates)
+    if args.command == "sources":
+        cards = load_source_cards()
+        allowed = set(session.policy.licences_allowed)
+        payload: dict[str, object] = {
+            "step": "sources",
+            "sources": [
+                {**cards[k].model_dump(mode="json"), "allowed": cards[k].licence in allowed}
+                for k in sorted(cards)
+            ],
+        }
+        return payload, 0, steps.Outcome(step="sources")
+    if args.command == "studies":
+        return _run_studies(session)
+    outcome = _dispatch(session, args, started)
+    return outcome.model_dump(mode="json"), _exit_code(outcome), outcome
+
+
+def _record(workspace: Workspace, started: datetime, finished: datetime, step: str,
+            outcome: steps.Outcome | None, refusal: BaseException | None) -> None:
+    attempt = attempt_of(
+        at=started, surface="cli", step=step,
+        seconds=max(0.0, (finished - started).total_seconds()), outcome=outcome, refusal=refusal,
+    )
+    try:
+        append_attempt(workspace, attempt)
+    except OSError:
+        pass
+
+
+def _run_audit(
+    workspace: Workspace, args: argparse.Namespace
+) -> tuple[dict[str, object], int, steps.Outcome]:
     entries = read_ledger(workspace.ledger_path)
     if args.command == "questions":
         qs = [item.model_dump(mode="json") for item in register(entries)]
         if args.out is not None:
-            _write_target(workspace, args.out, render_register(entries).encode("utf-8"))
-        return {"step": "questions", "questions": qs}, 0
+            _write_target(
+                workspace, args.out, render_register(entries).encode("utf-8"), replace_anchor=False
+            )
+        out = steps.Outcome(step="questions", written=(args.out,) if args.out is not None else ())
+        return {"step": "questions", "questions": qs}, 0, out
     if args.command == "anchor":
         stmt = anchor_statement(entries)
-        _write_target(workspace, args.out, stmt)
-        return {"step": "anchor", "written": [args.out], "sha256": sha256_hex(stmt)}, 0
-    stmt_bytes = workspace.resolve(args.statement).read_bytes()
-    res = check_anchor(entries, stmt_bytes)
+        _write_target(workspace, args.out, stmt, replace_anchor=True)
+        out = steps.Outcome(step="anchor", written=(args.out,))
+        return {"step": "anchor", "written": [args.out], "sha256": sha256_hex(stmt)}, 0, out
+    res = check_anchor(entries, workspace.resolve(args.statement).read_bytes())
     code = 0 if res.status == CheckStatus.PASS else 3
-    return {"step": "check-anchor", "check": res.model_dump(mode="json")}, code
+    out = steps.Outcome(step="check_anchor")
+    return {"step": "check-anchor", "check": res.model_dump(mode="json")}, code, out
+
+
+def _emit_err(exc: BaseException) -> int:
+    sys.stderr.write(f"{canonical_json({'error': type(exc).__name__, 'message': str(exc)})}\n")
+    return 1
 
 
 def main(
@@ -250,19 +367,23 @@ def main(
     args = build_parser().parse_args(None if argv is None else list(argv))
     try:
         session = open_session(args.workspace, args.policy)
-        if args.command == "demo":
-            written = write_demo(session.workspace, args.case)
-            payload: dict[str, object] = {"step": "demo", "written": list(written)}
-            code = 0
-        elif args.command in ("questions", "anchor", "check-anchor"):
-            payload, code = _run_audit(session.workspace, args)
-        else:
-            outcome = _dispatch(session, args, clock)
-            payload = outcome.model_dump(mode="json")
-            code = _exit_code(outcome)
     except (ValueError, OSError) as exc:
-        err = {"error": type(exc).__name__, "message": str(exc)}
-        sys.stderr.write(f"{canonical_json(err)}\n")
-        return 1
+        return _emit_err(exc)
+    if args.command == "telemetry":
+        try:
+            payload: dict[str, object] = {
+                "step": "telemetry", "summary": summarize(read_attempts(session.workspace))
+            }
+        except (ValueError, OSError) as exc:
+            return _emit_err(exc)
+        sys.stdout.write(f"{canonical_json(payload)}\n")
+        return 0
+    started, step = _now(clock), args.command.replace("-", "_")
+    try:
+        payload, code, outcome = _run_command(session, args, started)
+    except (ValueError, OSError) as exc:
+        _record(session.workspace, started, _now(clock), step, None, exc)
+        return _emit_err(exc)
+    _record(session.workspace, started, _now(clock), step, outcome, None)
     sys.stdout.write(f"{canonical_json(payload)}\n")
     return code

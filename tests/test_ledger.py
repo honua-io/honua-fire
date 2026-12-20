@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from prior_helper import example_prior_work
 
 from honua_fire.claims import CheckResult, CheckStatus, Claim, Exposure, Stamp, build_claim
 from honua_fire.contract import (
@@ -91,6 +92,9 @@ def _indep_line(
 def _make_contract(
     *,
     contract_id: str = "c-1",
+    study_id: str = "study-1",
+    family_size: int = 1,
+    min_clusters: int = 6,
     cluster_ns: str = "fire",
     clusters: tuple[str, ...] = _CLUSTERS,
     supersedes: str | None = None,
@@ -99,16 +103,19 @@ def _make_contract(
 ) -> Contract:
     c_digest = _indep_sha256(_indep_json(sorted(set(clusters))))
     return Contract(
-        schema_version="honua.fire.contract.v4",
+        schema_version="honua.fire.contract.v5",
+        prior_work=example_prior_work(),
         contract_id=contract_id,
-        study_id="study-1",
+        study_id=study_id,
         question=question,
         unit=Entity(namespace="station", description="station-hour"),
         cluster=Entity(namespace=cluster_ns, description="fire cluster"),
         arms=Arms(candidate="cand", baseline="base"),
         metric=MetricSpec(name=Metric.RMSE, units="degC"),
         decision=Decision(rule=Rule.DIRECTIONAL, minimum_meaningful_effect=0.0),
-        inference=Inference(alpha=0.05, family_size=1, min_clusters=6, null_shape=Shape.NORMAL),
+        inference=Inference(
+            alpha=0.05, family_size=family_size, min_clusters=min_clusters, null_shape=Shape.NORMAL
+        ),
         timing=Timing(mode=timing),
         split=Split(
             kind=SplitKind.HOLDOUT,
@@ -1653,3 +1660,161 @@ def test_exposure_three_rules_second_try_and_replaced_forecast(tmp_path: Path) -
         ws_unch, c, evidence_of(p1, t, rec1, (), _DEFAULT_LICENCES), at=_T0
     )
     assert exposure(read_ledger(ws_unch.ledger_path), c, look_scored_ok).clusters_seen_before == ()
+
+
+def _family_fixture(tmp_path: Path) -> dict[str, Any]:
+    p1 = _make_preds(run_id="run-1", offset=0.0)
+    p2 = _make_preds(run_id="run-2", offset=0.2)
+    p3 = _make_preds(run_id="run-3", offset=0.4)
+    t = _make_truth()
+    rec1 = _make_record(run_id="run-1", seed=1)
+    rec2 = _make_record(run_id="run-2", seed=2)
+    rec3 = _make_record(run_id="run-3", seed=3)
+
+    def _ws(name: str) -> Any:
+        d = tmp_path / name
+        d.mkdir()
+        return open_workspace(d)
+
+    return {
+        "ws": _ws,
+        "clusters": tuple(sorted(_CLUSTERS)),
+        "c_a": _make_contract(contract_id="c-a", study_id="s-fam", family_size=2, min_clusters=7),
+        "c_b": _make_contract(contract_id="c-b", study_id="s-fam", family_size=2, min_clusters=7),
+        "ev1_b": evidence_of(p1, None, rec1, (), _DEFAULT_LICENCES),
+        "ev2_b": evidence_of(p2, None, rec2, (), _DEFAULT_LICENCES),
+        "ev3_b": evidence_of(p3, None, rec3, (), _DEFAULT_LICENCES),
+        "ev1": evidence_of(p1, t, rec1, (), _DEFAULT_LICENCES),
+        "ev2": evidence_of(p2, t, rec2, (), _DEFAULT_LICENCES),
+        "ev3": evidence_of(p3, t, rec3, (), _DEFAULT_LICENCES),
+    }
+
+
+def test_exposure_same_study_family_exception_and_boundaries(tmp_path: Path) -> None:
+    """R7: same-study exception requires blind look with fixed predictions before truth look."""
+    fx = _family_fixture(tmp_path)
+    ws, clusters, c_a, c_b = fx["ws"], fx["clusters"], fx["c_a"], fx["c_b"]
+    ev1_b, ev2_b, ev3_b = fx["ev1_b"], fx["ev2_b"], fx["ev3_b"]
+    ev1, ev2, ev3 = fx["ev1"], fx["ev2"], fx["ev3"]
+
+    # (a) Both contracts look without truth, then both with truth -> neither seen
+    ws_a = ws("fam_a_both_blind")
+    declare(ws_a, c_a, at=_T0)
+    declare(ws_a, c_b, at=_T0)
+    record_look(ws_a, c_a, ev1_b, at=_T0)
+    record_look(ws_a, c_b, ev2_b, at=_T0)
+    look_a = record_look(ws_a, c_a, ev1, at=_T0)
+    look_b = record_look(ws_a, c_b, ev2, at=_T0)
+    entries_a = read_ledger(ws_a.ledger_path)
+    assert exposure(entries_a, c_a, look_a).clusters_seen_before == ()
+    assert exposure(entries_a, c_b, look_b).clusters_seen_before == ()
+
+    # (b) No look without truth -> second is marked seen
+    ws_b = ws("fam_b_no_blind")
+    declare(ws_b, c_a, at=_T0)
+    declare(ws_b, c_b, at=_T0)
+    record_look(ws_b, c_a, ev1, at=_T0)
+    look_b_nb = record_look(ws_b, c_b, ev2, at=_T0)
+    assert exposure(read_ledger(ws_b.ledger_path), c_b, look_b_nb).clusters_seen_before == clusters
+
+    # (c) Second contract's predictions change after the first truth look -> seen
+    ws_c = ws("fam_c_changed_after")
+    declare(ws_c, c_a, at=_T0)
+    declare(ws_c, c_b, at=_T0)
+    record_look(ws_c, c_a, ev1_b, at=_T0)
+    record_look(ws_c, c_b, ev2_b, at=_T0)
+    record_look(ws_c, c_a, ev1, at=_T0)
+    look_b_chg = record_look(ws_c, c_b, ev3, at=_T0)
+    assert exposure(read_ledger(ws_c.ledger_path), c_b, look_b_chg).clusters_seen_before == clusters
+
+    # (d) Second contract entered two different prediction sets without truth -> seen
+    ws_d = ws("fam_d_two_blind")
+    declare(ws_d, c_a, at=_T0)
+    declare(ws_d, c_b, at=_T0)
+    record_look(ws_d, c_a, ev1_b, at=_T0)
+    record_look(ws_d, c_b, ev2_b, at=_T0)
+    record_look(ws_d, c_b, ev3_b, at=_T0)
+    record_look(ws_d, c_a, ev1, at=_T0)
+    look_b_two = record_look(ws_d, c_b, ev2, at=_T0)
+    assert exposure(read_ledger(ws_d.ledger_path), c_b, look_b_two).clusters_seen_before == clusters
+
+
+def test_exposure_same_study_family_size_and_other_boundaries(tmp_path: Path) -> None:
+    """R7: same-study exception enforces equal family_size, size cap, timing, and priors."""
+    fx = _family_fixture(tmp_path)
+    ws, clusters, c_a, c_b = fx["ws"], fx["clusters"], fx["c_a"], fx["c_b"]
+    ev1_b, ev2_b, ev1, ev2 = fx["ev1_b"], fx["ev2_b"], fx["ev1"], fx["ev2"]
+
+    # (e) Unequal family sizes -> seen
+    c_big = _make_contract(contract_id="c-big", study_id="s-fam", family_size=3, min_clusters=8)
+    ws_e = ws("fam_e_unequal")
+    declare(ws_e, c_a, at=_T0)
+    declare(ws_e, c_big, at=_T0)
+    record_look(ws_e, c_a, ev1_b, at=_T0)
+    record_look(ws_e, c_big, ev2_b, at=_T0)
+    record_look(ws_e, c_a, ev1, at=_T0)
+    look_big = record_look(ws_e, c_big, ev2, at=_T0)
+    assert exposure(read_ledger(ws_e.ledger_path), c_big, look_big).clusters_seen_before == clusters
+
+    # (f) More contracts than family_size -> seen
+    c_c = _make_contract(contract_id="c-c", study_id="s-fam", family_size=2, min_clusters=7)
+    ws_f = ws("fam_f_three")
+    declare(ws_f, c_a, at=_T0)
+    declare(ws_f, c_b, at=_T0)
+    declare(ws_f, c_c, at=_T0)
+    record_look(ws_f, c_a, ev1_b, at=_T0)
+    record_look(ws_f, c_b, ev2_b, at=_T0)
+    record_look(ws_f, c_a, ev1, at=_T0)
+    look_b_f = record_look(ws_f, c_b, ev2, at=_T0)
+    assert exposure(read_ledger(ws_f.ledger_path), c_b, look_b_f).clusters_seen_before == clusters
+
+    # Late declare (after first truth look) -> seen
+    ws2 = ws("fam_late")
+    declare(ws2, c_a, at=_T0)
+    record_look(ws2, c_a, ev1, at=_T0)
+    declare(ws2, c_b, at=_T0)
+    record_look(ws2, c_b, ev2_b, at=_T0)
+    look_b2 = record_look(ws2, c_b, ev2, at=_T0)
+    assert exposure(read_ledger(ws2.ledger_path), c_b, look_b2).clusters_seen_before == clusters
+
+    # Different study_id -> seen
+    c_other = _make_contract(
+        contract_id="c-other", study_id="s-other", family_size=2, min_clusters=7
+    )
+    ws4 = ws("diff_study")
+    declare(ws4, c_a, at=_T0)
+    declare(ws4, c_other, at=_T0)
+    record_look(ws4, c_a, ev1_b, at=_T0)
+    record_look(ws4, c_other, ev2_b, at=_T0)
+    record_look(ws4, c_a, ev1, at=_T0)
+    look_o = record_look(ws4, c_other, ev2, at=_T0)
+    assert exposure(read_ledger(ws4.ledger_path), c_other, look_o).clusters_seen_before == clusters
+
+    # A prior line -> still seen
+    ws5 = ws("with_prior")
+    record_prior(ws5, "fire", [clusters[0]], "old-paper", at=_T0)
+    declare(ws5, c_a, at=_T0)
+    declare(ws5, c_b, at=_T0)
+    record_look(ws5, c_a, ev1_b, at=_T0)
+    record_look(ws5, c_b, ev2_b, at=_T0)
+    record_look(ws5, c_a, ev1, at=_T0)
+    look_b5 = record_look(ws5, c_b, ev2, at=_T0)
+    assert exposure(read_ledger(ws5.ledger_path), c_b, look_b5).clusters_seen_before == (
+        clusters[0],
+    )
+
+    # Same contract looked at twice with other evidence -> still seen
+    ws6 = ws("same_twice")
+    declare(ws6, c_a, at=_T0)
+    declare(ws6, c_b, at=_T0)
+    record_look(ws6, c_a, ev1_b, at=_T0)
+    record_look(ws6, c_a, ev1, at=_T0)
+    look_a2 = record_look(ws6, c_a, ev2, at=_T0)
+    assert exposure(read_ledger(ws6.ledger_path), c_a, look_a2).clusters_seen_before == clusters
+
+
+def test_parse_ledger_handles_deep_json_nesting() -> None:
+    """R7: parse_ledger raises LedgerError instead of RecursionError on deeply nested JSON."""
+    raw = ("[" * 100_000 + "]" * 100_000 + "\n").encode("utf-8")
+    with pytest.raises(LedgerError):
+        parse_ledger(raw)

@@ -13,6 +13,7 @@ from typing import BinaryIO
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from honua_fire import predictions as _predictions
 from honua_fire.claims import CheckResult, CheckStatus
 from honua_fire.contract import Contract, TimingMode, canonical_json, cluster_digest, sha256_hex
 from honua_fire.predictions import FormatError, PredictionSet, TruthSet
@@ -125,7 +126,12 @@ def read_enrolment(path: Path | BinaryIO) -> Enrolment:
     target = _io_target(path, "read")
     fh = target.open("rb") if isinstance(target, Path) else None
     try:
-        table = pq.read_table(fh if fh is not None else target)
+        pf = pq.ParquetFile(fh if fh is not None else target)
+        if pf.metadata.num_rows > _predictions.MAX_ROWS:
+            raise FormatError(
+                f"row count {pf.metadata.num_rows} exceeds MAX_ROWS ({_predictions.MAX_ROWS})"
+            )
+        table = pf.read()
     except (pa.ArrowInvalid, OSError) as exc:
         raise FormatError(f"invalid Parquet file: {exc}") from exc
     finally:

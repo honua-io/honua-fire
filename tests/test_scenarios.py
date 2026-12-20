@@ -395,7 +395,7 @@ def test_cli_demo_command_outputs_json_and_refuses_second_call(
     assert code3 == 1
     assert captured3.out == ""
     assert json.loads(captured3.err)["error"] == "ValueError"
-    assert list(ws_bad.iterdir()) == []
+    assert [p.name for p in ws_bad.iterdir()] == ["attempts.jsonl"]
 
 
 def test_readme_quickstart_runs_through_cli_with_exit_code_zero(

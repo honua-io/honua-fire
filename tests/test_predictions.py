@@ -14,7 +14,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from honua_fire import predictions as pred_mod
 from honua_fire.predictions import (
+    MAX_ROWS,
     PREDICTIONS_SCHEMA,
     TRUTH_SCHEMA,
     FormatError,
@@ -637,3 +639,27 @@ def test_binary_io_round_trip_matches_file_digest_and_refuses_bad_streams(tmp_pa
     with wo_file.open("wb") as wo_fh:
         with pytest.raises(FormatError):
             read_truth(wo_fh)
+
+
+def test_read_checks_max_rows_from_footer_before_reading_columns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SEAM: read_predictions and read_truth reject Parquet files over MAX_ROWS before reading."""
+    assert MAX_ROWS == 5_000_000
+    preds = make_predictions(_pred_cols(), units="pct", synthetic=False, run_id="r-cap")
+    truth = make_truth(_truth_cols(), units="pct", synthetic=False, label_version="v-cap")
+    p_file = tmp_path / "preds.parquet"
+    t_file = tmp_path / "truth.parquet"
+    write_predictions(preds, p_file)
+    write_truth(truth, t_file)
+
+    monkeypatch.setattr(pred_mod, "MAX_ROWS", 1)
+
+    def _forbid_read(self: Any, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("columns must not be read when footer row count exceeds MAX_ROWS")
+
+    monkeypatch.setattr(pq.ParquetFile, "read", _forbid_read)
+    with pytest.raises(FormatError, match="MAX_ROWS"):
+        read_predictions(p_file)
+    with pytest.raises(FormatError, match="MAX_ROWS"):
+        read_truth(t_file)

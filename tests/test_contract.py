@@ -9,11 +9,13 @@ from typing import Any
 
 import pytest
 import yaml
+from prior_helper import example_prior_work, example_prior_work_dict
 from pydantic import ValidationError
 
 from honua_fire.contract import (
     DEFAULT_ALPHA,
     EXEMPTABLE_CHECKS,
+    MAX_ALPHA,
     SCHEMA_VERSION,
     Arms,
     Contract,
@@ -45,6 +47,7 @@ DIGEST_B = "b" * 64
 def _base_contract_dict() -> dict[str, Any]:
     return {
         "schema_version": SCHEMA_VERSION,
+        "prior_work": example_prior_work_dict(),
         "contract_id": "ctr-001",
         "study_id": "study-dfmc",
         "question": "Does candidate reduce dead fuel moisture error across fires?",
@@ -480,6 +483,7 @@ def test_load_contract_json_yaml_and_refusals(tmp_path: Path) -> None:
     # Confirm direct Python construction also matches
     direct = Contract(
         schema_version=SCHEMA_VERSION,
+        prior_work=example_prior_work(),
         contract_id="ctr-001",
         study_id="study-dfmc",
         question="Does candidate reduce dead fuel moisture error across fires?",
@@ -693,3 +697,22 @@ def test_contract_v3_missing_and_unknown_null_shape_refused_and_digest(tmp_path:
     assert contracts[Shape.NORMAL].diff(contracts[Shape.LEFT_SKEWED]) == {
         "inference.null_shape": ("normal", "left_skewed")
     }
+
+
+def test_inference_alpha_ceiling_and_json_nesting_refusal(tmp_path: Path) -> None:
+    """R1: Inference refuses alpha above MAX_ALPHA and read_document handles deep nesting."""
+    assert MAX_ALPHA == 0.10
+    assert Inference(alpha=MAX_ALPHA, min_clusters=5, null_shape=Shape.NORMAL).alpha == 0.10
+    msg = r"alpha \(0\.11\) is above the largest allowed \(0\.1\)"
+    with pytest.raises(ValidationError, match=msg):
+        Inference(alpha=0.11, min_clusters=5, null_shape=Shape.NORMAL)
+
+    deep_json = tmp_path / "deep.json"
+    deep_json.write_text("[" * 100_000 + "]" * 100_000, encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_contract(deep_json)
+
+    deep_yaml = tmp_path / "deep.yaml"
+    deep_yaml.write_text("[" * 2_000 + "]" * 2_000, encoding="utf-8")
+    with pytest.raises(ValueError):
+        read_document(deep_yaml)
