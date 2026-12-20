@@ -266,6 +266,7 @@ DC_DAY_LENGTH_FACTOR = [-1.6, -1.6, -1.6, 0.9, 3.8, 5.8, 6.4, 5.0, 2.4, 0.4, -1.
 "data/model_cards/aifs_single_1_1.yaml" = "5be48eb5bbbaad4d4cbf59cb9606f8d842b9a3cd4901278339508cbc0c18ead7"
 "data/model_cards/corrdiff_us_gefs_hrrr.yaml" = "8c2fb54e58077f128eeb61adb596b33d3f952a6f3898769d0a5ca11383cc9a68"
 "data/model_cards/fourcastnet3.yaml" = "2a5a8cf6108b8eeb6ff9dcd74ed0240327afe15e861701386532cb9b9f36b116"
+"data/source_cards/gem15.yaml" = "61202739fe7df519ac6f24def27def7b9cc6b6d9a7a9f9abe71cbf57852bb58e"
 "data/source_cards/feds.yaml" = "59c43865a7de11ba0a8740764d4ec585cbc26415cceae618d5a861f4bec6c99e"
 "data/source_cards/nifc_wfigs.yaml" = "d139a80dc282260d4e6042c8ee40988861d56888856b5a55cd6571a2cfd9097b"
 "data/source_cards/era5.yaml" = "3f92f031caad9c81c15b34641e72c88e00d22ac0085c47a9e2bc785e51eb1b69"

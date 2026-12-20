@@ -1,6 +1,6 @@
 # honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b, 4c, 5a, 5c, 5d, 5e, 5b, 5g, 5h, 6, 6b, 6c, 6d, 6e and 6f
 
-Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build. Version 36; the sections "Changes in version N" at the end are part of it and win over earlier text.
+Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build. Version 37; the sections "Changes in version N" at the end are part of it and win over earlier text.
 Through version 24, text marked **(v24)** is new since version 23, **(v23)** since version 22, **(v22)** since version 21, **(v21)** since version 20, **(v20)** since version 19, **(v19)** since version 18, **(v18)** or **(v17)** since version 16; **(v16)** to **(v2)** mark what those versions brought. The last sections list every change.
 
 It lists every public name of the modules built so far. Each module sets `__all__` to exactly the names listed for it.
@@ -2262,3 +2262,9 @@ has one, so the sentence reaches the reader with no further change.
 Four additions under "Rules you keep yourself" and the steps: what building the enrolment may read; how to name fit clusters
 that cover the same periods as scored ones; declaring a study's contracts together; choosing the `equivalence` rule when
 "no difference that matters" is a likely and useful answer.
+
+## Changes in version 37
+
+Stage Q7. A ninth source card, `gem15.yaml`: Google's GEM-15 elevation models, version 1.1, kind `static`, licence
+`cc-by-4.0`, no `delay_hours`. No code changes: the card loads under the rules of version 34. Tests and texts that count
+eight packaged source cards count nine.

@@ -1,0 +1,84 @@
+# Standard file, owned by the outside checker. Commit unchanged.
+# Each field repeats what the publisher states. Citations give the page, the day read and the words relied on.
+id: gem15
+name: GEM-15 near-global surface and terrain elevation models, version 1.1
+publisher: Google
+kind: static
+licence: cc-by-4.0
+delay_hours: null
+citations:
+- field: licence
+  url: https://developers.google.com/earth-engine/datasets/catalog/projects_climate-and-sustainability_assets_gem-15_v1_1
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: 'This dataset is licensed under CC-BY 4.0 and requires the following attribution: "This dataset is produced by Google".'
+- field: coverage
+  url: https://developers.google.com/earth-engine/datasets/catalog/projects_climate-and-sustainability_assets_gem-15_v1_1
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Google's Near-Global Elevation Models at 15m (GEM-15) is an experimental (under review) near-global elevation dataset at 15m grid spacing derived from sub-meter optical stereo satellite imagery.
+- field: coverage
+  url: https://developers.google.com/earth-engine/datasets/catalog/projects_climate-and-sustainability_assets_gem-15_v1_1
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: 'Coverage exclusions: Coverage spans latitudes 60°S to 84°N and excludes Russia, China, Mongolia, Greenland, and Antarctica.'
+- field: coverage
+  url: https://developers.google.com/earth-engine/datasets/catalog/projects_climate-and-sustainability_assets_gem-15_v1_1
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: 'Tiles are constructed from multi-view imagery across three sensor tiers: 63.2% of mapped tiles use 2022–2024 30cm Pléiades Neo imagery, 24.4% use other sub-meter sensors (WorldView-2/3/4, GeoEye-1, Pléiades 1A/1B), and 12.4% use 1.5m SPOT imagery.'
+- field: coverage
+  url: https://developers.google.com/earth-engine/datasets/catalog/projects_climate-and-sustainability_assets_gem-15_v1_1
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Water bodies (plus a 9m buffer), snow/ice, salt pans, and other low-texture surfaces (~1–3% of cells) are masked as no-data.
+- field: grid
+  url: https://developers.google.com/earth-engine/datasets/catalog/projects_climate-and-sustainability_assets_gem-15_v1_1
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: All elevation layers report orthometric heights in meters referenced to the EGM2008 geoid vertical datum (EPSG:3855) and are projected in local UTM zones at 15m pixel resolution.
+- field: grid
+  url: https://storage.googleapis.com/climate-and-sustainability/gem-15_v1.1.0
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: 'GEM-15 v1.1.0: Global Elevation Models at 15 m (Float32 Cloud-Optimized GeoTIFFs, WGS 84 / UTM, EGM2008, CC BY 4.0)'
+- field: variables
+  url: https://developers.google.com/earth-engine/datasets/catalog/projects_climate-and-sustainability_assets_gem-15_v1_1
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Digital Surface Model (mean of 2.5m bilinear native DSM within 15m cell, destriped and aligned, EGM2008)
+- field: variables
+  url: https://developers.google.com/earth-engine/datasets/catalog/projects_climate-and-sustainability_assets_gem-15_v1_1
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Bare-earth Digital Terrain Model (15m multi-sensor refined DTM with Sentinel-1, NISAR, and GEDI, destriped, EGM2008)
+- field: variables
+  url: https://developers.google.com/earth-engine/datasets/catalog/projects_climate-and-sustainability_assets_gem-15_v1_1
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Standard deviation of 2.5m bilinear native DSM within 15m cell
+- field: attributes
+  url: https://developers.google.com/earth-engine/datasets/catalog/projects_climate-and-sustainability_assets_gem-15_v1_1
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Uses Sentinel-1 C-band and NISAR L-band SAR data (2025–2026 backscatter and incidence angles) along with GEDI L2A spaceborne LiDAR (2019–2025, covering ~51.6°S to 51.6°N), RGB imagery, and GEM-15 v1 elevations as inputs to an ML model predicting the bare-earth dtm layer.
+- field: attributes
+  url: https://developers.google.com/earth-engine/datasets/catalog/projects_climate-and-sustainability_assets_gem-15_v1_1
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: 'Note: GEDI L2A is an input feature to the v1.1 DTM model (not an independent holdout), and the v1.1 DTM model was trained on CONUS USGS 3DEP 1m DTMs, which overlap the US NEON sites (non-US aerial LiDAR benchmarks are geographically out-of-region).'
+- field: attributes
+  url: https://eartharxiv.org/repository/object/16034/download/27743/
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Because the underlying sub-meter optical stereo imagery and derived native-resolution DSMs and DTMs are covered by commercial satellite licensing agreements that restrict open global redistribution at native resolution, these intermediate high-resolution products remain proprietary.
+- field: attributes
+  url: https://eartharxiv.org/repository/object/16034/download/27743/
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: This manuscript has been submitted for peer review in Earth System Science Data (ESSD). Please note that the manuscript has yet to be formally accepted for publication.
+notes:
+- The publisher marks the dataset experimental and under review; its paper is a preprint.
+- 'No layer gives height above ground and none gives the date of the imagery behind a cell: the publisher''s example subtracts the terrain model from the surface model, and a study of a burned area must establish the image dates another way.'
+- Version 1 used the EGM96 geoid and version 1.1 uses EGM2008; a study states which version it read.
+- Citations for coverage, grid, variables and attributes say what the source holds. They are the publisher's words on the day read; they are not checked by the package and a study must still confirm what it reads.
