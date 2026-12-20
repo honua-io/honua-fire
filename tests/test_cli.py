@@ -1107,7 +1107,7 @@ def test_cli_questions_anchor_and_check_anchor_commands(
 def test_cli_questions_and_anchor_replace_existing_and_refuse_ledger(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """R1, R7: OUT of questions and anchor replaces existing files and refuses the ledger."""
+    """R1, R7: questions refuses existing OUT; anchor replaces only valid anchor statements."""
     from honua_fire.audit import anchor_statement, render_register
     from honua_fire.contract import sha256_hex
     from honua_fire.ledger import read_ledger
@@ -1127,15 +1127,25 @@ def test_cli_questions_and_anchor_replace_existing_and_refuse_ledger(
     ledger_bytes = (ws / LEDGER_NAME).read_bytes()
     entries = read_ledger(ws / LEDGER_NAME)
 
-    # OUT of questions replaces an existing file and prints no written key
-    (ws / "register.md").write_text("stale register\n", encoding="utf-8")
+    # OUT of questions creates new file, then refuses an existing file
     code, out, err = _run_cli(capsys, [*w_flag, "questions", "register.md"])
     assert code == 0 and err == ""
     assert set(json.loads(out)) == {"step", "questions"}
     assert (ws / "register.md").read_text(encoding="utf-8") == render_register(entries)
+    (ws / "register.md").write_text("stale register\n", encoding="utf-8")
+    code, out, err = _run_cli(capsys, [*w_flag, "questions", "register.md"])
+    assert code == 1 and out == ""
+    assert json.loads(err)["error"] == "ValueError"
+    assert (ws / "register.md").read_text(encoding="utf-8") == "stale register\n"
 
-    # OUT of anchor replaces an existing file
-    (ws / "anchor_latest.json").write_bytes(b"stale anchor\n")
+    # OUT of anchor refuses a non-anchor file, creates a new one, and replaces a valid anchor
+    (ws / "not_anchor.json").write_bytes(b"stale anchor\n")
+    code, out, err = _run_cli(capsys, [*w_flag, "anchor", "not_anchor.json"])
+    assert code == 1 and out == ""
+    assert json.loads(err)["error"] == "ValueError"
+    assert (ws / "not_anchor.json").read_bytes() == b"stale anchor\n"
+
+    (ws / "anchor_latest.json").write_bytes(anchor_statement(()))
     code, out, err = _run_cli(capsys, [*w_flag, "anchor", "anchor_latest.json"])
     assert code == 0 and err == ""
     latest_stmt = (ws / "anchor_latest.json").read_bytes()

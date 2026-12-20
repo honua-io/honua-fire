@@ -117,7 +117,8 @@ def _check_entries(prior: PriorWork, register: Path, root: Path) -> list[PriorFi
             if entry in etypes:
                 continue
             target = register / f"{entry}.md"
-            if not target.resolve().is_relative_to(root) or not target.is_file():
+            reserved = f"{entry.rsplit('/', 1)[-1]}.md" in _EXCL
+            if reserved or not target.resolve().is_relative_to(root) or not target.is_file():
                 etypes[entry] = None
                 out.append(PriorFinding(code="P-ENTRY", message=f"missing entry: {entry}"))
             else:

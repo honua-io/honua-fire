@@ -650,10 +650,13 @@ def test_check_numbers_step1_dates_and_timestamps() -> None:
 
 def test_check_numbers_step2_tokens_and_normalization() -> None:
     """R13: check_numbers ignores word-embedded numbers and versions and normalizes matches."""
-    ignored = "Released under Apache-2.0, model v2, fire10, SHA-256, semver 1.2.3."
+    ignored = "model v2, fire10, SHA-256, semver 1.2.3."
     assert check_numbers(ignored, ()) == ()
-    # Digit before hyphen (cc0-1.0) is not [A-Za-z]- so 1.0 matches the exact pattern
-    assert check_numbers("License cc0-1.0", ()) == (Finding(line=1, text="1.0"),)
+    # Decimal numbers after letter+hyphen (Apache-2.0, RMSE-0.777) and digit+hyphen (cc0-1.0) match
+    assert check_numbers("License Apache-2.0 and cc0-1.0", ()) == (
+        Finding(line=1, text="2.0"),
+        Finding(line=1, text="1.0"),
+    )
 
     text = (
         "Count 39 fires, gain 2.5x, share 42 %, drop \u22120.75, "
@@ -1211,3 +1214,25 @@ def test_report_prints_shared_label_pass_sentence(tmp_path: Path) -> None:
     text = (ws_dir / "report.md").read_text(encoding="utf-8")
     assert expected in text
     assert check_numbers(text, [ev.claim]) == ()
+
+
+def test_check_numbers_v38_emphasis_units_hyphen_decimal_and_underscores() -> None:
+    """R13: check_numbers flags v38 patterns while keeping identifiers and dates clean."""
+    prose = (
+        "Emphasis _0.4242_, __99.9__, *0.5*, units 77percent, 0.777points, "
+        "77pct, RMSE-0.777, grouped 1_000."
+    )
+    assert check_numbers(prose, ()) == (
+        Finding(line=1, text="0.4242"),
+        Finding(line=1, text="99.9"),
+        Finding(line=1, text="0.5"),
+        Finding(line=1, text="77"),
+        Finding(line=1, text="0.777"),
+        Finding(line=1, text="77"),
+        Finding(line=1, text="0.777"),
+        Finding(line=1, text="1_000"),
+    )
+    clean = "run_12 sun_vs_blind_2 gem15 v1.1 10-h f042 2026-12-19 2026-12-19T10:00:00Z"
+    assert check_numbers(clean, ()) == ()
+    claim = _make_sample_claim(effect=1000.0)
+    assert check_numbers("Total 1_000 fires.", [claim]) == ()

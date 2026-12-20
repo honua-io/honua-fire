@@ -300,3 +300,46 @@ def test_standalone_isolated_cli_matches_reference(tmp_path: Path) -> None:
     assert _strip_timestamp(new_out.read_text(encoding="utf-8")).encode("utf-8") == (
         _strip_timestamp(ref_out.read_text(encoding="utf-8")).encode("utf-8")
     )
+
+
+def test_escapes_all_cells_skips_unreadable_lines_and_watch_survives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R12: every cell is escaped, bad lines are skipped with count, and --watch continues."""
+    tool = _load_module("telemetry_page_hardening", TOOL_PATH)
+    ws = tmp_path / "dirty"
+    ws.mkdir()
+    (ws / "attempts.jsonl").write_bytes(
+        b'not json\n'
+        b'\xff\xfe\n'
+        b'{"step":"declare","result":"ok","seconds":"bad","failed_checks":[]}\n'
+        b'{"step":"declare","result":"ok","seconds":0.1,"failed_checks":[]}\n'
+    )
+    (ws / "ledger.jsonl").write_text('{"kind": 123}\n[]\n', encoding="utf-8")
+    (ws / "candidates.jsonl").write_text('{"bad": true}\n', encoding="utf-8")
+
+    # Direct escaping check for non-string cell values passed to _render_table
+    tbl = tool._render_table(["Col"], [[("<script>x</script>", "")]])
+    assert "&lt;script&gt;x&lt;/script&gt;" in tbl
+    assert "<script>" not in tbl
+
+    page_html = tool.build_page([ws], refresh=0, now=FIXED_NOW)
+    assert "dirty: 6 unreadable line(s) skipped." in page_html
+
+    out_watch = tmp_path / "watch_dirty.html"
+    calls = 0
+
+    class _Done(BaseException):
+        pass
+
+    def _sleep(_sec: float) -> None:
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            raise _Done
+
+    monkeypatch.setattr(tool.time, "sleep", _sleep)
+    with pytest.raises(_Done):
+        tool.main([str(out_watch), str(ws), "--watch", "1"])
+    assert calls == 2
+    assert "6 unreadable line(s) skipped." in out_watch.read_text(encoding="utf-8")

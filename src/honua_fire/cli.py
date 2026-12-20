@@ -10,7 +10,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from honua_fire import steps
-from honua_fire.audit import anchor_statement, check_anchor, register, render_register
+from honua_fire.audit import (
+    _parse_anchor,
+    anchor_statement,
+    check_anchor,
+    register,
+    render_register,
+)
 from honua_fire.candidates import (
     CANDIDATES_NAME,
     StudyIndex,
@@ -230,13 +236,21 @@ def _exit_code(outcome: steps.Outcome) -> int:
     return 3 if (has_fail or has_problems or has_findings) else 0
 
 
-def _write_target(workspace: Workspace, raw: str, data: bytes) -> None:
+def _write_target(workspace: Workspace, raw: str, data: bytes, *, replace_anchor: bool) -> None:
     out_path = workspace.resolve(raw)
     protected = (workspace.ledger_path, workspace.root / ATTEMPTS_NAME,
                  workspace.root / CANDIDATES_NAME)
     if out_path in protected:
         raise ValueError("cannot overwrite the workspace ledger, attempts, or candidates log")
-    out_path.write_bytes(data)
+    if out_path.exists() or (workspace.root / raw).is_symlink():
+        if not replace_anchor or not out_path.is_file():
+            raise ValueError(f"output file already exists: {raw!r}")
+        if _parse_anchor(out_path.read_bytes())[0] is None:
+            raise ValueError(f"existing file is not an anchor statement: {raw!r}")
+        out_path.write_bytes(data)
+        return
+    with out_path.open("xb") as fh:
+        fh.write(data)
 
 
 def _load_policy_studies(session: steps.Session) -> StudyIndex | None:
@@ -319,12 +333,14 @@ def _run_audit(
     if args.command == "questions":
         qs = [item.model_dump(mode="json") for item in register(entries)]
         if args.out is not None:
-            _write_target(workspace, args.out, render_register(entries).encode("utf-8"))
+            _write_target(
+                workspace, args.out, render_register(entries).encode("utf-8"), replace_anchor=False
+            )
         out = steps.Outcome(step="questions", written=(args.out,) if args.out is not None else ())
         return {"step": "questions", "questions": qs}, 0, out
     if args.command == "anchor":
         stmt = anchor_statement(entries)
-        _write_target(workspace, args.out, stmt)
+        _write_target(workspace, args.out, stmt, replace_anchor=True)
         out = steps.Outcome(step="anchor", written=(args.out,))
         return {"step": "anchor", "written": [args.out], "sha256": sha256_hex(stmt)}, 0, out
     res = check_anchor(entries, workspace.resolve(args.statement).read_bytes())

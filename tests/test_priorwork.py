@@ -516,6 +516,18 @@ def test_check_prior_work_all_finding_codes_and_read_only(tmp_path: Path) -> Non
     res_missing = check_prior_work(_prior((missing_part,)), reg_ent)
     assert [f.code for f in res_missing] == ["P-ENTRY", "P-ENTRY"]
 
+    # P-ENTRY: entries ending in /index or /log are excluded even if the file exists
+    reserved_part = PriorPart(
+        part="reserved names",
+        verdict="not_found",
+        entries=("fuel-moisture/index", "sources/log"),
+    )
+    (reg_ent / "sources" / "log.md").write_text(
+        "---\ntype: Published Claim\n---\n", encoding="utf-8"
+    )
+    res_reserved = check_prior_work(_prior((reserved_part,)), reg_ent)
+    assert [f.code for f in res_reserved] == ["P-ENTRY", "P-ENTRY"]
+
     # P-TYPE: known/partly_known citing only a Search Gap, and Source entries
     res_gap = check_prior_work(
         _prior(

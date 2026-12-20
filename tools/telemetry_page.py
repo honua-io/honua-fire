@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import html
 import json
+import math
 import sys
 import time
 from collections import Counter
@@ -67,6 +68,7 @@ class _StudyRow:
     looks: int
     last_activity: str
     last_attempt: dict[str, Any] | None
+    skipped: int = 0
 
 
 @dataclass(frozen=True)
@@ -95,14 +97,114 @@ class _Summary:
     reached: list[int]
 
 
-def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-    if not path.is_file():
-        return []
-    return [
-        json.loads(line)
-        for line in path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
+def _is_str_list(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def _is_opt_str(value: object) -> bool:
+    return value is None or isinstance(value, str)
+
+
+def _is_valid_attempt(obj: object) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    sec, fc = obj.get("seconds"), obj.get("failed_checks")
+    ok_sec = isinstance(sec, int | float) and not isinstance(sec, bool) and math.isfinite(sec)
+    if not (
+        isinstance(obj.get("step"), str)
+        and obj.get("result") in ("ok", "flagged", "refused")
+        and ok_sec
+        and _is_str_list(fc)
+    ):
+        return False
+    return all(_is_opt_str(obj.get(k)) for k in ("at", "error", "message", "verdict"))
+
+
+def _is_valid_ledger_entry(obj: object) -> bool:
+    if not isinstance(obj, dict) or not isinstance(obj.get("kind"), str):
+        return False
+    if obj["kind"] != "declare":
+        return True
+    payload = obj.get("payload")
+    if not isinstance(payload, dict):
+        return False
+    contract = payload.get("contract")
+    if contract is None:
+        return True
+    if not isinstance(contract, dict) or not _is_opt_str(contract.get("question")):
+        return False
+    pw = contract.get("prior_work")
+    if pw is None:
+        return True
+    if not isinstance(pw, dict):
+        return False
+    parts = pw.get("parts")
+    if parts is None:
+        return True
+    return isinstance(parts, list) and all(
+        isinstance(p, dict)
+        and isinstance(p.get("verdict"), str)
+        and isinstance(p.get("part"), str)
+        and (p.get("entries") is None or _is_str_list(p.get("entries")))
+        for p in parts
+    )
+
+
+def _is_valid_candidate_record(obj: object) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    findings, cset = obj.get("findings"), obj.get("set")
+    if not isinstance(findings, list) or not isinstance(cset, dict):
+        return False
+    if not all(
+        isinstance(f, dict)
+        and isinstance(f.get("candidate"), str)
+        and isinstance(f.get("code"), str)
+        for f in findings
+    ):
+        return False
+    cands = cset.get("candidates")
+    if not isinstance(cands, list):
+        return False
+    for c in cands:
+        if not isinstance(c, dict):
+            return False
+        rank = c.get("rank")
+        ok_rank = rank is None or (isinstance(rank, int) and not isinstance(rank, bool))
+        if not (
+            ok_rank
+            and all(
+                isinstance(c.get(k), str) for k in ("id", "status", "basis", "question", "note")
+            )
+            and _is_str_list(c.get("grew_from"))
+            and _is_str_list(c.get("sources"))
+        ):
+            return False
+    return True
+
+
+def _read_jsonl(path: Path, validator: Any) -> tuple[list[dict[str, Any]], int]:
+    try:
+        if not path.is_file():
+            return [], 0
+        raw_lines = path.read_bytes().splitlines()
+    except OSError:
+        return [], 1
+    out: list[dict[str, Any]] = []
+    skipped = 0
+    for raw in raw_lines:
+        if not raw.strip():
+            continue
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+            skipped += 1
+            continue
+        if validator(obj):
+            out.append(obj)
+        else:
+            skipped += 1
+    return out, skipped
 
 
 def _escape(value: object) -> str:
@@ -112,7 +214,7 @@ def _escape(value: object) -> str:
 def _render_table(head: Sequence[str], rows: Sequence[_Row]) -> str:
     header = "".join(f"<th>{_escape(item)}</th>" for item in head)
     body = "".join(
-        "<tr>" + "".join(f"<td class='{css}'>{val}</td>" for val, css in row) + "</tr>"
+        "<tr>" + "".join(f"<td class='{css}'>{_escape(val)}</td>" for val, css in row) + "</tr>"
         for row in rows
     )
     return f"<table><tr>{header}</tr>{body}</table>"
@@ -182,6 +284,7 @@ def _build_study_row(
     name: str,
     attempts: list[dict[str, Any]],
     ledger: list[dict[str, Any]],
+    skipped: int,
 ) -> _StudyRow:
     last = attempts[-1] if attempts else None
     verdicts = [a["verdict"] for a in attempts if a["step"] == "evaluate" and a["verdict"]]
@@ -193,7 +296,7 @@ def _build_study_row(
         ),
         default=-1,
     )
-    last_at = (last or {}).get("at", "")[:19].replace("T", " ")
+    last_at = ((last or {}).get("at") or "")[:19].replace("T", " ")
     return _StudyRow(
         name=name,
         steps_tried=len(attempts),
@@ -204,6 +307,7 @@ def _build_study_row(
         looks=sum(entry.get("kind") == "look" for entry in ledger),
         last_activity=last_at,
         last_attempt=last,
+        skipped=skipped,
     )
 
 
@@ -220,12 +324,15 @@ def _summarize(workspaces: Sequence[Path]) -> _Summary:
         reached=[0] * len(STEPS),
     )
     for workspace in workspaces:
-        attempts = _read_jsonl(workspace / "attempts.jsonl")
-        ledger = _read_jsonl(workspace / "ledger.jsonl")
+        attempts, skip_a = _read_jsonl(workspace / "attempts.jsonl", _is_valid_attempt)
+        ledger, skip_l = _read_jsonl(workspace / "ledger.jsonl", _is_valid_ledger_entry)
+        cands, skip_c = _read_jsonl(workspace / "candidates.jsonl", _is_valid_candidate_record)
         summary.attempts.extend((workspace.name, item) for item in attempts)
         _collect_ledger(workspace.name, ledger, summary.prior, summary.questions)
-        _collect_candidates(workspace.name, _read_jsonl(workspace / "candidates.jsonl"), summary)
-        summary.studies.append(_build_study_row(workspace.name, attempts, ledger))
+        _collect_candidates(workspace.name, cands, summary)
+        summary.studies.append(
+            _build_study_row(workspace.name, attempts, ledger, skip_a + skip_l + skip_c)
+        )
         for index, step in enumerate(STEPS):
             if any(a["step"] == step and a["result"] != "refused" for a in attempts):
                 summary.reached[index] += 1
@@ -261,20 +368,20 @@ def _render_candidates_section(summary: _Summary) -> str:
                 (summary.cand_basis["contradiction"], "n"),
                 (summary.cand_basis["narrow_scope"], "n"),
                 (summary.cand_basis["other"], "n"),
-                (_escape(findings_text), ""),
+                (findings_text, ""),
             ]
         ],
     )
     detail_rows: list[_Row] = [
         [
-            (_escape(cand.study), ""),
+            (cand.study, ""),
             ("" if cand.rank == 99 else cand.rank, "n"),
-            (_escape(cand.status), ""),
-            (_escape(cand.basis), ""),
-            (_escape(cand.question[:220]), ""),
-            (_escape(cand.grew_from), "m"),
-            (_escape(cand.sources), "m"),
-            (_escape(cand.note[:160]), ""),
+            (cand.status, ""),
+            (cand.basis, ""),
+            (cand.question[:220], ""),
+            (cand.grew_from, "m"),
+            (cand.sources, "m"),
+            (cand.note[:160], ""),
             (cand.findings_count or "", "bad"),
         ]
         for cand in sorted(summary.candidates, key=lambda c: (c.study, c.rank))
@@ -291,7 +398,7 @@ def _render_prior_section(summary: _Summary) -> str:
     if summary.prior:
         prior_body = _render_table(
             ["Prior-work verdict", "Question parts"],
-            [[(_escape(key), ""), (count, "n")] for key, count in summary.prior.most_common()],
+            [[(key, ""), (count, "n")] for key, count in summary.prior.most_common()],
         )
     else:
         prior_body = "<p class=sub>No declared question carries a prior-work search yet.</p>"
@@ -299,7 +406,7 @@ def _render_prior_section(summary: _Summary) -> str:
         question_body = _render_table(
             ["Study", "Question", "Parts and verdicts (register entries cited)"],
             [
-                [(_escape(study), ""), (_escape(question[:200]), ""), (_escape(parts[:400]), "m")]
+                [(study, ""), (question[:200], ""), (parts[:400], "m")]
                 for study, question, parts in summary.questions
             ],
         )
@@ -315,7 +422,7 @@ def _render_steps_section(
 ) -> str:
     rows: list[_Row] = [
         [
-            (_escape(step), ""),
+            (step, ""),
             (reached, "n"),
             (by_step[step]["ok"], "n"),
             (by_step[step]["flagged"] or "", "warn"),
@@ -335,7 +442,7 @@ def _render_refusals_section(refusals: Counter[tuple[str, str, str]]) -> str:
     if not refusals:
         return heading + "<p class=sub>No refusals recorded.</p>"
     rows: list[_Row] = [
-        [(_escape(step), ""), (_escape(err), ""), (_escape(msg), "m"), (count, "n")]
+        [(step, ""), (err, ""), (msg, "m"), (count, "n")]
         for (step, err, msg), count in refusals.most_common(25)
     ]
     return heading + _render_table(["Step", "Reason", "Message", "Times"], rows)
@@ -346,7 +453,7 @@ def _render_failed_section(failed: Counter[str]) -> str:
     if not failed:
         return heading + "<p class=sub>No failed checks recorded.</p>"
     rows: list[_Row] = [
-        [(_escape(check), ""), (count, "n")] for check, count in failed.most_common(25)
+        [(check, ""), (count, "n")] for check, count in failed.most_common(25)
     ]
     return heading + _render_table(["Check", "Times"], rows)
 
@@ -356,7 +463,7 @@ def _render_verdicts_section(verdicts: Counter[str]) -> str:
     if not verdicts:
         return heading + "<p class=sub>No evaluation yet.</p>"
     rows: list[_Row] = [
-        [(_escape(verdict), ""), (count, "n")] for verdict, count in verdicts.most_common()
+        [(verdict, ""), (count, "n")] for verdict, count in verdicts.most_common()
     ]
     return heading + _render_table(["Verdict", "Evaluations"], rows)
 
@@ -364,16 +471,16 @@ def _render_verdicts_section(verdicts: Counter[str]) -> str:
 def _render_studies_section(studies: Sequence[_StudyRow]) -> str:
     rows: list[_Row] = [
         [
-            (_escape(study.name), ""),
+            (study.name, ""),
             (study.steps_tried, "n"),
             (study.refused or "", "bad"),
             (study.flagged or "", "warn"),
-            (_escape(study.furthest), ""),
-            (_escape(study.verdicts), ""),
+            (study.furthest, ""),
+            (study.verdicts, ""),
             (study.looks, "n"),
-            (_escape(study.last_activity), ""),
+            (study.last_activity, ""),
             (
-                _escape(f"{study.last_attempt['step']}: {study.last_attempt['result']}")
+                f"{study.last_attempt['step']}: {study.last_attempt['result']}"
                 if study.last_attempt
                 else "",
                 "",
@@ -381,6 +488,11 @@ def _render_studies_section(studies: Sequence[_StudyRow]) -> str:
         ]
         for study in sorted(studies, key=lambda s: s.last_activity, reverse=True)
     ]
+    skipped_notes = "".join(
+        f"<p class=sub>{_escape(s.name)}: {s.skipped} unreadable line(s) skipped.</p>"
+        for s in studies
+        if s.skipped > 0
+    )
     return "<h2>Studies</h2>" + _render_table(
         [
             "Study",
@@ -394,7 +506,7 @@ def _render_studies_section(studies: Sequence[_StudyRow]) -> str:
             "Last step",
         ],
         rows,
-    )
+    ) + skipped_notes
 
 
 def build_page(

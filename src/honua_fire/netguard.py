@@ -27,6 +27,14 @@ _ASCII_DIGITS_RE = re.compile(r"[0-9]+", re.ASCII)
 _HEX64_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _READ_CHUNK = 65_536
 _HTTPS_PORT = 443
+_IPV6_GLOBAL = ipaddress.IPv6Network("2000::/3")
+_IPV6_REFUSED = (
+    ipaddress.IPv6Network("2001::/23"),
+    ipaddress.IPv6Network("2001:db8::/32"),
+    ipaddress.IPv6Network("2002::/16"),
+    ipaddress.IPv6Network("3fff::/20"),
+)
+_IPV4_REFUSED = (ipaddress.IPv4Network("192.88.99.0/24"),)
 
 
 class NetworkRefused(ValueError):
@@ -246,6 +254,11 @@ def check_address(address: str) -> None:
         ip = ip.ipv4_mapped
     if not ip.is_global or ip.is_multicast:
         raise NetworkRefused(f"non-public IP address refused: {address!r}")
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip not in _IPV6_GLOBAL or any(ip in net for net in _IPV6_REFUSED):
+            raise NetworkRefused(f"reserved IPv6 address refused: {address!r}")
+    elif any(ip in net for net in _IPV4_REFUSED):
+        raise NetworkRefused(f"reserved IPv4 address refused: {address!r}")
 
 
 def _check_fetch_args(

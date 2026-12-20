@@ -30,9 +30,14 @@ _DATE_RE = re.compile(
     r"(?<![\w.])\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+\-]\d{2}:\d{2})?)?(?!\w)"
 )
 _NUMBER_RE = re.compile(
-    r"(?<![\w.])(?<![A-Za-z]-)[+\-−]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)"
-    r"(?:[eE][+\-]?\d+)?(?:\s?%|x)?(?!\.\d)(?![A-Za-z]{0,3}[0-9_])(?![A-Za-z]{4})"
+    r"(?<![A-Za-z0-9.])[+\-−]?"
+    r"(?:(?:\d{1,3}(?:,\d{3})+|\d{1,3}(?:_\d{3})+|\d+)(?:\.\d+)?|\.\d+)"
+    r"(?:[eE][+\-]?\d+)?(?:\s?%|x)?(?!\.\d)"
 )
+_CLOSING_EMPH_RE = re.compile(r"_{1,2}(?![A-Za-z0-9])")
+_ALNUM_TAIL_RE = re.compile(r"[A-Za-z]{0,3}[0-9_]")
+_UNIT_WORD_RE = re.compile(r"(?:percent|points?|pct)", re.IGNORECASE)
+_HYPHEN_HOUR_RE = re.compile(r"-h(?![A-Za-z0-9])")
 _WHITESPACE_RE = re.compile(r"\s+")
 _DIGITS_ONLY_RE = re.compile(r"\d+")
 _LIST_OR_HEADING_BEFORE_RE = re.compile(r"\s*(?:#+\s+)?")
@@ -178,11 +183,29 @@ def _normalize_token(raw: str) -> str:
     return _WHITESPACE_RE.sub("", raw).replace("\u2212", "-")
 
 
+def _keep_token(line: str, match: re.Match[str]) -> str | None:
+    token = _normalize_token(match.group(0))
+    before, after = line[: match.start()], line[match.end() :]
+    if before.endswith("_") and (s := before.rstrip("_")) and s[-1].isalnum():
+        return None
+    has_dot = "." in token
+    if not has_dot and len(before) >= 2 and before[-1] == "-" and before[-2].isalpha():
+        return None
+    if not has_dot and _HYPHEN_HOUR_RE.match(after) is not None:
+        return None
+    if _CLOSING_EMPH_RE.match(after) is None and _ALNUM_TAIL_RE.match(after) is not None:
+        return None
+    if re.match(r"[A-Za-z]{4}", after) and not has_dot and not _UNIT_WORD_RE.match(after):
+        return None
+    return token
+
+
 def _extract_tokens(text: str) -> Iterator[str]:
     for line in text.split("\n"):
         cleaned = _strip_dates(line)
         for match in _NUMBER_RE.finditer(cleaned):
-            yield _normalize_token(match.group(0))
+            if (tok := _keep_token(cleaned, match)) is not None:
+                yield tok
 
 
 def _claim_backed_texts(claims: Sequence[Claim]) -> set[str]:
@@ -268,7 +291,7 @@ def _backed_by_value(token: str, values: tuple[float, ...]) -> bool:
         return False
     is_percent = token.endswith("%")
     has_sign = token.startswith(("+", "-"))
-    cleaned = token.replace(",", "")
+    cleaned = token.replace(",", "").replace("_", "")
     if cleaned.endswith(("%", "x")):
         cleaned = cleaned[:-1]
     printed = float(cleaned)
@@ -303,7 +326,8 @@ def check_numbers(text: str, claims: Sequence[Claim]) -> tuple[Finding, ...]:
     for line_no, raw_line in enumerate(text.split("\n"), start=1):
         cleaned = _strip_dates(raw_line)
         for match in _NUMBER_RE.finditer(cleaned):
-            token = _normalize_token(match.group(0))
+            if (token := _keep_token(cleaned, match)) is None:
+                continue
             if token in backed_texts:
                 continue
             if _is_not_a_result(cleaned, match, token):
