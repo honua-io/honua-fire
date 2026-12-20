@@ -461,6 +461,17 @@ def test_decide_min_clusters_exact_boundary() -> None:
     assert v_below == Verdict.INSUFFICIENT_EVIDENCE
     assert any("5" in r and "6" in r for r in reasons)
 
+    # Defined below floor, defined + undefined >= floor, undefined within allowance -> floor only
+    c_undef = _make_contract(min_clusters=6, undefined_allowed=2, bar=0.1)
+    comp_undef = _make_comparison(
+        c_undef, low=0.2, high=0.4, effect=0.3, n_clusters=5, undefined=("fire:u1", "fire:u2")
+    )
+    v_u, r_u = decide(c_undef, _all_pass(), comp_undef)
+    assert v_u == Verdict.INSUFFICIENT_EVIDENCE
+    assert len(r_u) == 1
+    assert "5" in r_u[0] and "6" in r_u[0]
+    assert "undefined" not in r_u[0].lower()
+
 
 def test_decide_refuses_non_bool_truth_available() -> None:
     """R6: decide refuses truth_available passed as text or integer values."""

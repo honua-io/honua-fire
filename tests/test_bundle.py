@@ -998,7 +998,9 @@ def test_verify_bundle_membership_size_and_non_zip_problems(tmp_path: Path) -> N
                 zf.writestr(k, base[k])
     r_big = verify_bundle(p_big_member)
     assert r_big.level is None
-    assert any("results.json" in msg for msg in r_big.problems)
+    assert any(
+        "results.json" in msg and "exceeds MAX_MEMBER_BYTES" in msg for msg in r_big.problems
+    )
 
     # 6. Combined stated sizes > MAX_BUNDLE_BYTES (five 220 MiB zero members)
     p_big_total = tmp_path / "big_total.firebundle"
@@ -1014,7 +1016,11 @@ def test_verify_bundle_membership_size_and_non_zip_problems(tmp_path: Path) -> N
                 zf.writestr(k, base[k])
     r_big_tot = verify_bundle(p_big_total)
     assert r_big_tot.level is None
-    assert any(name in msg for msg in r_big_tot.problems for name in big_names)
+    assert any(
+        name in msg and "combined stated sizes exceed MAX_BUNDLE_BYTES" in msg
+        for msg in r_big_tot.problems
+        for name in big_names
+    )
 
     # 7. Not a zip file
     p_nozip = tmp_path / "not_a_zip.firebundle"
@@ -1058,7 +1064,10 @@ def test_verify_bundle_lying_size_encrypted_and_compression_problems(tmp_path: P
         )
         r_more = verify_bundle(p_more)
         assert r_more.level is None
-        assert any("claims.json" in msg for msg in r_more.problems)
+        expected = (
+            "yielded more bytes than stated" if suffix == "crc21" else "Bad CRC-32"
+        )
+        assert any("claims.json" in msg and expected in msg for msg in r_more.problems)
 
     # 3. Stored member whose file_size differs from compress_size
     p_stored = _write_raw_zip(

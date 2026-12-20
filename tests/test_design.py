@@ -215,3 +215,15 @@ def test_check_design_pass_fail_cap_and_refusals() -> None:
     for bad in (None, "contract", {}, 42):
         with pytest.raises(ValueError):
             check_design(bad)  # type: ignore[arg-type]
+
+
+def test_check_design_fails_when_rate_between_limit_and_one_and_a_half_times() -> None:
+    """R5: check_design fails when simulated rate lies in (limit, 1.5 * limit)."""
+    ctr = _make_contract(null_shape=Shape.LEFT_SKEWED, min_clusters=200)
+    limit = 1.0 - ctr.level
+    rate = false_better_rate(Shape.LEFT_SKEWED, 200, ctr.level)
+    assert limit < rate < 1.5 * limit
+    res = check_design(ctr)
+    assert res.status == CheckStatus.FAIL
+    assert "left_skewed" in res.reason
+    assert f"{rate:.4f}" in res.reason

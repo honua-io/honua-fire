@@ -1208,3 +1208,17 @@ def test_open_session_refuses_register_dir_and_studies_file_inside_workspace(
         )
         with pytest.raises(PolicyError):
             open_session(str(ws), str(pol_file))
+
+
+def test_cli_deeply_nested_json_returns_clean_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R1: CLI declare handles 100,000 opening brackets without a traceback."""
+    ws = tmp_path / "ws_deep"
+    ws.mkdir()
+    deep = "[" * 100_000 + "]" * 100_000
+    (ws / "contract.json").write_text(deep, encoding="utf-8")
+    code, out, err = _run_cli(capsys, ["--workspace", str(ws), "declare", "contract.json"])
+    assert code == 1 and out == ""
+    assert json.loads(err)["error"] == "ValueError"
+    assert "Traceback" not in err
