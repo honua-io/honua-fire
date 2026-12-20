@@ -1,6 +1,6 @@
 # honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b, 4c, 5a, 5c, 5d, 5e, 5b, 5g, 5h, 6, 6b, 6c, 6d, 6e and 6f
 
-Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build. Version 38; the sections "Changes in version N" at the end are part of it and win over earlier text.
+Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build. Version 39; the sections "Changes in version N" at the end are part of it and win over earlier text.
 Through version 24, text marked **(v24)** is new since version 23, **(v23)** since version 22, **(v22)** since version 21, **(v21)** since version 20, **(v20)** since version 19, **(v19)** since version 18, **(v18)** or **(v17)** since version 16; **(v16)** to **(v2)** mark what those versions brought. The last sections list every change.
 
 It lists every public name of the modules built so far. Each module sets `__all__` to exactly the names listed for it.
@@ -2357,3 +2357,22 @@ today in the repository's own generated reports.
 2. `check_design`: a declared shape whose simulated rate lies between the limit and one and a half times it (`left_skewed`, 200
    clusters) is `FAIL`.
 3. bundle.py: the per-member cap, the cap on the sum, and "more bytes than stated" each asserted by their own message.
+
+## Changes in version 39
+
+Stage Q8b. Version 38 asks an agent to enter every contract's predictions before any truth is read. For a hindcast contract that
+step wrote its ledger line and then failed with a `ValueError`. This version makes it a proper step.
+
+- steps.py `evaluate`, with no truth and a contract whose timing mode is hindcast: the same reading, spend check, run checks and
+  `look` line as always; then no comparison, no claim and no `result` line. It returns an `Outcome` with the contract digest, the
+  checks, `claim=None` and `in_ledger=True`. The exit code follows the checks, as for every step. With a forecast contract, or with
+  truth, nothing changes.
+- cli.py and mcp.py: the answer is the outcome as it is; no new text.
+- Evaluating the same contract later with truth works as always, and a bundle holds the whole ledger, the extra look included.
+- report.py: a licence name is not a result. A number with a decimal point after a letter and a hyphen is no finding when the
+  letters before the hyphen are, in any case, `apache`, `by`, `sa`, `nc`, `nd`, `gpl`, `lgpl`, `agpl`, `mpl`, `epl`, `cecill` or `bsd`:
+  `Apache-2.0`, `CC-BY-4.0`, `cc-by-nc-nd-4.0`, `MPL-2.0` are clean. `RMSE-0.777` stays a finding. Change the test that version 38
+  altered back to what it asserted before.
+- Tests: the order of version 38's skill text on a hindcast study of two contracts, through the command line: two looks without truth
+  (exit 0, no claim, two `look` lines), two with truth (verdicts, nothing seen before), then bundle and replay of both at
+  `L2_RECOMPUTED`. The same first step through MCP.
