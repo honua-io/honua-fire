@@ -2,7 +2,7 @@
 # A new version arrives with each stage block.
 stage = 5
 package_root = "src/honua_fire"
-total_ceiling = 8380
+total_ceiling = 8510
 
 # Line ceilings. A key ending in "/" is a folder and its ceiling is the folder total.
 # The ceilings together stay at or under total_ceiling.
@@ -21,19 +21,19 @@ total_ceiling = 8380
 "ledger.py" = 520
 "bundle.py" = 865
 "physics/" = 270
-"policy.py" = 210
+"policy.py" = 225
 "netguard.py" = 378
 "workspace.py" = 65
-"cli.py" = 340
+"cli.py" = 365
 "audit.py" = 260
-"mcp.py" = 260
+"mcp.py" = 285
 "demo.py" = 200
 "scenarios.py" = 200
 "report.py" = 320
 "steps.py" = 472
 "priorwork.py" = 160
 "telemetry.py" = 97
-"candidates.py" = 150
+"candidates.py" = 215
 "rocrate.py" = 130
 "enrolment.py" = 220
 "design.py" = 86
@@ -103,6 +103,7 @@ modules = [
 "candidates.py" = [
   "CANDIDATES_NAME", "CANDIDATES_SCHEMA", "BASES", "STATUSES", "Candidate", "CandidateSet", "CandidateFinding",
   "load_candidates", "check_candidates", "append_candidates", "read_candidates", "propose",
+  "STUDIES_SCHEMA", "PastStudy", "StudyIndex", "load_studies", "studies_digest",
 ]
 "telemetry.py" = [
   "ATTEMPTS_NAME", "ATTEMPT_SCHEMA", "RESULTS", "Attempt", "attempt_of", "append_attempt", "read_attempts", "summarize",
@@ -152,6 +153,7 @@ EXEMPTABLE_CHECKS = ["split.label_canary"]
 [constants."candidates.py"]
 CANDIDATES_NAME = "candidates.jsonl"
 CANDIDATES_SCHEMA = "honua.fire.candidates.v1"
+STUDIES_SCHEMA = "honua.fire.studies.v1"
 BASES = ["gap", "contradiction", "narrow_scope", "other"]
 STATUSES = ["survivor", "replication", "dropped"]
 
@@ -226,7 +228,7 @@ ENROLMENT_SCHEMA = "honua.fire.enrolment.v1"
 
 [constants."mcp.py"]
 TOOLS = ["declare", "check_fit", "check_run", "canary", "evaluate", "bundle", "replay", "report", "check_report"]
-EXTRA_TOOLS = ["propose", "sources"]
+EXTRA_TOOLS = ["propose", "sources", "studies"]
 
 [constants."demo.py"]
 DEMO_CASES = ["clean", "leak"]

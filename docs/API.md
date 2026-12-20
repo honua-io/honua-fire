@@ -1,7 +1,7 @@
 # honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b, 4c, 5a, 5c, 5d, 5e, 5b, 5g, 5h, 6, 6b, 6c, 6d, 6e and 6f
 
-Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build.
-Version 24. Text marked **(v24)** is new since version 23, **(v23)** since version 22, **(v22)** since version 21, **(v21)** since version 20, **(v20)** since version 19, **(v19)** since version 18, **(v18)** or **(v17)** since version 16; **(v16)** to **(v2)** mark what those versions brought. The last sections list every change.
+Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build. Version 33; the sections "Changes in version N" at the end are part of it and win over earlier text.
+Through version 24, text marked **(v24)** is new since version 23, **(v23)** since version 22, **(v22)** since version 21, **(v21)** since version 20, **(v20)** since version 19, **(v19)** since version 18, **(v18)** or **(v17)** since version 16; **(v16)** to **(v2)** mark what those versions brought. The last sections list every change.
 
 It lists every public name of the modules built so far. Each module sets `__all__` to exactly the names listed for it.
 `tests/standard/test_api.py` checks this, and the values of the public constants. Everything else starts with an underscore.
@@ -2148,3 +2148,65 @@ A seventh source card, `feds`: satellite-estimated fire perimeters every 12 hour
 Stage Q3. An eighth source card, `nifc_wfigs`: the official interagency fire perimeters. Their publisher's open data site
 states public access and a disclaimer but no licence, so the card's licence id is `public-no-licence-stated`, which no default
 policy allows: the owner names it in a policy to let a study read the source. `sources` lists eight cards. No code changes.
+
+## Changes in version 33
+
+Stage Q4. The first trial of the candidate step showed that an agent proposes studies this project has already run: the
+register holds published work only, by its own rule. This version gives the agent and the tool a list of the studies already
+run here. The owner raised the total ceiling to 8510: `candidates.py` 215 (was 150), `policy.py` 225 (was 210), `cli.py`
+365 (was 340), `mcp.py` 285 (was 260). The skill tells the agent to use a semantic search when the operator provides one and
+to hand the referee the entry texts. The line under this file's title now gives the version.
+
+### policy.py
+
+- `Policy` gains `studies_file: str | None = None`: the absolute path of the studies index, checked as `register_dir` is
+  (an absolute path or `None`; whether the file exists is found out when it is read).
+
+### candidates.py
+
+```python
+STUDIES_SCHEMA = "honua.fire.studies.v1"
+
+class PastStudy(BaseModel):      # frozen, extra="forbid", strict
+    id: str                      # [a-z0-9]+(-[a-z0-9]+)*, at most 64 characters
+    question: str                # not blank, at most 600 characters
+    finished: str                # YYYY-MM-DD, a real date
+    outcome: str                 # what was found, in words; not blank, at most 600 characters
+    bundle_sha256: str | None = None   # 64 lower-case hex characters when given
+
+class StudyIndex(BaseModel):     # frozen, extra="forbid", strict
+    schema_version: Literal["honua.fire.studies.v1"]
+    studies: tuple[PastStudy, ...]     # may be empty; ids unique
+
+def load_studies(path: Path) -> StudyIndex
+def studies_digest(index: StudyIndex) -> str
+```
+
+- `load_studies` reads one UTF-8 JSON object as `load_candidates` does. `studies_digest` is the SHA-256, in hex, of
+  `canonical_json(index.model_dump(mode="json"))` encoded as UTF-8.
+- `Candidate` gains `overlaps: tuple[str, ...] = ()` (ids of past studies the candidate comes near; each of the form of a study
+  id, no repeats) and `differs: str = ""`. A survivor with `overlaps` and a blank `differs` is refused by the model: a question
+  near a study already run survives only by saying what it adds.
+- `CandidateSet` gains `studies_digest: str | None = None` (64 lower-case hex characters when given): the digest of the studies
+  index the agent read.
+- `check_candidates(cs, register, source_ids, studies: StudyIndex | None = None)`. With `studies` `None` nothing about past
+  studies is checked. With an index, two more findings:
+
+| Code | Finding |
+|---|---|
+| `C-STUDIES` | `cs.studies_digest` is not `studies_digest(studies)`; one finding for the set, `candidate` `"*"`, message `studies digest mismatch: <the index's digest>`. It comes before every candidate's findings. |
+| `C-OVERLAP` | an `overlaps` id that is not in the index; message `no past study: <id>` |
+
+- `propose(workspace, place, register, source_ids, studies: StudyIndex | None = None)` passes the index on. Its payload is
+  unchanged in shape.
+- Lines of the candidates file written before this version still read: the new fields have defaults.
+
+### cli.py and mcp.py
+
+- `propose` loads the policy's `studies_file` when it is set and passes the index; a file that is missing or does not validate
+  is a refusal and nothing is appended. For the `C-STUDIES` finding the outcome's `Finding` has `line` 1 and text
+  `"C-STUDIES:*"`.
+- A new command `studies`, and a third tool in `EXTRA_TOOLS = ("propose", "sources", "studies")`: prints (returns)
+  `{"step": "studies", "digest": <studies_digest or None>, "studies": [...]}` with the studies dumped in JSON mode in the
+  file's order; with no `studies_file` the digest is `None` and the list empty. It records an attempt like `sources`. The
+  server lists twelve tools; its instructions name `studies` beside `sources`.
