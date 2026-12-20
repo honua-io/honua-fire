@@ -7,12 +7,123 @@ kind: observation
 licence: cc-by-4.0
 delay_hours: null
 citations:
-  - field: licence
-    url: "https://zenodo.org/api/records/22921773"
-    read_on: "2026-12-19"
-    read_by: outside checker
-    says: "license: id: cc-by-4.0. Title: Fire Events Data Suite CONUS Archive (2012-2025). DOI 10.5281/zenodo.22921773. access_right: open."
+- field: licence
+  url: https://zenodo.org/api/records/22921773
+  read_on: "2026-12-19"
+  read_by: outside checker
+  says: 'license: id: cc-by-4.0. Title: Fire Events Data Suite CONUS Archive (2012-2025). DOI 10.5281/zenodo.22921773. access_right: open.'
+- field: coverage
+  url: https://zenodo.org/api/records/22921773
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Fire Events Data Suite CONUS Archive (2012-2025)
+- field: coverage
+  url: https://zenodo.org/api/records/22921773
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: VNP14IMGML collection 2 version 4
+- field: coverage
+  url: https://zenodo.org/api/records/22921773
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: from the Suomi-NPP and NOAA-20 satellites
+- field: grid
+  url: https://zenodo.org/api/records/22921773
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: conterminous United States
+- field: grid
+  url: https://zenodo.org/api/records/22921773
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: The FEDS algorithm inherits the spatial resolution and geolocation accuracy of the VIIRS 375 m active fire product from the Suomi-NPP and NOAA-20 satellites and estimates the fire perimeter every 12 hours to generate a vector output.
+- field: grid
+  url: https://zenodo.org/api/records/22921773
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: These contain the perimeter, actively expanding portions of the perimeter, and associated VIIRS detections at every 12 hour timestep for every fire above 4 km$^2$.
+- field: cadence
+  url: https://zenodo.org/api/records/22921773
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: The Fire Event Data Suite (FEDS) algorithm (Chen et al., 2022) uses an alpha shape approach to estimate the perimeter and properties of ongoing fire events every 12 hours, based on VIIRS 375 m active fire detections.
+- field: cadence
+  url: https://earth-information-system.github.io/fireatlas/docs/nrt.html
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: FEDS fire tracking data are updated twice per day using the VIIRS 375 m active fire information from the morning (01:30) and afternoon (13:30) Suomi-NPP and NOAA-20 satellite overpasses over each fire event. The vector output from the FEDS algorithm is produced within approximately 4 hours following the availability of VIIRS 375 m active fire data in FIRMS.
+- field: attributes
+  url: https://zenodo.org/api/records/22921773
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: uses an alpha shape approach to estimate the perimeter and properties of ongoing fire events every 12 hours, based on VIIRS 375 m active fire detections.
+- field: attributes
+  url: https://zenodo.org/api/records/22921773
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: active portion of the fire perimeter and metrics of fire behavior for each 12-hour growth increment
+- field: attributes
+  url: https://earth-information-system.github.io/fireatlas/docs/nrt.html
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: What are the attributes of the VIIRS Modeled Fire Perimeter data based on the FEDS algorithm?
+- field: attributes
+  url: https://earth-information-system.github.io/fireatlas/docs/nrt.html
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Fire ID. Unique for each fire. Matches fireid.
+- field: attributes
+  url: https://earth-information-system.github.io/fireatlas/docs/nrt.html
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Pixel density, the number of pixels divided by area of the estimated perimeter.
+- field: attributes
+  url: https://earth-information-system.github.io/fireatlas/docs/nrt.html
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Number of days since first observation of fire. Fires with a single observation have a duration of zero.
+- field: attributes
+  url: https://earth-information-system.github.io/fireatlas/docs/nrt.html
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Length of active fire line, based on new pixels. If no new pixels are detected, flinelen is set to zero.
+- field: attributes
+  url: https://earth-information-system.github.io/fireatlas/docs/nrt.html
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Length of estimated fire perimeter.
+- field: attributes
+  url: https://earth-information-system.github.io/fireatlas/docs/nrt.html
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Area within estimated fire perimeter.
+- field: attributes
+  url: https://earth-information-system.github.io/fireatlas/docs/nrt.html
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Number of pixels newly detected since last overpass.
+- field: attributes
+  url: https://earth-information-system.github.io/fireatlas/docs/nrt.html
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Number of pixel detections in history of fire.
+- field: attributes
+  url: https://earth-information-system.github.io/fireatlas/docs/nrt.html
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Have new fire pixels been detected in the last 5 days?
+- field: attributes
+  url: https://earth-information-system.github.io/fireatlas/docs/nrt.html
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: The ID used by the OGC API to sort perimeters.
+- field: attributes
+  url: https://earth-information-system.github.io/fireatlas/docs/nrt.html
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: The shape of the estimated perimeter.
 notes:
-  - "The record describes fire perimeters estimated every 12 hours from VIIRS 375 m active fire detections with the FEDS algorithm, version 1.4.1. They are a satellite estimate, not a surveyed perimeter."
-  - "An archive published after the seasons it covers. No delay in hours was read, so delay_hours is empty: a forecast-mode study cannot take a perimeter as known at a stated hour."
-  - "The official interagency perimeters (NIFC WFIGS) have no card: their page states a liability disclaimer and no licence."
+- The record describes fire perimeters estimated every 12 hours from VIIRS 375 m active fire detections with the FEDS algorithm, version 1.4.1. They are a satellite estimate, not a surveyed perimeter.
+- 'An archive published after the seasons it covers. No delay in hours was read, so delay_hours is empty: a forecast-mode study cannot take a perimeter as known at a stated hour.'
+- 'The official interagency perimeters (NIFC WFIGS) have no card: their page states a liability disclaimer and no licence.'
+- Citations for coverage, grid, cadence, variables, members and attributes say what the source holds. They are the publisher's words on the day read; they are not checked by the package and a study must still confirm what it reads.

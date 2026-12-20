@@ -7,16 +7,102 @@ kind: forecast
 licence: noaa-nodd
 delay_hours: 5.25
 citations:
-  - field: licence
-    url: "https://registry.opendata.aws/noaa-gfs-bdp-pds/"
-    read_on: "2026-12-14"
-    read_by: outside checker
-    says: "NOAA data disseminated through NODD are open to the public and can be used as desired."
-  - field: delay_hours
-    url: "https://www.nco.ncep.noaa.gov/pmb/nwprod/prodstat/"
-    read_on: "2026-12-14"
-    read_by: outside checker
-    says: "Page of 15 Dec 2026 01:42 GMT. 12 UTC GFS, T1534 FORECAST F000-F384: 15:26:07 to 17:13:47. The average start and stop times are based upon a 30-day running average."
+- field: licence
+  url: https://registry.opendata.aws/noaa-gfs-bdp-pds/
+  read_on: "2026-12-14"
+  read_by: outside checker
+  says: NOAA data disseminated through NODD are open to the public and can be used as desired.
+- field: delay_hours
+  url: https://www.nco.ncep.noaa.gov/pmb/nwprod/prodstat/
+  read_on: "2026-12-14"
+  read_by: outside checker
+  says: 'Page of 15 Dec 2026 01:42 GMT. 12 UTC GFS, T1534 FORECAST F000-F384: 15:26:07 to 17:13:47. The average start and stop times are based upon a 30-day running average.'
+- field: coverage
+  url: https://www.weather.gov/media/notification/pdf2/scn19-40gfs_v15.1.pdf
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Effective on or about Wednesday, June 12, 2019, beginning with the 1200 Coordinated Universal Time (UTC) run, the National Centers for Environmental Prediction (NCEP) will upgrade the Global Forecast Systems (GFS) from version 14 to 15.1.
+- field: coverage
+  url: https://www.weather.gov/media/notification/pdf2/scn19-40gfs_v15.1.pdf
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: The GFS version 15.1 uses the FV3 dynamical core and improved physics parameterizations. GFS Version 15.1 maintains a horizontal resolution of 13 km and has 64 levels in the vertical extending up to 0.2 hPa.
+- field: coverage
+  url: https://www.weather.gov/media/notification/pdf2/scn21-20gfs_v16.0_aac.pdf
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Effective on or about March 22, 2021, beginning with the 1200 Coordinated Universal Time (UTC) run, the National Centers for Environmental Prediction (NCEP) will upgrade the GFS and Global Data Assimilation System (GDAS) from version 15.3 to 16.0.
+- field: coverage
+  url: https://www.weather.gov/media/notification/pdf2/scn21-20gfs_v16.0_aac.pdf
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: In this upgrade, NCEP is increasing the number of model vertical layers from 64 to 127 and extending the model top from the upper stratosphere (~55 km height) to the mesopause (~80 km height).
+- field: coverage
+  url: https://www.weather.gov/media/notification/pdf2/scn22-104_gfs.v16.3.0_aaa.pdf
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Effective November 29, 2022, beginning with the 1200 Coordinated Universal Time (UTC) run, the National Centers for Environmental Prediction (NCEP) will upgrade the Global Forecast System (GFS) from version 16.2.2 to 16.3.0.
+- field: coverage
+  url: https://registry.opendata.aws/noaa-gfs-bdp-pds/
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Effective November 29, 2022
+- field: coverage
+  url: https://registry.opendata.aws/noaa-gfs-bdp-pds/
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: base horizontal resolution of 18 miles (28 kilometers) ... drops to 44 miles (70 kilometers)
+- field: coverage
+  url: https://registry.opendata.aws/noaa-gfs-bdp-pds/
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: 64 layers ... A new version ... will be implemented for operation on February 3, 2021
+- field: coverage
+  url: https://registry.opendata.aws/noaa-gfs-bdp-pds/
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: 4 times a day, every 6 hours starting at midnight UTC
+- field: grid
+  url: https://www.emc.ncep.noaa.gov/emc/pages/numerical_forecast_systems/gfs.php
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: The forecast component uses the Finite Volume Cubed (FV3) model with a resolution of ~13 km, with the atmosphere coupled to the NCEP Global Wave Model. In the vertical, the model is divided into 127 vertical layers.
+- field: grid
+  url: https://www.nco.ncep.noaa.gov/pmb/products/gfs/
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: GFS - Global longitude-latitude grid
+- field: cadence
+  url: https://www.emc.ncep.noaa.gov/emc/pages/numerical_forecast_systems/gfs.php
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: The GFS is run four times a day, producing forecasts up to 16 days in advance.
+- field: cadence
+  url: https://www.emc.ncep.noaa.gov/emc/pages/numerical_forecast_systems/gfs.php
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: It produces hourly forecast output for the first 120 hours, then 3 hourly for days 5-16.
+- field: cadence
+  url: https://www.nco.ncep.noaa.gov/pmb/products/gfs/
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: CC is the model cycle runtime (i.e. 00, 06, 12, 18)
+- field: cadence
+  url: https://www.nco.ncep.noaa.gov/pmb/products/gfs/
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: FFF is the forecast hour of product from 000 - 384
+- field: variables
+  url: https://www.nco.ncep.noaa.gov/pmb/products/gfs/gfs.t00z.pgrb2.0p25.f003.shtml
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: 'Table rows: 581 | 2 m above ground | TMP | 3 hour fcst | Temperature [K]; 582 | 2 m above ground | SPFH | 3 hour fcst | Specific Humidity [kg/kg]; 583 | 2 m above ground | DPT | 3 hour fcst | Dew Point Temperature [K]; 584 | 2 m above ground | RH | 3 hour fcst | Relative Humidity [%]; 588 | 10 m above ground | UGRD | 3 hour fcst | U-Component of Wind [m/s]; 589 | 10 m above ground | VGRD | 3 hour fcst | V-Component of Wind [m/s]; 596 | surface | APCP | 0-3 hour acc | Total Precipitation [kg/m^2]'
+- field: variables
+  url: https://www.nco.ncep.noaa.gov/pmb/products/gfs/gfs.t00z.pgrb2.0p25.f003.shtml
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: 'Table rows: 653 | surface | DSWRF | 0-3 hour ave | Downward Short-Wave Radiation Flux [W/m^2]'
 notes:
-  - "delay_hours counts from the cycle time to the average end of the whole run, for the latest of the four daily cycles, rounded up to a quarter hour. Early forecast hours are out sooner. A late run is not covered."
-  - "NOAA requests attribution and does not permit stating or implying its endorsement."
+- delay_hours counts from the cycle time to the average end of the whole run, for the latest of the four daily cycles, rounded up to a quarter hour. Early forecast hours are out sooner. A late run is not covered.
+- NOAA requests attribution and does not permit stating or implying its endorsement.
+- Citations for coverage, grid, cadence, variables, members and attributes say what the source holds. They are the publisher's words on the day read; they are not checked by the package and a study must still confirm what it reads.

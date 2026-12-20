@@ -7,16 +7,107 @@ kind: forecast
 licence: noaa-nodd
 delay_hours: 1.75
 citations:
-  - field: licence
-    url: "https://registry.opendata.aws/noaa-hrrr-pds/"
-    read_on: "2026-12-14"
-    read_by: outside checker
-    says: "NOAA data disseminated through NODD are open to the public and can be used as desired."
-  - field: delay_hours
-    url: "https://www.nco.ncep.noaa.gov/pmb/nwprod/prodstat/"
-    read_on: "2026-12-14"
-    read_by: outside checker
-    says: "Page of 15 Dec 2026 01:42 GMT. 12 UTC HRRR: 12:23:09 to 13:37:26. The average start and stop times are based upon a 30-day running average."
+- field: licence
+  url: https://registry.opendata.aws/noaa-hrrr-pds/
+  read_on: "2026-12-14"
+  read_by: outside checker
+  says: NOAA data disseminated through NODD are open to the public and can be used as desired.
+- field: delay_hours
+  url: https://www.nco.ncep.noaa.gov/pmb/nwprod/prodstat/
+  read_on: "2026-12-14"
+  read_by: outside checker
+  says: 'Page of 15 Dec 2026 01:42 GMT. 12 UTC HRRR: 12:23:09 to 13:37:26. The average start and stop times are based upon a 30-day running average.'
+- field: coverage
+  url: https://www.weather.gov/media/notification/tins/tin14-32hrrr_aaa.pdf
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Effective Tuesday, September 30, 2014, beginning with the 1400 Coordinated Universal Time (UTC) run, the National Centers for Environmental Prediction (NCEP) will begin operationally running the High-Resolution Rapid Refresh (HRRR) forecast model.
+- field: coverage
+  url: https://www.weather.gov/media/notification/tins/tin14-32hrrr_aaa.pdf
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Like the RAP, the HRRR will be run 24 times per day, once for each hour. Each run will be integrated to 15 forecast hours, and output will be available for each forecast hour. In addition, a small subset of parameters will be available with 15-minute output frequency throughout the entire 15-hour forecast.
+- field: coverage
+  url: https://www.weather.gov/media/notification/tins/tin16-26rap_hrrr.pdf
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Effective on or about Tuesday, August 23, 2016, beginning with the 1200 Coordinated Universal Time (UTC) run, the National Centers for Environmental Prediction (NCEP) will implement Version 3 of the Rapid Refresh (RAP) and Version 2 of the High-Resolution Rapid Refresh (HRRR) systems.
+- field: coverage
+  url: https://www.weather.gov/media/notification/tins/tin16-26rap_hrrr.pdf
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: The HRRR hourly output will be extended from 15 to 18 hours for all cycles.
+- field: coverage
+  url: https://www.weather.gov/media/notification/pdfs/scn18-58rap_hrrr.pdf
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Effective on or about Wednesday, July 11, 2018, beginning with the 1200 Coordinated Universal Time (UTC) run, the National Centers for Environmental Prediction (NCEP) will implement Version 4 of the Rapid Refresh (RAP) and Version 3 of the High-Resolution Rapid Refresh (HRRR) systems.
+- field: coverage
+  url: https://www.weather.gov/media/notification/pdfs/scn18-58rap_hrrr.pdf
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: The HRRR will be extended out to 36 hours for cycles 00, 06, 12 and 18 UTC. The HRRR sub-hourly output, however, will not cover the forecast extensions; it will continue to be available only through hour 18 for all cycles.
+- field: coverage
+  url: https://www.weather.gov/media/notification/pdfs/scn18-58rap_hrrr.pdf
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: every third hour, with forecasts out to 18 hours for cycles 03, 09, 15 and 21 UTC and out to 36 hours for cycles 00, 06, 12 and 18 UTC
+- field: coverage
+  url: https://www.weather.gov/media/notification/pdf2/scn20-46rap_v5_hrrr_v4_aab.pdf
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Effective on or about December 2, 2020, beginning with the 1200 Coordinated Universal Time (UTC) run, the National Centers for Environmental Prediction (NCEP) will implement Version 5 of the Rapid Refresh (RAP) and Version 4 of the High-Resolution Rapid Refresh (HRRR) systems.
+- field: coverage
+  url: https://www.weather.gov/media/notification/pdf2/scn20-46rap_v5_hrrr_v4_aab.pdf
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: The HRRR (both CONUS and Alaska) will be extended out to 48 hours for the 00, 06, 12, and 18 UTC cycles. The HRRR sub-hourly output, however, will not cover these forecast extensions; it will continue to be available only through hour 18 for all cycles.
+- field: coverage
+  url: https://registry.opendata.aws/noaa-hrrr-pds/
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Archive of HRRR data since 2014.
+- field: grid
+  url: https://www.nco.ncep.noaa.gov/pmb/products/hrrr/
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: 'Page last modified: 02 November 2022.'
+- field: grid
+  url: https://www.nco.ncep.noaa.gov/pmb/products/hrrr/
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Lambert Conformal 3km Resolution
+- field: grid
+  url: https://registry.opendata.aws/noaa-hrrr-pds/
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: The HRRR is a NOAA real-time 3-km resolution, hourly updated, cloud-resolving, convection-allowing atmospheric model, initialized by 3km grids with 3km radar assimilation.
+- field: cadence
+  url: https://www.nco.ncep.noaa.gov/pmb/products/hrrr/
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: All Standard Cycles go to FH18
+- field: cadence
+  url: https://www.nco.ncep.noaa.gov/pmb/products/hrrr/
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Extended Forecast Cycles going to FH48 are 00, 06, 12, 18 UTC (except for sub-hourly datasets)
+- field: cadence
+  url: https://www.nco.ncep.noaa.gov/pmb/products/hrrr/
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Each file will contain data for the forecast hour HH as well as 15, 30, and 45 minutes before the hour
+- field: variables
+  url: https://www.nco.ncep.noaa.gov/pmb/products/hrrr/hrrr.t00z.wrfsfcf02.grib2.shtml
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: 'Table rows: 071 | 2 m above ground | TMP | 2 hour fcst | Temperature [K]; 073 | 2 m above ground | SPFH | 2 hour fcst | Specific Humidity [kg/kg]; 074 | 2 m above ground | DPT | 2 hour fcst | Dew Point Temperature [K]; 075 | 2 m above ground | RH | 2 hour fcst | Relative Humidity [%]; 077 | 10 m above ground | UGRD | 2 hour fcst | U-Component of Wind [m/s]; 078 | 10 m above ground | VGRD | 2 hour fcst | V-Component of Wind [m/s]; 084 | surface | APCP | 0-2 hour acc | Total Precipitation [kg/m^2]; 090 | surface | APCP | 1-2 hour acc | Total Precipitation [kg/m^2]'
+- field: variables
+  url: https://www.nco.ncep.noaa.gov/pmb/products/hrrr/hrrr.t00z.wrfsfcf02.grib2.shtml
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: 'Table rows: 126 | surface | DSWRF | 2 hour fcst | Downward Short-Wave Radiation Flux [W/m^2]'
 notes:
-  - "delay_hours counts from the cycle time to the average end of the whole run, for the latest of the 24 daily cycles, rounded up to a quarter hour. Early forecast hours are out sooner. A late run is not covered."
-  - "NOAA requests attribution and does not permit stating or implying its endorsement."
+- delay_hours counts from the cycle time to the average end of the whole run, for the latest of the 24 daily cycles, rounded up to a quarter hour. Early forecast hours are out sooner. A late run is not covered.
+- NOAA requests attribution and does not permit stating or implying its endorsement.
+- Citations for coverage, grid, cadence, variables, members and attributes say what the source holds. They are the publisher's words on the day read; they are not checked by the package and a study must still confirm what it reads.

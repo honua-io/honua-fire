@@ -1,6 +1,6 @@
 # honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b, 4c, 5a, 5c, 5d, 5e, 5b, 5g, 5h, 6, 6b, 6c, 6d, 6e and 6f
 
-Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build. Version 33; the sections "Changes in version N" at the end are part of it and win over earlier text.
+Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build. Version 34; the sections "Changes in version N" at the end are part of it and win over earlier text.
 Through version 24, text marked **(v24)** is new since version 23, **(v23)** since version 22, **(v22)** since version 21, **(v21)** since version 20, **(v20)** since version 19, **(v19)** since version 18, **(v18)** or **(v17)** since version 16; **(v16)** to **(v2)** mark what those versions brought. The last sections list every change.
 
 It lists every public name of the modules built so far. Each module sets `__all__` to exactly the names listed for it.
@@ -2210,3 +2210,12 @@ def studies_digest(index: StudyIndex) -> str
   `{"step": "studies", "digest": <studies_digest or None>, "studies": [...]}` with the studies dumped in JSON mode in the
   file's order; with no `studies_file` the digest is `None` and the list empty. It records an attempt like `sources`. The
   server lists twelve tools; its instructions name `studies` beside `sources`.
+
+## Changes in version 34
+
+Stage Q5. Agents proposing studies could not tell what a source holds. A source card's citations may now also name one of six
+content topics, which are not fields of the card: `coverage`, `grid`, `cadence`, `variables`, `members`, `attributes`. A
+`SourceCard` refuses a citation whose `field` is neither `licence`, `delay_hours` nor one of the six. Nothing else in
+`sources.py` changes, and no check of the package reads these citations: they inform the agent through `sources`. The eight
+cards carry such citations, each a sentence or table rows found on the publisher's page on the day read. This replaces
+"a citation names a field other than `licence` and `delay_hours`" in the earlier section. No ceiling changes.

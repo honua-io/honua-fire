@@ -7,12 +7,123 @@ kind: observation
 licence: public-no-licence-stated
 delay_hours: null
 citations:
-  - field: licence
-    url: "https://data-nifc.opendata.arcgis.com/api/v3/datasets?filter[id]=5e72b1699bf74eefb3f3aff6f4ba5511_0"
-    read_on: "2026-12-19"
-    read_by: outside checker
-    says: "access: public. structuredLicense type: custom. Text: The National Interagency Fire Center shall not be held liable for improper or incorrect use of the data described and/or contained herein. [...] The National Fire Center gives no warranty, expressed or implied, as to the accuracy, reliability, or completeness of these data."
+- field: licence
+  url: https://data-nifc.opendata.arcgis.com/api/v3/datasets?filter[id]=5e72b1699bf74eefb3f3aff6f4ba5511_0
+  read_on: "2026-12-19"
+  read_by: outside checker
+  says: 'access: public. structuredLicense type: custom. Text: The National Interagency Fire Center shall not be held liable for improper or incorrect use of the data described and/or contained herein. [...] The National Fire Center gives no warranty, expressed or implied, as to the accuracy, reliability, or completeness of these data.'
+- field: coverage
+  url: https://data-nifc.opendata.arcgis.com/api/v3/datasets?filter%5Bid%5D=5e72b1699bf74eefb3f3aff6f4ba5511_0
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: This data set is part of an ongoing project to consolidate interagency fire perimeter data. Currently only certified perimeters and new perimeters captured starting in 2021 are included. A process for loading additional perimeters is being evaluated.
+- field: coverage
+  url: https://data-nifc.opendata.arcgis.com/api/v3/datasets?filter%5Bid%5D=5e72b1699bf74eefb3f3aff6f4ba5511_0
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Data are refreshed every 5 minutes. Changes in the perimeter source may take up to 15 minutes to display.
+- field: coverage
+  url: https://data-nifc.opendata.arcgis.com/api/v3/datasets?filter%5Bid%5D=5e72b1699bf74eefb3f3aff6f4ba5511_0
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Categorized in the IRWIN (Integrated Reporting of Wildland Fire Information) integration service as a Wildfire (WF) or Prescribed Fire (RX)
+- field: coverage
+  url: https://data-nifc.opendata.arcgis.com/api/v3/datasets?filter%5Bid%5D=5e72b1699bf74eefb3f3aff6f4ba5511_0
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Attribution of the source polygon is set to a Feature Access of Public, a Feature Status of Approved, and an Is Visible setting of Yes
+- field: grid
+  url: https://data-nifc.opendata.arcgis.com/api/v3/datasets?filter%5Bid%5D=5e72b1699bf74eefb3f3aff6f4ba5511_0
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: The Wildland Fire Interagency Geospatial Services (WFIGS) Group provides authoritative geospatial data products under the interagency Wildland Fire Data Program.
+- field: grid
+  url: https://data-nifc.opendata.arcgis.com/api/v3/datasets?filter%5Bid%5D=5e72b1699bf74eefb3f3aff6f4ba5511_0
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Perimeters are pulled from multiple sources with rules in place to ensure the most current or most authoritative shape is used.
+- field: grid
+  url: https://data-nifc.opendata.arcgis.com/api/v3/datasets?filter%5Bid%5D=5e72b1699bf74eefb3f3aff6f4ba5511_0
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Perimeters are not available for every incident.
+- field: cadence
+  url: https://data-nifc.opendata.arcgis.com/api/v3/datasets?filter%5Bid%5D=5e72b1699bf74eefb3f3aff6f4ba5511_0
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: most current or most authoritative shape
+- field: attributes
+  url: https://data-nifc.opendata.arcgis.com/api/v3/datasets?filter%5Bid%5D=5e72b1699bf74eefb3f3aff6f4ba5511_0
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Represents the date time that the polygon data was captured.
+- field: attributes
+  url: https://data-nifc.opendata.arcgis.com/api/v3/datasets?filter%5Bid%5D=5e72b1699bf74eefb3f3aff6f4ba5511_0
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: System generated date for the date time the source polygon record was created (stored in UTC).
+- field: attributes
+  url: https://data-nifc.opendata.arcgis.com/api/v3/datasets?filter%5Bid%5D=5e72b1699bf74eefb3f3aff6f4ba5511_0
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: System generated date for the date time the source polygon record was last edited (stored in UTC).
+- field: attributes
+  url: https://data-nifc.opendata.arcgis.com/api/v3/datasets?filter%5Bid%5D=5e72b1699bf74eefb3f3aff6f4ba5511_0
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: The date and time a fire was reported as discovered or confirmed to exist. May also be the start date for reporting purposes.
+- field: attributes
+  url: https://data-nifc.opendata.arcgis.com/api/v3/datasets?filter%5Bid%5D=5e72b1699bf74eefb3f3aff6f4ba5511_0
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: The date and time a wildfire was declared contained.
+- field: attributes
+  url: https://data-nifc.opendata.arcgis.com/api/v3/datasets?filter%5Bid%5D=5e72b1699bf74eefb3f3aff6f4ba5511_0
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: The date and time a wildfire was declared under control.
+- field: attributes
+  url: https://data-nifc.opendata.arcgis.com/api/v3/datasets?filter%5Bid%5D=5e72b1699bf74eefb3f3aff6f4ba5511_0
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: The date and time when a fire is declared out.
+- field: attributes
+  url: https://data-nifc.opendata.arcgis.com/api/v3/datasets?filter%5Bid%5D=5e72b1699bf74eefb3f3aff6f4ba5511_0
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: The acreage of the polygon as stored in the polygon source record.
+- field: attributes
+  url: https://data-nifc.opendata.arcgis.com/api/v3/datasets?filter%5Bid%5D=5e72b1699bf74eefb3f3aff6f4ba5511_0
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: System calculated acreage of the polygon (geodesic WGS84 acres).
+- field: attributes
+  url: https://data-nifc.opendata.arcgis.com/api/v3/datasets?filter%5Bid%5D=5e72b1699bf74eefb3f3aff6f4ba5511_0
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Reported for a fire. The minimum size is 0.1.
+- field: attributes
+  url: https://data-nifc.opendata.arcgis.com/api/v3/datasets?filter%5Bid%5D=5e72b1699bf74eefb3f3aff6f4ba5511_0
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: An estimate of acres burning upon the discovery of the fire.
+- field: attributes
+  url: https://data-nifc.opendata.arcgis.com/api/v3/datasets?filter%5Bid%5D=5e72b1699bf74eefb3f3aff6f4ba5511_0
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: Reported final acreage of incident.
+- field: attributes
+  url: https://data-nifc.opendata.arcgis.com/api/v3/datasets?filter%5Bid%5D=5e72b1699bf74eefb3f3aff6f4ba5511_0
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: The mapping method with which the polygon was derived.
+- field: attributes
+  url: https://data-nifc.opendata.arcgis.com/api/v3/datasets?filter%5Bid%5D=5e72b1699bf74eefb3f3aff6f4ba5511_0
+  read_on: "2026-12-19"
+  read_by: outside checker, by script, after a research agent found the page
+  says: The source dataset providing the polygon.
 notes:
-  - "The publisher's open data site gives public access and a liability and warranty disclaimer. It states no licence and no limit on use. The licence id is the checker's label for that, not the publisher's; a policy must name it before a study may read this source."
-  - "Perimeters are submitted by federal, state and local agencies. The page does not say whether the submitted perimeters are in the public domain."
-  - "The page says the data are dynamic and may change over time. No delay in hours was read, so delay_hours is empty."
+- The publisher's open data site gives public access and a liability and warranty disclaimer. It states no licence and no limit on use. The licence id is the checker's label for that, not the publisher's; a policy must name it before a study may read this source.
+- Perimeters are submitted by federal, state and local agencies. The page does not say whether the submitted perimeters are in the public domain.
+- The page says the data are dynamic and may change over time. No delay in hours was read, so delay_hours is empty.
+- Citations for coverage, grid, cadence, variables, members and attributes say what the source holds. They are the publisher's words on the day read; they are not checked by the package and a study must still confirm what it reads.
