@@ -1085,3 +1085,133 @@ def test_scenarios_accept_only_tools_not_extra_tools() -> None:
     for name in EXTRA_TOOLS:
         with pytest.raises(ValueError, match="unknown tool"):
             Step(tool=name, arguments={}, expect=Expect())
+
+
+def test_mcp_hindcast_two_contracts_blind_looks(tmp_path: Path) -> None:
+    """R7, R12: v39 hindcast evaluate without truth via MCP writes two look lines and no claim."""
+    from honua_fire.ledger import read_ledger
+
+    ws = tmp_path / "ws_hc_mcp"
+    ws.mkdir()
+    clusters = [f"fire:c{i:02d}" for i in range(7)]
+    unit_ids = [f"u:{i}_{j}" for i in range(7) for j in range(2)]
+    cluster_ids = [cid for cid in clusters for _ in range(2)]
+    vals = [float(10 + i + j) for i in range(7) for j in range(2)]
+    enrolment = make_enrolment(
+        {
+            "unit_id": unit_ids,
+            "cluster_id": cluster_ids,
+            "valid_at": [_VALID] * len(unit_ids),
+            "decide_by": [_ISSUED] * len(unit_ids),
+        }
+    )
+
+    def _contract(cid: str, decision: Decision) -> Contract:
+        return Contract(
+            schema_version="honua.fire.contract.v5",
+            prior_work=example_prior_work(),
+            contract_id=cid,
+            study_id="study_hc_mcp",
+            question=f"Hindcast question for {cid} on fuel moisture?",
+            unit=Entity(namespace="u", description="station hour"),
+            cluster=Entity(namespace="fire", description="wildfire episode"),
+            arms=Arms(candidate="cand", baseline="base"),
+            metric=MetricSpec(name=Metric.MAE, units="pct"),
+            decision=decision,
+            inference=Inference(alpha=0.05, family_size=2, min_clusters=7, null_shape=Shape.NORMAL),
+            timing=Timing(mode=TimingMode.HINDCAST),
+            split=Split(
+                kind=SplitKind.HOLDOUT,
+                scored_clusters_digest=cluster_digest(clusters),
+                enrolment_digest=enrolment.digest(),
+            ),
+            status=Status.CONFIRMATORY,
+        )
+
+    c_dir = _contract("c_dir", Decision(rule=Rule.DIRECTIONAL, minimum_meaningful_effect=0.2))
+    c_eq = _contract("c_eq", Decision(rule=Rule.EQUIVALENCE, equivalence_margin=1.5))
+    record = RunRecord(
+        schema_version="honua.fire.run.v2",
+        run_id="run_hc_mcp",
+        plan=RunPlan(
+            model_card=None,
+            model_inputs=(),
+            input_sources=("gfs",),
+            variables=(),
+            area=None,
+            lead_hours=(),
+            valid_from=_VALID,
+            valid_to=_VALID,
+        ),
+        started_at=_DATA_TO,
+        finished_at=_ISSUED,
+        code_version="0.1.0",
+        code_digest=_HEX_A,
+        weights_sha256=None,
+        weights_licence=None,
+        fitted=False,
+        label_version=None,
+        folds=(Fold(scored=tuple(clusters), fitted_on=(), labels_until=None),),
+        inputs=(
+            InputUse(
+                source="gfs",
+                data_from=_DATA_FROM,
+                data_to=_DATA_TO,
+                latest_offset_hours=-6.0,
+                digest=_HEX_B,
+            ),
+        ),
+        seed=7,
+        device="cpu",
+        synthetic=False,
+        cost=None,
+    )
+    preds = make_predictions(
+        {
+            "unit_id": unit_ids + unit_ids,
+            "cluster_id": cluster_ids + cluster_ids,
+            "arm": ["cand"] * len(unit_ids) + ["base"] * len(unit_ids),
+            "valid_at": [_VALID] * (2 * len(unit_ids)),
+            "prediction": [v + 0.1 for v in vals] + [v + 1.0 for v in vals],
+        },
+        units="pct",
+        synthetic=False,
+        run_id="run_hc_mcp",
+    )
+    _write_json(ws / "c_dir.json", c_dir.model_dump(mode="json"))
+    _write_json(ws / "c_eq.json", c_eq.model_dump(mode="json"))
+    _write_json(ws / "record.json", record.model_dump(mode="json"))
+    write_predictions(preds, ws / "predictions.parquet")
+    write_enrolment(enrolment, ws / "enrolment.parquet")
+
+    pol = write_example_policy(tmp_path / "policy.json")
+    sess = open_session(str(ws), str(pol))
+
+    async def _run() -> None:
+        async with Client(build_server(sess, clock=lambda: _AT_DECLARE)) as client:
+            for fname in ("c_dir.json", "c_eq.json"):
+                res_d = await client.call_tool("declare", {"contract": fname})
+                assert not res_d.is_error
+            for fname, contract in (("c_dir.json", c_dir), ("c_eq.json", c_eq)):
+                res = await client.call_tool(
+                    "evaluate",
+                    {
+                        "contract": fname,
+                        "record": "record.json",
+                        "predictions": "predictions.parquet",
+                        "enrolment": "enrolment.parquet",
+                    },
+                )
+                assert not res.is_error and res.structured_content is not None
+                body = res.structured_content
+                assert body["contract_digest"] == contract.digest()
+                assert body["claim"] is None
+                assert body["in_ledger"] is True
+                assert all(chk["status"] != "FAIL" for chk in body["checks"])
+
+    asyncio.run(_run())
+    entries = read_ledger(ws / LEDGER_NAME)
+    looks = [e for e in entries if e.kind == "look"]
+    assert len(looks) == 2
+    assert all(e.payload["truth_digest"] is None for e in looks)
+    assert [e for e in entries if e.kind == "result"] == []

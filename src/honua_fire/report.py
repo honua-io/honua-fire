@@ -38,6 +38,7 @@ _CLOSING_EMPH_RE = re.compile(r"_{1,2}(?![A-Za-z0-9])")
 _ALNUM_TAIL_RE = re.compile(r"[A-Za-z]{0,3}[0-9_]")
 _UNIT_WORD_RE = re.compile(r"(?:percent|points?|pct)", re.IGNORECASE)
 _HYPHEN_HOUR_RE = re.compile(r"-h(?![A-Za-z0-9])")
+_LIC_RE = re.compile(r"(?<![A-Za-z])(?:apache|by|sa|nc|nd|l?gpl|agpl|mpl|epl|cecill|bsd)-$", re.I)
 _WHITESPACE_RE = re.compile(r"\s+")
 _DIGITS_ONLY_RE = re.compile(r"\d+")
 _LIST_OR_HEADING_BEFORE_RE = re.compile(r"\s*(?:#+\s+)?")
@@ -191,7 +192,7 @@ def _keep_token(line: str, match: re.Match[str]) -> str | None:
     has_dot = "." in token
     if not has_dot and len(before) >= 2 and before[-1] == "-" and before[-2].isalpha():
         return None
-    if not has_dot and _HYPHEN_HOUR_RE.match(after) is not None:
+    if _LIC_RE.search(before) if has_dot else _HYPHEN_HOUR_RE.match(after):
         return None
     if _CLOSING_EMPH_RE.match(after) is None and _ALNUM_TAIL_RE.match(after) is not None:
         return None

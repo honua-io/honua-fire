@@ -19,7 +19,7 @@ from honua_fire.bundle import (
     write_bundle,
 )
 from honua_fire.claims import CheckResult, CheckStatus, Claim
-from honua_fire.contract import Contract, load_contract
+from honua_fire.contract import Contract, TimingMode, load_contract
 from honua_fire.design import check_design
 from honua_fire.enrolment import Enrolment, check_population, check_unit_times, read_enrolment
 from honua_fire.fit import check_fit as fit_check_fit
@@ -343,6 +343,14 @@ def evaluate(
     )
     ev = evidence_of(preds_obj, truth_obj, record_obj, rerun_objs, sess.policy.licences_allowed)
     look = record_look(sess.workspace, contract_obj, ev, at=at)
+    if truth_obj is None and contract_obj.timing.mode == TimingMode.HINDCAST:
+        return Outcome(
+            step="evaluate",
+            contract_digest=contract_obj.digest(),
+            checks=checks,
+            claim=None,
+            in_ledger=True,
+        )
     entries = read_ledger(sess.workspace.ledger_path)
     _, claim = build_evidence(contract_obj, preds_obj, truth_obj, checks, entries, look)
     record_result(sess.workspace, claim, look, at=at)

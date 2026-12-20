@@ -1222,3 +1222,215 @@ def test_cli_deeply_nested_json_returns_clean_error(
     assert code == 1 and out == ""
     assert json.loads(err)["error"] == "ValueError"
     assert "Traceback" not in err
+
+
+def _build_hindcast_pair(ws_dir: Path) -> tuple[Contract, Contract]:
+    """Write a two-contract hindcast study (same study_id, family_size=2) into ws_dir."""
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    clusters = [f"fire:c{i:02d}" for i in range(7)]
+    unit_ids: list[str] = []
+    cluster_ids: list[str] = []
+    truth_vals: list[float] = []
+    cand_preds: list[float] = []
+    base_preds: list[float] = []
+    for i, cid in enumerate(clusters):
+        for j in range(2):
+            unit_ids.append(f"u:{i}_{j}")
+            cluster_ids.append(cid)
+            t_val = float(10 + i + j)
+            truth_vals.append(t_val)
+            cand_preds.append(t_val + 0.1)
+            base_preds.append(t_val + 1.0 + 0.05 * i)
+
+    enrolment = make_enrolment(
+        {
+            "unit_id": unit_ids,
+            "cluster_id": cluster_ids,
+            "valid_at": [_VALID] * len(unit_ids),
+            "decide_by": [_ISSUED] * len(unit_ids),
+        }
+    )
+
+    def _contract(cid: str, decision: Decision) -> Contract:
+        return Contract(
+            schema_version="honua.fire.contract.v5",
+            prior_work=example_prior_work(),
+            contract_id=cid,
+            study_id="study_hindcast_pair",
+            question=f"Hindcast question for {cid} on fuel moisture?",
+            unit=Entity(namespace="u", description="station hour"),
+            cluster=Entity(namespace="fire", description="wildfire episode"),
+            arms=Arms(candidate="cand", baseline="base"),
+            metric=MetricSpec(name=Metric.MAE, units="pct"),
+            decision=decision,
+            inference=Inference(alpha=0.05, family_size=2, min_clusters=7, null_shape=Shape.NORMAL),
+            timing=Timing(mode=TimingMode.HINDCAST),
+            split=Split(
+                kind=SplitKind.HOLDOUT,
+                scored_clusters_digest=cluster_digest(clusters),
+                enrolment_digest=enrolment.digest(),
+            ),
+            status=Status.CONFIRMATORY,
+        )
+
+    c_dir = _contract("c_dir", Decision(rule=Rule.DIRECTIONAL, minimum_meaningful_effect=0.2))
+    c_eq = _contract("c_eq", Decision(rule=Rule.EQUIVALENCE, equivalence_margin=1.5))
+    record = RunRecord(
+        schema_version="honua.fire.run.v2",
+        run_id="run_hc",
+        plan=RunPlan(
+            model_card=None,
+            model_inputs=(),
+            input_sources=("gfs",),
+            variables=(),
+            area=None,
+            lead_hours=(),
+            valid_from=_VALID,
+            valid_to=_VALID,
+        ),
+        started_at=_DATA_TO,
+        finished_at=_ISSUED,
+        code_version="0.1.0",
+        code_digest=_HEX_A,
+        weights_sha256=None,
+        weights_licence=None,
+        fitted=False,
+        label_version=None,
+        folds=(Fold(scored=tuple(clusters), fitted_on=(), labels_until=None),),
+        inputs=(
+            InputUse(
+                source="gfs",
+                data_from=_DATA_FROM,
+                data_to=_DATA_TO,
+                latest_offset_hours=-6.0,
+                digest=_HEX_B,
+            ),
+        ),
+        seed=7,
+        device="cpu",
+        synthetic=False,
+        cost=None,
+    )
+    preds = make_predictions(
+        {
+            "unit_id": unit_ids + unit_ids,
+            "cluster_id": cluster_ids + cluster_ids,
+            "arm": ["cand"] * len(unit_ids) + ["base"] * len(unit_ids),
+            "valid_at": [_VALID] * (2 * len(unit_ids)),
+            "prediction": cand_preds + base_preds,
+        },
+        units="pct",
+        synthetic=False,
+        run_id="run_hc",
+    )
+    truth = make_truth(
+        {"unit_id": unit_ids, "cluster_id": cluster_ids, "truth": truth_vals},
+        units="pct",
+        synthetic=False,
+        label_version="lbl_v1",
+    )
+    _write_json(ws_dir / "c_dir.json", c_dir.model_dump(mode="json"))
+    _write_json(ws_dir / "c_eq.json", c_eq.model_dump(mode="json"))
+    _write_json(ws_dir / "record.json", record.model_dump(mode="json"))
+    write_predictions(preds, ws_dir / "predictions.parquet")
+    write_truth(truth, ws_dir / "truth.parquet")
+    write_enrolment(enrolment, ws_dir / "enrolment.parquet")
+    return c_dir, c_eq
+
+
+def test_cli_hindcast_two_contracts_blind_then_truth_bundle_replay(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R1, R5, R7, R12: v39 hindcast blind looks before truth, then verdicts and L2 replay."""
+    from honua_fire.ledger import read_ledger
+
+    ws = tmp_path / "ws_hc"
+    pol = write_example_policy(tmp_path / "policy.json")
+    c_dir, c_eq = _build_hindcast_pair(ws)
+    base = ["--workspace", str(ws), "--policy", str(pol)]
+
+    for fname in ("c_dir.json", "c_eq.json"):
+        code, _out, err = _run_cli(capsys, [*base, "declare", fname])
+        assert code == 0 and err == ""
+
+    for fname, contract in (("c_dir.json", c_dir), ("c_eq.json", c_eq)):
+        code, out, err = _run_cli(
+            capsys,
+            [*base, "evaluate", fname, "record.json", "predictions.parquet",
+             "--enrolment", "enrolment.parquet"],
+        )
+        assert code == 0 and err == ""
+        body = json.loads(out)
+        assert body["contract_digest"] == contract.digest()
+        assert body["claim"] is None
+        assert body["in_ledger"] is True
+        assert all(chk["status"] != "FAIL" for chk in body["checks"])
+
+    entries_after_blind = read_ledger(ws / LEDGER_NAME)
+    blind_looks = [e for e in entries_after_blind if e.kind == "look"]
+    assert len(blind_looks) == 2
+    assert all(e.payload["truth_digest"] is None for e in blind_looks)
+    assert [e for e in entries_after_blind if e.kind == "result"] == []
+
+    for fname, expected_verdict in (
+        ("c_dir.json", "SUPERIOR"),
+        ("c_eq.json", "PRACTICALLY_EQUIVALENT"),
+    ):
+        code, out, err = _run_cli(
+            capsys,
+            [*base, "evaluate", fname, "record.json", "predictions.parquet",
+             "--enrolment", "enrolment.parquet", "--truth", "truth.parquet"],
+        )
+        assert code == 0 and err == ""
+        claim = json.loads(out)["claim"]
+        assert claim["verdict"] == expected_verdict
+        assert "CONFIRMATORY" in claim["stamps"]
+        assert "EXPLORATORY" not in claim["stamps"]
+        assert not any("seen before" in reason for reason in claim["reasons"])
+
+    full_ledger_bytes = (ws / LEDGER_NAME).read_bytes()
+    for fname, bname in (("c_dir.json", "c_dir.firebundle"), ("c_eq.json", "c_eq.firebundle")):
+        code, _out, err = _run_cli(
+            capsys,
+            [*base, "bundle", fname, "record.json", "predictions.parquet",
+             "--enrolment", "enrolment.parquet", "--truth", "truth.parquet", "--out", bname],
+        )
+        assert code == 0 and err == ""
+        with zipfile.ZipFile(ws / bname, "r") as zf:
+            assert zf.read("ledger_excerpt.jsonl") == full_ledger_bytes
+        code, out, err = _run_cli(capsys, [*base, "replay", bname])
+        assert code == 0 and err == ""
+        rep = json.loads(out)
+        assert rep["receipt"]["level"] == "L2_RECOMPUTED"
+        assert rep["in_ledger"] is True
+
+
+def test_cli_hindcast_blind_evaluate_exits_3_on_failed_check(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R12: hindcast evaluate with no truth records the look and exits 3 on a FAIL check."""
+    from honua_fire.ledger import read_ledger
+
+    ws = tmp_path / "ws_hc_fail"
+    pol = tmp_path / "policy_fail.json"
+    fail_policy = example_policy().model_copy(update={"licences_allowed": ()})
+    _write_json(pol, fail_policy.model_dump(mode="json"))
+    c_dir, _ = _build_hindcast_pair(ws)
+    base = ["--workspace", str(ws), "--policy", str(pol)]
+
+    code, _out, err = _run_cli(capsys, [*base, "declare", "c_dir.json"])
+    assert code == 0 and err == ""
+    code, out, err = _run_cli(
+        capsys,
+        [*base, "evaluate", "c_dir.json", "record.json", "predictions.parquet",
+         "--enrolment", "enrolment.parquet"],
+    )
+    assert code == 3 and err == ""
+    body = json.loads(out)
+    assert body["contract_digest"] == c_dir.digest()
+    assert body["claim"] is None
+    assert body["in_ledger"] is True
+    assert any(chk["check"] == "fit.licence" and chk["status"] == "FAIL" for chk in body["checks"])
+    entries = read_ledger(ws / LEDGER_NAME)
+    assert [e.kind for e in entries] == ["declare", "look"]
+    assert entries[1].payload["truth_digest"] is None

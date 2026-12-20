@@ -650,13 +650,10 @@ def test_check_numbers_step1_dates_and_timestamps() -> None:
 
 def test_check_numbers_step2_tokens_and_normalization() -> None:
     """R13: check_numbers ignores word-embedded numbers and versions and normalizes matches."""
-    ignored = "model v2, fire10, SHA-256, semver 1.2.3."
+    ignored = "Released under Apache-2.0, model v2, fire10, SHA-256, semver 1.2.3."
     assert check_numbers(ignored, ()) == ()
-    # Decimal numbers after letter+hyphen (Apache-2.0, RMSE-0.777) and digit+hyphen (cc0-1.0) match
-    assert check_numbers("License Apache-2.0 and cc0-1.0", ()) == (
-        Finding(line=1, text="2.0"),
-        Finding(line=1, text="1.0"),
-    )
+    # Digit before hyphen (cc0-1.0) is not [A-Za-z]- so 1.0 matches the exact pattern
+    assert check_numbers("License cc0-1.0", ()) == (Finding(line=1, text="1.0"),)
 
     text = (
         "Count 39 fires, gain 2.5x, share 42 %, drop \u22120.75, "
@@ -1236,3 +1233,18 @@ def test_check_numbers_v38_emphasis_units_hyphen_decimal_and_underscores() -> No
     assert check_numbers(clean, ()) == ()
     claim = _make_sample_claim(effect=1000.0)
     assert check_numbers("Total 1_000 fires.", [claim]) == ()
+
+
+def test_check_numbers_v39_licence_names_clean_and_other_hyphen_decimals_flagged() -> None:
+    """R13: all 12 licence prefixes ignore decimals; non-licence hyphen-decimals stay findings."""
+    licences = (
+        "Apache-2.0 CC-BY-4.0 CC-BY-SA-4.0 CC-BY-NC-4.0 cc-by-nc-nd-4.0 "
+        "GPL-3.0 LGPL-3.0 AGPL-3.0 MPL-2.0 EPL-2.0 CeCILL-2.1 BSD-3.0"
+    )
+    assert check_numbers(licences, ()) == ()
+    flagged = "RMSE-0.777 fooapache-2.0 nearby-1.0"
+    assert check_numbers(flagged, ()) == (
+        Finding(line=1, text="0.777"),
+        Finding(line=1, text="2.0"),
+        Finding(line=1, text="1.0"),
+    )
