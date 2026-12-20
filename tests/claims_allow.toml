@@ -41,3 +41,9 @@ why = "A missing attempts log explicitly means zero recorded attempts per API.md
 file = "src/honua_fire/candidates.py"
 line_contains = "except FileNotFoundError:"
 why = "A missing candidates file explicitly means zero recorded candidate sets per API.md v29, not an invented value."
+
+[[word]]
+file = "src/honua_fire/data/source_cards/nifc_wfigs.yaml"
+line_contains = "Currently only certified perimeters"
+backed_by = "tests/test_cards.py::test_packaged_source_cards_and_cli_sources_include_content_citations"
+checked = "Verbatim publisher quote inside standard file nifc_wfigs.yaml; checked against scope.toml SHA-256 and loaded in sources output."

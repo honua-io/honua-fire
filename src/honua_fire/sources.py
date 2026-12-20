@@ -28,7 +28,10 @@ __all__ = [
     "check_inputs_present",
 ]
 
-_SOURCE_CITATION_FIELDS = frozenset({"licence", "delay_hours"})
+_SOURCE_CITATION_FIELDS = frozenset({
+    "licence", "delay_hours", "coverage", "grid",
+    "cadence", "variables", "members", "attributes",
+})
 
 
 class _StrictModel(BaseModel):
