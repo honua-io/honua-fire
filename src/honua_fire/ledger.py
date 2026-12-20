@@ -466,13 +466,30 @@ def _declared_before(
 
 
 def _family_look(
-    declared: dict[str, tuple[int, Contract]], c: Contract, want: str, ecd: str, idx: int
+    earlier: Sequence[Entry],
+    declared: dict[str, tuple[int, Contract]],
+    c: Contract,
+    want: str,
+    ecd: str,
+    idx: int,
+    pred_digest: str,
 ) -> bool:
     study = c.study_id
     if ecd == want or declared[ecd][1].study_id != study or declared[want][0] >= idx:
         return False
-    n = sum(1 for d_i, d_c in declared.values() if d_c.study_id == study and d_i < idx)
-    return n <= c.inference.family_size
+    fam = [
+        d_c.inference.family_size
+        for d_i, d_c in declared.values()
+        if d_c.study_id == study and d_i < idx
+    ]
+    if len(fam) > c.inference.family_size or any(size != c.inference.family_size for size in fam):
+        return False
+    blind = {
+        x.payload["predictions_digest"]
+        for x in earlier[:idx]
+        if x.kind == "look" and x.contract_digest == want and x.payload["truth_digest"] is None
+    }
+    return blind == {pred_digest}
 
 
 def _seen_before_look(
@@ -492,7 +509,9 @@ def _seen_before_look(
             if ecd is None or ecd not in declared:
                 raise LedgerError(f"contract {ecd} is not declared in ledger")
             same = ecd == want and p == mp
-            family = _family_look(declared, contract, want, ecd, idx)
+            family = _family_look(
+                earlier, declared, contract, want, ecd, idx, mp["predictions_digest"]
+            )
             if declared[ecd][1].cluster.namespace == ns and not same and not family:
                 seen.update(p["clusters"])
         elif has_truth and e.kind == "look" and p["truth_digest"] is None:
