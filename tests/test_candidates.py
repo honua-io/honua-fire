@@ -972,3 +972,24 @@ def test_cli_studies_and_propose_with_studies_index(
         ("cli", "propose", "refused"),
     ]
     assert attempts[3].findings == 1
+
+
+def test_append_candidates_mode_and_propose_refuses_symlink(tmp_path: Path) -> None:
+    """R1: candidates.jsonl is created 0o600 and propose refuses a symlinked candidates.jsonl."""
+    ws_dir = tmp_path / "ws_mode"
+    ws_dir.mkdir()
+    ws = open_workspace(ws_dir)
+    append_candidates(ws, _three_valid(), ())
+    assert ((ws.root / CANDIDATES_NAME).stat().st_mode & 0o777) == 0o600
+
+    ws_link_dir = tmp_path / "ws_link"
+    ws_link_dir.mkdir()
+    ws_link = open_workspace(ws_link_dir)
+    outside = tmp_path / "outside_cand.jsonl"
+    outside.write_text("", encoding="utf-8")
+    (ws_link.root / CANDIDATES_NAME).symlink_to(outside)
+    valid_file = ws_link_dir / "valid.json"
+    valid_file.write_text(canonical_json(_three_valid().model_dump(mode="json")), encoding="utf-8")
+    with pytest.raises(OSError):
+        propose(ws_link, "valid.json", REG, load_source_cards().keys())
+    assert outside.read_text(encoding="utf-8") == ""

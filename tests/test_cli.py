@@ -1171,3 +1171,30 @@ def test_cli_bundle_out_help_text() -> None:
     bundle_parser = sub_action.choices["bundle"]
     out_action = next(a for a in bundle_parser._actions if "--out" in a.option_strings)
     assert out_action.help == "FILE ending in .firebundle"
+
+
+def test_open_session_refuses_register_dir_and_studies_file_inside_workspace(
+    tmp_path: Path,
+) -> None:
+    """R11: open_session raises PolicyError for register_dir or studies_file inside workspace."""
+    from honua_fire.policy import PolicyError
+
+    ws = tmp_path / "ws_pol_paths"
+    ws.mkdir()
+    reg_in = ws / "register"
+    reg_in.mkdir()
+    studies_in = ws / "studies.json"
+    studies_in.write_text("{}", encoding="utf-8")
+
+    for label, field_val in (
+        ("reg_root", {"register_dir": str(ws.resolve())}),
+        ("reg_in", {"register_dir": str(reg_in.resolve())}),
+        ("studies_in", {"studies_file": str(studies_in.resolve())}),
+    ):
+        pol_file = tmp_path / f"{label}.json"
+        _write_json(
+            pol_file,
+            {"licences_allowed": [], "network_hosts": [], "spend_cap_usd": 0.0, **field_val},
+        )
+        with pytest.raises(PolicyError):
+            open_session(str(ws), str(pol_file))

@@ -423,3 +423,26 @@ def test_mcp_records_ok_and_refused_and_has_no_telemetry_tool(
     res = _call_mcp(server2, "declare", {"contract": "contract.json"})
     assert not res.is_error
     assert isinstance(Attempt.model_validate_json(attempts[0].model_dump_json()), Attempt)
+
+
+def test_append_attempt_mode_and_refuses_symlink(tmp_path: Path) -> None:
+    """R12: append_attempt opens with mode 0o600 and refuses a symlinked attempts.jsonl."""
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    ws = open_workspace(ws_dir)
+    att = attempt_of(
+        at=_T0, surface="cli", step="declare", seconds=0.1, outcome=Outcome(step="declare"),
+        refusal=None,
+    )
+    append_attempt(ws, att)
+    assert ((ws.root / ATTEMPTS_NAME).stat().st_mode & 0o777) == 0o600
+
+    ws_link_dir = tmp_path / "ws_link"
+    ws_link_dir.mkdir()
+    ws_link = open_workspace(ws_link_dir)
+    outside = tmp_path / "outside.jsonl"
+    outside.write_text("", encoding="utf-8")
+    (ws_link.root / ATTEMPTS_NAME).symlink_to(outside)
+    with pytest.raises(OSError):
+        append_attempt(ws_link, att)
+    assert outside.read_text(encoding="utf-8") == ""

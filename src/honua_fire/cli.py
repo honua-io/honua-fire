@@ -23,7 +23,7 @@ from honua_fire.claims import CheckStatus
 from honua_fire.contract import canonical_json, sha256_hex
 from honua_fire.demo import write_demo
 from honua_fire.ledger import read_ledger
-from honua_fire.policy import Policy, default_policy, load_policy
+from honua_fire.policy import Policy, PolicyError, default_policy, load_policy
 from honua_fire.report import Finding
 from honua_fire.sources import load_source_cards
 from honua_fire.telemetry import (
@@ -163,6 +163,10 @@ def open_session(workspace: str, policy: str | None) -> steps.Session:
         raise ValueError("workspace path must not be empty")
     ws = open_workspace(Path(workspace))
     loaded_policy = _load_session_policy(policy, ws)
+    for field_name in ("register_dir", "studies_file"):
+        value = getattr(loaded_policy, field_name)
+        if value is not None and _policy_inside_workspace(Path(value), ws):
+            raise PolicyError(f"{field_name} must lie outside workspace: {value!r}")
     return steps.Session(workspace=ws, policy=loaded_policy)
 
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections import Counter
 from collections.abc import Collection, Sequence
@@ -162,7 +163,9 @@ def append_candidates(workspace: Workspace, cs: CandidateSet, findings: Sequence
             and isinstance(findings, Sequence) and _seq_of(findings, _CF)):
         raise ValueError("invalid arguments to append_candidates")
     fs = [f.model_dump(mode="json") for f in findings]
-    with (workspace.root / CANDIDATES_NAME).open("a", encoding="utf-8") as fh:
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW
+    fd = os.open(workspace.root / CANDIDATES_NAME, flags, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as fh:
         fh.write(canonical_json({"set": cs.model_dump(mode="json"), "findings": fs}) + "\n")
 def read_candidates(workspace: Workspace) -> tuple[dict[str, Any], ...]:
     if not isinstance(workspace, Workspace):

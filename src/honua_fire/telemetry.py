@@ -1,4 +1,5 @@
 """Append-only attempts log for operator inspection (rule R12)."""
+import os
 from collections import Counter
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -66,7 +67,9 @@ def attempt_of(*, at: datetime, surface: str, step: str, seconds: float,
 def append_attempt(workspace: Workspace, attempt: Attempt) -> None:
     if not isinstance(workspace, Workspace) or not isinstance(attempt, Attempt):
         raise ValueError("expected a Workspace and an Attempt")
-    with (workspace.root / ATTEMPTS_NAME).open("a", encoding="utf-8") as fh:
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW
+    fd = os.open(workspace.root / ATTEMPTS_NAME, flags, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as fh:
         fh.write(canonical_json(attempt.model_dump(mode="json")) + "\n")
 def read_attempts(workspace: Workspace) -> tuple[Attempt, ...]:
     if not isinstance(workspace, Workspace):

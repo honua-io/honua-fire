@@ -2035,3 +2035,47 @@ def test_stage5e_normal_decides_while_left_skewed_same_files_is_invalid(tmp_path
     report(session, "skew.firebundle", "skew_report.md")
     chk_rep = check_report(session, "skew_report.md", ["skew.firebundle"])
     assert chk_rep.findings == ()
+    assert chk_rep.bundle_levels == {"skew.firebundle": "L2_RECOMPUTED"}
+
+
+def test_steps_enforce_spend_cap_and_protected_outputs(tmp_path: Path) -> None:
+    """R11, R12: check_run/evaluate enforce spend cap; canary/report refuse protected logs."""
+    from honua_fire.policy import PolicyError
+    from honua_fire.run import Cost, load_run_record
+    from honua_fire.workspace import LEDGER_NAME
+
+    ws = tmp_path / "ws_limits"
+    _build_study_files(ws, fitted=False)
+    rec = load_run_record(ws / "record.json")
+    costly = rec.model_copy(update={"cost": Cost(estimate_usd=10.0, cap_usd=10.0)})
+    _write_json(ws / "record.json", costly.model_dump(mode="json"))
+    sess = Session(workspace=open_workspace(ws), policy=example_policy())
+    declare(sess, "contract.json", at=_AT_DECLARE)
+    before = (ws / LEDGER_NAME).read_bytes()
+
+    with pytest.raises(PolicyError):
+        check_run(
+            sess, "contract.json", "record.json", "preds.parquet", enrolment="enrolment.parquet"
+        )
+    with pytest.raises(PolicyError):
+        evaluate(
+            sess,
+            "contract.json",
+            "record.json",
+            "preds.parquet",
+            enrolment="enrolment.parquet",
+            truth="truth.parquet",
+            at=_AT_EVAL,
+        )
+    assert (ws / LEDGER_NAME).read_bytes() == before
+
+    for name in (LEDGER_NAME, "attempts.jsonl", "candidates.jsonl"):
+        target = ws / name
+        if not target.exists():
+            target.write_text("keep\n", encoding="utf-8")
+        with pytest.raises(StepError, match="ledger, attempts, or candidates"):
+            canary(sess, "record.json", "truth.parquet", name)
+        link = ws / f"alias_{name}.md"
+        link.symlink_to(target)
+        with pytest.raises(StepError, match="ledger, attempts, or candidates"):
+            report(sess, "missing.firebundle", link.name)
