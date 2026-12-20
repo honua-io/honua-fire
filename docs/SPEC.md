@@ -83,8 +83,8 @@ A changed contract is a new contract with `supersedes` set.
 ### R7 Every look recorded
 - **Requirement.** One append-only ledger file per workspace. Each line holds the hash of the line before it. Appends are locked. `evaluate` writes its `look` line before computing. A look names everything it was taken on: predictions, truth, run record, reruns and the licence list. A result names its look. A second try on other evidence stays in the ledger beside the first, and its claim is exploratory. The head hash is copied into every bundle. Clusters examined before this tool existed are entered with a `prior` line.
 - **Prevents.** Running a test many times and reporting the best one. In the earlier code, recording a look was optional.
-- **Tested by.** Removing, editing or reordering a line is detected. Two writers at once lose nothing. The same cluster under a second contract is recognised.
-- **Cannot catch.** Looks taken outside the tool and not declared. A ledger file deleted whole, unless a bundle already carries its head hash. **(v19)** A ledger written afresh after the fact, unless an anchor statement of it was given to an outside timestamp service before: the tool writes the statement and checks a ledger against it, and the timestamp itself is checked with the service's own tool.
+- **Tested by.** Editing or reordering a line, or removing any line but the last ones, is detected. Two writers at once lose nothing. The same cluster under a second contract is recognised.
+- **Cannot catch.** Looks taken outside the tool and not declared. A ledger file deleted whole, or with its last lines cut off, unless a bundle already carries its head hash. **(v19)** A ledger written afresh after the fact, unless an anchor statement of it was given to an outside timestamp service before: the tool writes the statement and checks a ledger against it, and the timestamp itself is checked with the service's own tool.
 
 ### R8 Evidence can be recomputed
 - **Requirement.** One bundle format. `verify` checks every member against the manifest. `replay` recomputes cluster values, interval and verdict from the predictions and truth in the bundle, using the installed package, and compares them with the stored results. Tolerances are package constants. Every receipt states the level reached (section 9) and that a bundle shows consistency, not who made it.
@@ -218,7 +218,7 @@ Metric definitions: `rmse` is the square root of the mean squared error; `mae` t
 
 Verdict, stamps, arms, metric and units, effect, interval, bar, the assumed shape of the cluster differences, number of clusters with wins and losses, worst cluster, the lowest and highest effect with one cluster left out, the sign-flip p-value,
 undefined clusters, checks with reasons, evidence level, contract digest, run id, generated wording, and a list of what the result does not show.
-A claim whose verdict comes from rows 1 to 3 of section 5 carries no effect, no interval and no win counts: a refused evaluation has no result to quote.
+A claim whose verdict comes from rows 1 to 3 of section 5 carries no effect, no interval and no win counts: a refused evaluation has no result to quote. The bundle's `results.json` still holds the recomputed cluster values, so that a reader can check the refusal; they are not a result.
 
 ## 9. Evidence levels
 
@@ -238,7 +238,7 @@ A claim whose verdict comes from rows 1 to 3 of section 5 carries no effect, no 
 
 1. It cannot see looks taken outside it unless they are declared. `CONFIRMATORY` means confirmed by the ledger, nothing more. Every cluster this project has already examined is declared as a `prior` line, so results on those fires and episodes stay `EXPLORATORY`. A confirmatory test needs clusters nobody has scored yet.
 2. A bundle shows that a verdict follows from its data. It does not show who made the data or which model produced it.
-3. With strongly skewed cluster differences and few clusters, no interval on the mean holds its stated error rate. In simulation, a method that held 2.5% on normal data said "better" 10% to 18% of the time when rare large losses were possible. A claim covers the kinds of cluster that were tested. Every claim prints the number of clusters and the worst one. The contract's declared shape decides whether the design check passes: an owner who declares rare large losses gets no verdict at any number of clusters tested so far, and an owner who declares a normal shape gets one. The tool cannot tell from one study which of them is right, and it does not model dependence between clusters, such as fires under one weather system.
+3. With strongly skewed cluster differences and few clusters, no interval on the mean holds its stated error rate. In simulation, a method that held 2.5% on normal data said "better" 10% to 18% of the time when rare large losses were possible. A claim covers the kinds of cluster that were tested. Every claim prints the number of clusters and the worst one. The contract's declared shape decides whether the design check passes: an owner who declares rare large losses gets no verdict below about 450 clusters, and an owner who declares a normal shape gets one. The tool cannot tell from one study which of them is right, and it does not model dependence between clusters, such as fires under one weather system.
 4. Cluster and unit identifiers are only as stable as their source.
 5. Model cards repeat the publisher's documentation.
 6. Truth data is checked for finite values and declared units, not for sensor faults.

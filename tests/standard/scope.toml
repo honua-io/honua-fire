@@ -2,14 +2,14 @@
 # A new version arrives with each stage block.
 stage = 5
 package_root = "src/honua_fire"
-total_ceiling = 8565
+total_ceiling = 8761
 
 # Line ceilings. A key ending in "/" is a folder and its ceiling is the folder total.
 # The ceilings together stay at or under total_ceiling.
 [ceilings]
 "__init__.py" = 10
-"contract.py" = 467
-"predictions.py" = 400
+"contract.py" = 480
+"predictions.py" = 415
 "run.py" = 350
 "modelcards.py" = 212
 "sources.py" = 190
@@ -18,24 +18,24 @@ total_ceiling = 8565
 "leakage.py" = 415
 "stats.py" = 378
 "claims.py" = 390
-"ledger.py" = 540
-"bundle.py" = 865
+"ledger.py" = 560
+"bundle.py" = 875
 "physics/" = 270
-"policy.py" = 225
-"netguard.py" = 378
+"policy.py" = 230
+"netguard.py" = 395
 "workspace.py" = 65
-"cli.py" = 378
+"cli.py" = 400
 "audit.py" = 260
-"mcp.py" = 292
+"mcp.py" = 296
 "demo.py" = 200
 "scenarios.py" = 200
-"report.py" = 320
-"steps.py" = 472
-"priorwork.py" = 160
-"telemetry.py" = 97
-"candidates.py" = 215
+"report.py" = 340
+"steps.py" = 500
+"priorwork.py" = 172
+"telemetry.py" = 112
+"candidates.py" = 220
 "rocrate.py" = 130
-"enrolment.py" = 220
+"enrolment.py" = 230
 "design.py" = 86
 
 # Modules that may exist at this stage. A Python file under package_root outside these fails.
@@ -50,6 +50,7 @@ modules = [
 [api]
 "__init__.py" = ["__version__"]
 "contract.py" = [
+  "MAX_ALPHA",
   "SCHEMA_VERSION", "DEFAULT_ALPHA", "EXEMPTABLE_CHECKS",
   "Metric", "Rule", "TimingMode", "SplitKind", "Status", "Shape",
   "Entity", "Arms", "MetricSpec", "Decision", "Inference", "Timing", "Split", "Exemption",
@@ -62,6 +63,7 @@ modules = [
   "register_digest", "check_prior_work", "prior_sentences", "entry_type",
 ]
 "predictions.py" = [
+  "MAX_ROWS",
   "PREDICTIONS_SCHEMA", "TRUTH_SCHEMA", "FormatError", "PredictionSet", "TruthSet", "Aligned",
   "make_predictions", "make_truth", "write_predictions", "read_predictions", "write_truth",
   "read_truth", "align",

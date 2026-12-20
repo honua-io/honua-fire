@@ -1,6 +1,6 @@
 # honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b, 4c, 5a, 5c, 5d, 5e, 5b, 5g, 5h, 6, 6b, 6c, 6d, 6e and 6f
 
-Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build. Version 37; the sections "Changes in version N" at the end are part of it and win over earlier text.
+Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build. Version 38; the sections "Changes in version N" at the end are part of it and win over earlier text.
 Through version 24, text marked **(v24)** is new since version 23, **(v23)** since version 22, **(v22)** since version 21, **(v21)** since version 20, **(v20)** since version 19, **(v19)** since version 18, **(v18)** or **(v17)** since version 16; **(v16)** to **(v2)** mark what those versions brought. The last sections list every change.
 
 It lists every public name of the modules built so far. Each module sets `__all__` to exactly the names listed for it.
@@ -2268,3 +2268,92 @@ that cover the same periods as scored ones; declaring a study's contracts togeth
 Stage Q7. A ninth source card, `gem15.yaml`: Google's GEM-15 elevation models, version 1.1, kind `static`, licence
 `cc-by-4.0`, no `delay_hours`. No code changes: the card loads under the rules of version 34. Tests and texts that count
 eight packaged source cards count nine.
+
+## Changes in version 38
+
+Stage Q8: fixes from an outside audit of the whole package. Where this section disagrees with earlier text, this section holds.
+Every item needs a test that fails without it. `total_ceiling` is 8761.
+
+### ledger.py: the same-study exception needs the predictions fixed first
+
+Version 35 let a second contract of a study be tuned after the first one's truth look and still count as unseen. A truth look at
+line `i` by another contract of the same study is now left out of `clusters_seen_before` only when ALL of these hold:
+1. this contract's declare line stands before `i` (as before);
+2. every contract of the study declared before `i`, this one included, has the same `inference.family_size`, and their number is
+   at most it;
+3. before `i` this contract has at least one look with no truth, all its looks before `i` with no truth carry one and the same
+   `predictions_digest`, and that digest is the one of the look being judged.
+Otherwise the look counts, as it did before version 35. Nothing else in `exposure` changes. A bundle whose ledger has no look
+without truth therefore recomputes the exposure it was written with.
+
+### contract.py
+
+- `MAX_ALPHA = 0.10`. `Inference` refuses `alpha` above it: `alpha (<alpha>) is above the largest allowed (0.1)`.
+- A prior-work `part` or `note` holding a character for which `str.isprintable()` is false is refused.
+
+### predictions.py and enrolment.py: a row limit
+
+`MAX_ROWS = 5_000_000` in predictions.py. `read_predictions`, `read_truth` and the enrolment reader read the row count from the
+Parquet footer, before any column, and raise the module's usual error for a file with more. Replay of a bundle goes through the
+same readers. Tests patch the constant down; they write no large file.
+
+### bundle.py, ledger.py, contract.py: nesting
+
+A `RecursionError` from parsing JSON is handled wherever the same call's `JSONDecodeError` or `ValueError` is. No traceback
+reaches the command line from a bundle, ledger or contract of a hundred thousand opening brackets.
+
+### policy.py, steps.py: limits that were stated and not applied
+
+- `check-run` and `evaluate` (steps.py, so both surfaces) call `check_spend(record.cost, policy)`. The refusal comes before any
+  ledger line is written.
+- Opening a session refuses with `PolicyError` a `register_dir` or `studies_file` that resolves to the workspace root or inside it.
+- `canary` and `report` refuse an output place that is the ledger, attempts or candidates file in steps.py, so that the MCP
+  tools refuse it as the command line does.
+- The `check-report` answer gains `bundle_levels`: each bundle given, with the receipt level reached.
+
+### telemetry.py and candidates.py: appends stay in the workspace
+
+Both logs are opened with `os.open` and `O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW`, mode `0o600`. Failure to write an attempt is
+treated as today; `propose` on a linked candidates file is refused.
+
+### priorwork.py
+
+An entry whose last segment is `index` or `log` is `P-ENTRY`.
+
+### netguard.py
+
+`check_address` refuses every IPv6 address outside `2000::/3`, and inside it `2001::/23`, `2001:db8::/32`, `2002::/16` and
+`3fff::/20`; IPv4 `192.88.99.0/24` is refused. An IPv4-mapped address is judged as its IPv4 address, as before.
+
+### cli.py
+
+`anchor OUT` and `questions OUT` create the file and refuse one that exists, with one exception: `anchor` replaces a file that parses
+as an anchor statement.
+
+### report.py: numbers the check missed
+
+These are findings when no claim backs them: a number inside Markdown emphasis (`_0.4242_`, `__99.9__`, `*0.5*`); a number followed
+directly by letters when it has a decimal point or the letters begin with `percent`, `point` or `pct` (`77percent`, `0.777points`);
+a number with a decimal point after a letter and a hyphen (`RMSE-0.777`); digits grouped by underscores standing alone (`1_000`).
+These stay free of findings: `run_12`, `sun_vs_blind_2`, `gem15`, `v1.1`, `10-h`, `f042`, dates, and everything the check passes
+today in the repository's own generated reports.
+
+### tools/telemetry_page.py
+
+- Every cell that comes from a file is escaped, whatever its type. Output for a well-formed workspace is unchanged, byte for byte.
+- A line that is not an object with the expected keys and types is skipped; the page states `N unreadable line(s) skipped` for that
+  workspace. No input file ends the `--watch` loop.
+
+### Documents
+
+- AGENTS.md names the modules that exist: `honua_fire.netguard`, and the licence list where it is now.
+- studies/dfmc_forecast README: the producer caps dewpoint at the air temperature. No change to `produce.py`.
+- docs/SPEC.md as given with this version (the ledger's last lines, skewed shapes, `results.json` of a refused evaluation).
+
+### Tests that could not fail
+
+1. `decide`: defined clusters below `min_clusters`, defined plus undefined at or above it, undefined within the allowance: refused,
+   with the floor as the only reason.
+2. `check_design`: a declared shape whose simulated rate lies between the limit and one and a half times it (`left_skewed`, 200
+   clusters) is `FAIL`.
+3. bundle.py: the per-member cap, the cap on the sum, and "more bytes than stated" each asserted by their own message.
