@@ -2,7 +2,7 @@
 # A new version arrives with each stage block.
 stage = 5
 package_root = "src/honua_fire"
-total_ceiling = 8510
+total_ceiling = 8560
 
 # Line ceilings. A key ending in "/" is a folder and its ceiling is the folder total.
 # The ceilings together stay at or under total_ceiling.
@@ -15,18 +15,18 @@ total_ceiling = 8510
 "sources.py" = 190
 "fit.py" = 240
 "asof.py" = 140
-"leakage.py" = 400
+"leakage.py" = 415
 "stats.py" = 378
 "claims.py" = 390
-"ledger.py" = 520
+"ledger.py" = 540
 "bundle.py" = 865
 "physics/" = 270
 "policy.py" = 225
 "netguard.py" = 378
 "workspace.py" = 65
-"cli.py" = 365
+"cli.py" = 378
 "audit.py" = 260
-"mcp.py" = 285
+"mcp.py" = 292
 "demo.py" = 200
 "scenarios.py" = 200
 "report.py" = 320

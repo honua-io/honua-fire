@@ -1,6 +1,6 @@
 # honua-fire interface, stages 2, 3a, 3b, 3c, 4a, 4b, 4c, 5a, 5c, 5d, 5e, 5b, 5g, 5h, 6, 6b, 6c, 6d, 6e and 6f
 
-Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build. Version 34; the sections "Changes in version N" at the end are part of it and win over earlier text.
+Standard file, owned by the outside checker. Commit unchanged. `docs/SPEC.md` says why; this file says what to build. Version 35; the sections "Changes in version N" at the end are part of it and win over earlier text.
 Through version 24, text marked **(v24)** is new since version 23, **(v23)** since version 22, **(v22)** since version 21, **(v21)** since version 20, **(v20)** since version 19, **(v19)** since version 18, **(v18)** or **(v17)** since version 16; **(v16)** to **(v2)** mark what those versions brought. The last sections list every change.
 
 It lists every public name of the modules built so far. Each module sets `__all__` to exactly the names listed for it.
@@ -2219,3 +2219,46 @@ content topics, which are not fields of the card: `coverage`, `grid`, `cadence`,
 `sources.py` changes, and no check of the package reads these citations: they inform the agent through `sources`. The eight
 cards carry such citations, each a sentence or table rows found on the publisher's page on the day read. This replaces
 "a citation names a field other than `licence` and `delay_hours`" in the earlier section. No ceiling changes.
+
+## Changes in version 35
+
+Stage Q6. The first study an agent ran end to end through the tool met four places where it had to work around the tool or
+guess. This version removes them. The owner raised the total ceiling to 8560: `ledger.py` 540 (was 520), `leakage.py` 415
+(was 400), `cli.py` 378 (was 365), `mcp.py` 292 (was 285). No schema, verdict, digest or exit code changes.
+
+### ledger.py: contracts of one study declared together are one look
+
+In `exposure`, rule 2 of `clusters_seen_before` gains an exception. A `look` line with a truth digest is not an earlier line
+for this purpose when all of these hold:
+
+1. its contract is declared in the ledger and has the same `study_id` as `contract`, and is not `contract`;
+2. the `declare` line of `contract` stands before that look line;
+3. the number of distinct contracts with that `study_id` whose `declare` lines stand before that look line is at most
+   `contract.inference.family_size`.
+
+So a family of contracts declared before the first look does not mark its own later members as seen; a contract declared
+after a look of its study, or a study with more contracts than the declared family size, is still marked. Rules 1 and 3 and
+`declared_before_look` are unchanged.
+
+### leakage.py: the split check says when fit and scored data share labels under another name
+
+The *label* of a cluster id is the text after its first `:`. In `check_clusters_disjoint`, when nothing fails and some fold
+has a cluster in `scored` and a cluster in `fitted_on` that have different namespaces and the same label, the `PASS` carries
+this reason, with N the number of distinct shared labels over all folds and the labels sorted, at most five listed:
+
+`Fitted and scored clusters share N label(s) under different namespaces: <labels joined by ", ">. The fit and the scored data cover the same periods or groups; the check does not show they are independent.`
+
+With no shared label the `PASS` has no reason, as before. A `FAIL` is unchanged. The report prints a check's reason when it
+has one, so the sentence reaches the reader with no further change.
+
+### cli.py and mcp.py
+
+- `sources`: each card in the answer gains the key `allowed`, after the card's own keys: `true` when the card's `licence`
+  is in the active policy's `licences_allowed`, else `false`. Nothing else in the answer changes.
+- `bundle`: the help text of `--out` is `FILE ending in .firebundle`. The refusal is unchanged.
+
+### skills/honua-fire-study/SKILL.md
+
+Four additions under "Rules you keep yourself" and the steps: what building the enrolment may read; how to name fit clusters
+that cover the same periods as scored ones; declaring a study's contracts together; choosing the `equivalence` rule when
+"no difference that matters" is a likely and useful answer.
