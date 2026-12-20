@@ -465,23 +465,35 @@ def _declared_before(
     return True
 
 
+def _family_look(
+    declared: dict[str, tuple[int, Contract]], c: Contract, want: str, ecd: str, idx: int
+) -> bool:
+    study = c.study_id
+    if ecd == want or declared[ecd][1].study_id != study or declared[want][0] >= idx:
+        return False
+    n = sum(1 for d_i, d_c in declared.values() if d_c.study_id == study and d_i < idx)
+    return n <= c.inference.family_size
+
+
 def _seen_before_look(
     earlier: Sequence[Entry],
     declared: dict[str, tuple[int, Contract]],
-    want: str,
-    ns: str,
+    contract: Contract,
     mp: dict[str, Any],
 ) -> set[str]:
+    want, ns = contract.digest(), contract.cluster.namespace
     has_truth, seen = mp["truth_digest"] is not None, set[str]()
-    for e in earlier:
+    for idx, e in enumerate(earlier):
         p = e.payload
         if e.kind == "prior" and p["namespace"] == ns:
             seen.update(p["clusters"])
         elif e.kind == "look" and p["truth_digest"] is not None:
-            if e.contract_digest not in declared:
-                raise LedgerError(f"contract {e.contract_digest} is not declared in ledger")
-            same = e.contract_digest == want and p == mp
-            if declared[e.contract_digest][1].cluster.namespace == ns and not same:
+            ecd = e.contract_digest
+            if ecd is None or ecd not in declared:
+                raise LedgerError(f"contract {ecd} is not declared in ledger")
+            same = ecd == want and p == mp
+            family = _family_look(declared, contract, want, ecd, idx)
+            if declared[ecd][1].cluster.namespace == ns and not same and not family:
                 seen.update(p["clusters"])
         elif has_truth and e.kind == "look" and p["truth_digest"] is None:
             replaced = (
@@ -512,7 +524,7 @@ def exposure(entries: Sequence[Entry], contract: Contract, look: Entry) -> Expos
     if want not in declared:
         raise LedgerError(f"contract {want} is not declared in ledger")
     mp = checked[match_idx].payload
-    seen = _seen_before_look(checked[:match_idx], declared, want, contract.cluster.namespace, mp)
+    seen = _seen_before_look(checked[:match_idx], declared, contract, mp)
     clusters_seen = tuple(sorted(set(mp["clusters"]) & seen))
     ok = _declared_before(checked, declared, contract, declared[want][0])
     return Exposure(declared_before_look=ok, clusters_seen_before=clusters_seen)

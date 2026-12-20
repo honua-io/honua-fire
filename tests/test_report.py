@@ -46,7 +46,14 @@ from honua_fire.contract import (
 from honua_fire.demo import DEMO_CASES, write_demo
 from honua_fire.enrolment import make_enrolment, write_enrolment
 from honua_fire.policy import default_policy
-from honua_fire.predictions import make_predictions, make_truth, write_predictions, write_truth
+from honua_fire.predictions import (
+    make_predictions,
+    make_truth,
+    read_predictions,
+    read_truth,
+    write_predictions,
+    write_truth,
+)
 from honua_fire.report import (
     IGNORED_AFTER,
     Finding,
@@ -1133,3 +1140,74 @@ def test_stage6c_check_numbers_backs_loo_and_sign_flip_to_printed_precision() ->
         Finding(line=1, text="+0.637"),
         Finding(line=1, text="0.03125"),
     )
+
+
+def test_report_prints_shared_label_pass_sentence(tmp_path: Path) -> None:
+    """R13: report of a study with a shared-label PASS prints the exact sentence."""
+    ws_dir = tmp_path / "ws_shared"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    contract, record, _, _, _, _ = _write_study_inputs(ws_dir, "superior")
+    shared_label = record.folds[0].scored[0].split(":", 1)[1]
+    shared_record = record.model_copy(
+        update={
+            "folds": (
+                Fold(
+                    scored=record.folds[0].scored,
+                    fitted_on=(f"fire_fit:{shared_label}",),
+                    labels_until=record.folds[0].labels_until,
+                ),
+            )
+        }
+    )
+    _write_json(ws_dir / "record.json", shared_record.model_dump(mode="json"))
+    sess = Session(workspace=open_workspace(ws_dir), policy=example_policy())
+    declare(sess, "contract.json", at=_AT)
+    c_out = canary(sess, "record.json", "truth.parquet", "canaries")
+    base_preds = read_predictions(ws_dir / "preds.parquet")
+    reruns: list[tuple[str, str]] = []
+    for rid, lv in [
+        ("ctrl", "lbl_v1"),
+        *[
+            (f"ans_{i}", read_truth(ws_dir / p).label_version)
+            for i, p in enumerate(c_out.written)
+        ],
+    ]:
+        r_rec = shared_record.model_copy(update={"run_id": rid, "label_version": lv})
+        cols = {name: base_preds.table[name].to_pylist() for name in base_preds.table.column_names}
+        r_preds = make_predictions(cols, units=base_preds.units, synthetic=False, run_id=rid)
+        _write_json(ws_dir / f"{rid}.json", r_rec.model_dump(mode="json"))
+        write_predictions(r_preds, ws_dir / f"{rid}.parquet")
+        reruns.append((f"{rid}.json", f"{rid}.parquet"))
+
+    ev = evaluate(
+        sess,
+        "contract.json",
+        "record.json",
+        "preds.parquet",
+        enrolment="enrolment.parquet",
+        truth="truth.parquet",
+        reruns=reruns,
+        at=_AT,
+    )
+    assert ev.claim is not None
+    expected = (
+        f"Fitted and scored clusters share 1 label(s) under different namespaces: {shared_label}. "
+        "The fit and the scored data cover the same periods or groups; "
+        "the check does not show they are independent."
+    )
+    disjoint = next(c for c in ev.claim.checks if c.check == "split.clusters_disjoint")
+    assert disjoint.status == CheckStatus.PASS and disjoint.reason == expected
+    bundle(
+        sess,
+        "contract.json",
+        "record.json",
+        "preds.parquet",
+        enrolment="enrolment.parquet",
+        truth="truth.parquet",
+        reruns=reruns,
+        out="study.firebundle",
+    )
+    report(sess, "study.firebundle", "report.md")
+    text = (ws_dir / "report.md").read_text(encoding="utf-8")
+    assert expected in text
+    assert check_numbers(text, [ev.claim]) == ()

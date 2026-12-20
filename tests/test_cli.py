@@ -1162,3 +1162,12 @@ def test_cli_questions_and_anchor_replace_existing_and_refuse_ledger(
         err_doc = json.loads(err)
         assert err_doc["error"] == expected_err, (argv, err_doc)
     assert (ws / LEDGER_NAME).read_bytes() == ledger_bytes
+
+
+def test_cli_bundle_out_help_text() -> None:
+    """R12: bundle --out help text states FILE ending in .firebundle."""
+    parser = build_parser()
+    sub_action = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    bundle_parser = sub_action.choices["bundle"]
+    out_action = next(a for a in bundle_parser._actions if "--out" in a.option_strings)
+    assert out_action.help == "FILE ending in .firebundle"

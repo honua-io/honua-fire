@@ -1109,3 +1109,88 @@ def test_check_label_canary_v4_units_unusable_and_reruns_checked_first() -> None
             check_label_canary(base_rec, base_preds, other_truth, bad_reruns)  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="reruns"):
             check_label_canary("wrong", "wrong", "wrong", bad_reruns)  # type: ignore[arg-type]
+
+
+def test_check_clusters_disjoint_shared_labels_and_exact_sentence() -> None:
+    """R4: shared labels across namespaces give PASS with exact sentence; same id still FAILs."""
+    # 1. One shared label under another namespace (label after first ':')
+    preds_one = _preds(
+        "r1", [("raws:u1", "week:2025-06-02", "cand", T0, 1.0)]
+    )
+    rec_one = _record(
+        "r1",
+        (Fold(scored=("week:2025-06-02",), fitted_on=("week_fit:2025-06-02",), labels_until=None),),
+    )
+    res_one = check_clusters_disjoint(
+        _contract(SplitKind.HOLDOUT, ["week:2025-06-02"]), rec_one, preds_one
+    )
+    assert res_one.status == CheckStatus.PASS
+    assert res_one.reason == (
+        "Fitted and scored clusters share 1 label(s) under different namespaces: 2025-06-02. "
+        "The fit and the scored data cover the same periods or groups; "
+        "the check does not show they are independent."
+    )
+
+    # 2. Seven shared labels (unsorted input) -> count 7, first 5 listed sorted
+    labels_7 = ["w07", "w02", "w05", "w01", "w06", "w04", "w03"]
+    scored_7 = tuple(f"week:{lb}" for lb in labels_7)
+    fitted_7 = tuple(f"week_fit:{lb}" for lb in labels_7)
+    preds_7 = _preds(
+        "r7", [(f"raws:u{i}", cid, "cand", T0, float(i)) for i, cid in enumerate(scored_7)]
+    )
+    rec_7 = _record(
+        "r7", (Fold(scored=scored_7, fitted_on=fitted_7, labels_until=None),)
+    )
+    res_7 = check_clusters_disjoint(
+        _contract(SplitKind.HOLDOUT, list(scored_7)), rec_7, preds_7
+    )
+    assert res_7.status == CheckStatus.PASS
+    assert res_7.reason == (
+        "Fitted and scored clusters share 7 label(s) under different namespaces: "
+        "w01, w02, w03, w04, w05. "
+        "The fit and the scored data cover the same periods or groups; "
+        "the check does not show they are independent."
+    )
+
+    # 3. No shared label -> PASS with empty reason
+    rec_none = _record(
+        "r1",
+        (Fold(scored=("week:2025-06-02",), fitted_on=("week_fit:2024-06-02",), labels_until=None),),
+    )
+    res_none = check_clusters_disjoint(
+        _contract(SplitKind.HOLDOUT, ["week:2025-06-02"]), rec_none, preds_one
+    )
+    assert res_none.status == CheckStatus.PASS
+    assert res_none.reason == ""
+
+    # 4. Shared label only across DIFFERENT folds -> PASS with empty reason
+    preds_cf = _preds(
+        "rcf",
+        [
+            ("raws:u1", "week:a", "cand", T0, 1.0),
+            ("raws:u2", "week:b", "cand", T0, 2.0),
+        ],
+    )
+    rec_cf = _record(
+        "rcf",
+        (
+            Fold(scored=("week:a",), fitted_on=("week_fit:b",), labels_until=None),
+            Fold(scored=("week:b",), fitted_on=("week_fit:a",), labels_until=None),
+        ),
+    )
+    res_cf = check_clusters_disjoint(
+        _contract(SplitKind.CLUSTER_FOLDS, ["week:a", "week:b"]), rec_cf, preds_cf
+    )
+    assert res_cf.status == CheckStatus.PASS
+    assert res_cf.reason == ""
+
+    # 5. Same full id in scored and fitted_on -> still FAIL
+    rec_fail = _record(
+        "r1",
+        (Fold(scored=("week:2025-06-02",), fitted_on=("week:2025-06-02",), labels_until=None),),
+    )
+    res_fail = check_clusters_disjoint(
+        _contract(SplitKind.HOLDOUT, ["week:2025-06-02"]), rec_fail, preds_one
+    )
+    assert res_fail.status == CheckStatus.FAIL
+    assert "week:2025-06-02" in res_fail.reason

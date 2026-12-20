@@ -92,6 +92,9 @@ def _indep_line(
 def _make_contract(
     *,
     contract_id: str = "c-1",
+    study_id: str = "study-1",
+    family_size: int = 1,
+    min_clusters: int = 6,
     cluster_ns: str = "fire",
     clusters: tuple[str, ...] = _CLUSTERS,
     supersedes: str | None = None,
@@ -103,14 +106,16 @@ def _make_contract(
         schema_version="honua.fire.contract.v5",
         prior_work=example_prior_work(),
         contract_id=contract_id,
-        study_id="study-1",
+        study_id=study_id,
         question=question,
         unit=Entity(namespace="station", description="station-hour"),
         cluster=Entity(namespace=cluster_ns, description="fire cluster"),
         arms=Arms(candidate="cand", baseline="base"),
         metric=MetricSpec(name=Metric.RMSE, units="degC"),
         decision=Decision(rule=Rule.DIRECTIONAL, minimum_meaningful_effect=0.0),
-        inference=Inference(alpha=0.05, family_size=1, min_clusters=6, null_shape=Shape.NORMAL),
+        inference=Inference(
+            alpha=0.05, family_size=family_size, min_clusters=min_clusters, null_shape=Shape.NORMAL
+        ),
         timing=Timing(mode=timing),
         split=Split(
             kind=SplitKind.HOLDOUT,
@@ -1655,3 +1660,76 @@ def test_exposure_three_rules_second_try_and_replaced_forecast(tmp_path: Path) -
         ws_unch, c, evidence_of(p1, t, rec1, (), _DEFAULT_LICENCES), at=_T0
     )
     assert exposure(read_ledger(ws_unch.ledger_path), c, look_scored_ok).clusters_seen_before == ()
+
+
+def test_exposure_same_study_family_exception_and_boundaries(tmp_path: Path) -> None:
+    """R7: same-study contracts declared together within family_size do not mark each other seen."""
+    p1 = _make_preds(run_id="run-1", offset=0.0)
+    p2 = _make_preds(run_id="run-2", offset=0.2)
+    t = _make_truth()
+    ev1 = evidence_of(p1, t, _make_record(run_id="run-1", seed=1), (), _DEFAULT_LICENCES)
+    ev2 = evidence_of(p2, t, _make_record(run_id="run-2", seed=2), (), _DEFAULT_LICENCES)
+    clusters = tuple(sorted(_CLUSTERS))
+    c_a = _make_contract(contract_id="c-a", study_id="s-fam", family_size=2, min_clusters=7)
+    c_b = _make_contract(contract_id="c-b", study_id="s-fam", family_size=2, min_clusters=7)
+
+    def _ws(name: str) -> Any:
+        d = tmp_path / name
+        d.mkdir()
+        return open_workspace(d)
+
+    # 1. Two contracts of one study, both declared, then a look each -> not seen
+    ws1 = _ws("fam_ok")
+    declare(ws1, c_a, at=_T0)
+    declare(ws1, c_b, at=_T0)
+    record_look(ws1, c_a, ev1, at=_T0)
+    look_b1 = record_look(ws1, c_b, ev2, at=_T0)
+    assert exposure(read_ledger(ws1.ledger_path), c_b, look_b1).clusters_seen_before == ()
+
+    # 2. Second contract declared AFTER the first look -> seen
+    ws2 = _ws("fam_late")
+    declare(ws2, c_a, at=_T0)
+    record_look(ws2, c_a, ev1, at=_T0)
+    declare(ws2, c_b, at=_T0)
+    look_b2 = record_look(ws2, c_b, ev2, at=_T0)
+    assert exposure(read_ledger(ws2.ledger_path), c_b, look_b2).clusters_seen_before == clusters
+
+    # 3. Three contracts with family_size 2 -> seen
+    c_c = _make_contract(contract_id="c-c", study_id="s-fam", family_size=2, min_clusters=7)
+    ws3 = _ws("fam_three")
+    declare(ws3, c_a, at=_T0)
+    declare(ws3, c_b, at=_T0)
+    declare(ws3, c_c, at=_T0)
+    record_look(ws3, c_a, ev1, at=_T0)
+    look_b3 = record_look(ws3, c_b, ev2, at=_T0)
+    assert exposure(read_ledger(ws3.ledger_path), c_b, look_b3).clusters_seen_before == clusters
+
+    # 4. Two contracts of different study_id -> seen
+    c_other = _make_contract(
+        contract_id="c-other", study_id="s-other", family_size=2, min_clusters=7
+    )
+    ws4 = _ws("diff_study")
+    declare(ws4, c_a, at=_T0)
+    declare(ws4, c_other, at=_T0)
+    record_look(ws4, c_a, ev1, at=_T0)
+    look_o = record_look(ws4, c_other, ev2, at=_T0)
+    assert exposure(read_ledger(ws4.ledger_path), c_other, look_o).clusters_seen_before == clusters
+
+    # 5. A prior line -> still seen
+    ws5 = _ws("with_prior")
+    record_prior(ws5, "fire", [clusters[0]], "old-paper", at=_T0)
+    declare(ws5, c_a, at=_T0)
+    declare(ws5, c_b, at=_T0)
+    record_look(ws5, c_a, ev1, at=_T0)
+    look_b5 = record_look(ws5, c_b, ev2, at=_T0)
+    assert exposure(read_ledger(ws5.ledger_path), c_b, look_b5).clusters_seen_before == (
+        clusters[0],
+    )
+
+    # 6. Same contract looked at twice with other evidence -> still seen
+    ws6 = _ws("same_twice")
+    declare(ws6, c_a, at=_T0)
+    declare(ws6, c_b, at=_T0)
+    record_look(ws6, c_a, ev1, at=_T0)
+    look_a2 = record_look(ws6, c_a, ev2, at=_T0)
+    assert exposure(read_ledger(ws6.ledger_path), c_a, look_a2).clusters_seen_before == clusters

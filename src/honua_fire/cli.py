@@ -81,7 +81,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bundle = subparsers.add_parser("bundle", allow_abbrev=False)
     _add_run_positionals(p_bundle)
     _add_eval_options(p_bundle)
-    p_bundle.add_argument("--out", required=True, metavar="FILE")
+    p_bundle.add_argument("--out", required=True, metavar="FILE", help="FILE ending in .firebundle")
     p_bundle.add_argument("--without-truth", action="store_true", default=False)
 
     p_replay = subparsers.add_parser("replay", allow_abbrev=False)
@@ -281,9 +281,13 @@ def _run_command(
         return _run_propose(session, args.candidates)
     if args.command == "sources":
         cards = load_source_cards()
+        allowed = set(session.policy.licences_allowed)
         payload: dict[str, object] = {
             "step": "sources",
-            "sources": [cards[k].model_dump(mode="json") for k in sorted(cards)],
+            "sources": [
+                {**cards[k].model_dump(mode="json"), "allowed": cards[k].licence in allowed}
+                for k in sorted(cards)
+            ],
         }
         return payload, 0, steps.Outcome(step="sources")
     if args.command == "studies":

@@ -946,7 +946,10 @@ def test_mcp_propose_sources_match_cli_and_record_attempts(
     cli_flag_out = json.loads(capsys.readouterr().out)
     assert cli_flag == 3
 
-    cli_src = cli_main(["--workspace", str(ws_cli), "sources"], clock=lambda: _AT_DECLARE)
+    cli_src = cli_main(
+        ["--workspace", str(ws_cli), "--policy", str(pol_path), "sources"],
+        clock=lambda: _AT_DECLARE,
+    )
     cli_src_out = json.loads(capsys.readouterr().out)
     assert cli_src == 0
 
@@ -972,6 +975,10 @@ def test_mcp_propose_sources_match_cli_and_record_attempts(
             assert len(res_src.structured_content["sources"]) == 8
             ids = [c["id"] for c in res_src.structured_content["sources"]]
             assert ids == sorted(ids) and "feds" in ids and "nifc_wfigs" in ids
+            cards_out = res_src.structured_content["sources"]
+            assert all(list(c.keys())[-1] == "allowed" for c in cards_out)
+            assert any(c["allowed"] is True for c in cards_out)
+            assert any(c["allowed"] is False for c in cards_out)
 
     asyncio.run(_run())
     assert not (ws_mcp / LEDGER_NAME).exists()

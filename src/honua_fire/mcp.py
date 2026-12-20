@@ -144,13 +144,13 @@ def _run_studies(session: steps.Session) -> tuple[dict[str, Any], steps.Outcome]
     return payload, steps.Outcome(step="studies")
 
 
-def _run_sources() -> tuple[dict[str, Any], steps.Outcome]:
-    cards = load_source_cards()
-    payload: dict[str, Any] = {
-        "step": "sources",
-        "sources": [cards[k].model_dump(mode="json") for k in sorted(cards)],
-    }
-    return payload, steps.Outcome(step="sources")
+def _run_sources(session: steps.Session) -> tuple[dict[str, Any], steps.Outcome]:
+    cards, allowed = load_source_cards(), set(session.policy.licences_allowed)
+    sources = [
+        {**cards[k].model_dump(mode="json"), "allowed": cards[k].licence in allowed}
+        for k in sorted(cards)
+    ]
+    return {"step": "sources", "sources": sources}, steps.Outcome(step="sources")
 
 
 def _make_extra_tools(
@@ -159,7 +159,7 @@ def _make_extra_tools(
     def _propose(candidates: str) -> dict[str, Any]:
         return _run_call(session, clock, "propose", lambda _at: _run_propose(session, candidates))
     def _sources() -> dict[str, Any]:
-        return _run_call(session, clock, "sources", lambda _at: _run_sources())
+        return _run_call(session, clock, "sources", lambda _at: _run_sources(session))
     def _studies() -> dict[str, Any]:
         return _run_call(session, clock, "studies", lambda _at: _run_studies(session))
     return {"propose": _propose, "sources": _sources, "studies": _studies}

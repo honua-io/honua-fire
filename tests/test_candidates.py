@@ -615,7 +615,7 @@ def test_cli_propose_ok_flagged_refused_and_no_register_dir(
 def test_cli_sources_prints_sorted_packaged_cards(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """R1: CLI sources prints packaged source cards sorted by id and records ok attempt."""
+    """R1: CLI sources prints sorted cards with allowed flag under default and custom policy."""
     ws_dir = tmp_path / "ws"
     ws_dir.mkdir()
     ws = open_workspace(ws_dir)
@@ -624,12 +624,35 @@ def test_cli_sources_prints_sorted_packaged_cards(
     out = json.loads(capsys.readouterr().out)
     cards = load_source_cards()
     expected_ids = sorted(cards)
+    allowed_default = set(default_policy().licences_allowed)
     assert out["step"] == "sources"
     assert len(out["sources"]) == 8
     assert [c["id"] for c in out["sources"]] == expected_ids
-    assert out["sources"] == [cards[k].model_dump(mode="json") for k in expected_ids]
+    assert out["sources"] == [
+        {**cards[k].model_dump(mode="json"), "allowed": cards[k].licence in allowed_default}
+        for k in expected_ids
+    ]
     attempts = read_attempts(ws)
     assert len(attempts) == 1 and attempts[0].step == "sources" and attempts[0].result == "ok"
+
+    pol_path = tmp_path / "pol_sources.json"
+    pol_path.write_text(
+        canonical_json({"licences_allowed": ["cc-by-4.0"], "network_hosts": [],
+                        "spend_cap_usd": 0.0}),
+        encoding="utf-8",
+    )
+    code_p = cli_main(
+        ["--workspace", str(ws_dir), "--policy", str(pol_path), "sources"],
+        clock=_make_clock(_T1, _T2),
+    )
+    assert code_p == 0
+    out_p = json.loads(capsys.readouterr().out)
+    assert out_p["sources"] == [
+        {**cards[k].model_dump(mode="json"), "allowed": cards[k].licence == "cc-by-4.0"}
+        for k in expected_ids
+    ]
+    assert any(c["allowed"] is True for c in out_p["sources"])
+    assert any(c["allowed"] is False for c in out_p["sources"])
 
 
 @pytest.mark.parametrize(
