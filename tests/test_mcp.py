@@ -276,10 +276,10 @@ def _parse_trailing_error(text: str) -> dict[str, Any]:
     return doc
 
 
-def test_server_lists_eleven_tools_no_resources_or_prompts_and_ordered_instructions(
+def test_server_lists_twelve_tools_no_resources_or_prompts_and_ordered_instructions(
     tmp_path: Path,
 ) -> None:
-    """R12: server lists eleven tools with descriptions, no resources/prompts, ordered steps."""
+    """R12: server lists twelve tools with descriptions, no resources/prompts, ordered steps."""
     ws = tmp_path / "ws_list"
     ws.mkdir()
     session = open_session(str(ws), None)
@@ -287,12 +287,15 @@ def test_server_lists_eleven_tools_no_resources_or_prompts_and_ordered_instructi
 
     assert server.name == "honua-fire"
     instructions = (server.instructions or "").lower()
-    assert "propose candidate questions first (sources, then propose)" in instructions
+    assert "propose candidate questions first (sources and studies, then propose)" in instructions
     assert "declare only the question the owner picks" in instructions
     ordered_steps = ["declare", "check-fit", "run", "evaluate", "bundle", "report"]
     pre_pos = instructions.index("sources")
-    propose_pos = instructions.index("propose", pre_pos)
-    positions = [pre_pos, propose_pos] + [instructions.index(step) for step in ordered_steps]
+    studies_pos = instructions.index("studies", pre_pos)
+    propose_pos = instructions.index("propose", studies_pos)
+    positions = [pre_pos, studies_pos, propose_pos] + [
+        instructions.index(step) for step in ordered_steps
+    ]
     assert positions == sorted(positions), f"steps out of order in {server.instructions!r}"
 
     async def _run() -> None:
@@ -300,7 +303,7 @@ def test_server_lists_eleven_tools_no_resources_or_prompts_and_ordered_instructi
             tools_res = await client.list_tools()
             names = [tool.name for tool in tools_res.tools]
             assert names == list(TOOLS) + list(EXTRA_TOOLS)
-            assert len(names) == 11
+            assert len(names) == 12
             for tool in tools_res.tools:
                 assert tool.description and "." in tool.description
                 assert tool.output_schema is not None
@@ -982,6 +985,92 @@ def test_mcp_propose_sources_match_cli_and_record_attempts(
         ("mcp", "sources", "ok"),
     ]
     assert attempts[1].findings == 1
+
+
+def test_mcp_studies_and_propose_with_studies_index(tmp_path: Path) -> None:
+    """R1: MCP studies and propose enforce studies_file digest, stale flag, and missing file."""
+    from honua_fire.candidates import STUDIES_SCHEMA, PastStudy, StudyIndex, studies_digest
+    from honua_fire.mcp import _run_propose
+
+    reg_dir = Path(__file__).parent / "standard" / "register_example"
+    idx = StudyIndex(
+        schema_version=STUDIES_SCHEMA,
+        studies=(
+            PastStudy(
+                id="past-study",
+                question="Earlier question?",
+                finished="2026-11-01",
+                outcome="Inconclusive.",
+            ),
+        ),
+    )
+    digest = studies_digest(idx)
+    studies_path = tmp_path / "studies.json"
+    _write_json(studies_path, idx.model_dump(mode="json"))
+
+    ws = tmp_path / "ws_studies"
+    ws.mkdir()
+    pol_none = tmp_path / "pol_none.json"
+    pol_ok = tmp_path / "pol_ok.json"
+    pol_miss = tmp_path / "pol_miss.json"
+    base_pol = {"licences_allowed": ["cc-by-4.0"], "network_hosts": [], "spend_cap_usd": 0.0,
+                "register_dir": str(reg_dir.resolve())}
+    _write_json(pol_none, base_pol)
+    _write_json(pol_ok, {**base_pol, "studies_file": str(studies_path)})
+    _write_json(pol_miss, {**base_pol, "studies_file": str(tmp_path / "missing.json")})
+
+    ok_doc = {**_example_candidate_doc(reg_dir), "studies_digest": digest}
+    stale_doc = {**_example_candidate_doc(reg_dir), "studies_digest": "0" * 64}
+    _write_json(ws / "ok.json", ok_doc)
+    _write_json(ws / "stale.json", stale_doc)
+
+    sess_none = open_session(str(ws), str(pol_none))
+    sess_ok = open_session(str(ws), str(pol_ok))
+    sess_miss = open_session(str(ws), str(pol_miss))
+
+    _, stale_outcome = _run_propose(sess_ok, "stale.json")
+    assert len(stale_outcome.findings) == 1
+    assert stale_outcome.findings[0].line == 1
+    assert stale_outcome.findings[0].text == "C-STUDIES:*"
+
+    async def _run() -> None:
+        async with Client(build_server(sess_none, clock=lambda: _AT_DECLARE)) as c_none:
+            res = await c_none.call_tool("studies", {})
+            assert not res.is_error
+            assert res.structured_content == {"step": "studies", "digest": None, "studies": []}
+        async with Client(build_server(sess_ok, clock=lambda: _AT_DECLARE)) as c_ok:
+            res_s = await c_ok.call_tool("studies", {})
+            assert not res_s.is_error
+            assert res_s.structured_content == {
+                "step": "studies",
+                "digest": digest,
+                "studies": [s.model_dump(mode="json") for s in idx.studies],
+            }
+            res_ok = await c_ok.call_tool("propose", {"candidates": "ok.json"})
+            assert not res_ok.is_error and res_ok.structured_content is not None
+            assert res_ok.structured_content["findings"] == []
+            res_stale = await c_ok.call_tool("propose", {"candidates": "stale.json"})
+            assert not res_stale.is_error and res_stale.structured_content is not None
+            assert res_stale.structured_content["findings"] == [
+                {"candidate": "*", "code": "C-STUDIES",
+                 "message": f"studies digest mismatch: {digest}"}
+            ]
+        async with Client(build_server(sess_miss, clock=lambda: _AT_DECLARE)) as c_miss:
+            res_m = await c_miss.call_tool("propose", {"candidates": "ok.json"})
+            assert res_m.is_error
+            assert _parse_trailing_error(_result_text(res_m))["error"] == "FileNotFoundError"
+
+    asyncio.run(_run())
+    assert len(read_candidates(sess_ok.workspace)) == 3
+    attempts = read_attempts(sess_ok.workspace)
+    assert [(a.surface, a.step, a.result) for a in attempts] == [
+        ("mcp", "studies", "ok"),
+        ("mcp", "studies", "ok"),
+        ("mcp", "propose", "ok"),
+        ("mcp", "propose", "flagged"),
+        ("mcp", "propose", "refused"),
+    ]
+    assert attempts[3].findings == 1
 
 
 def test_scenarios_accept_only_tools_not_extra_tools() -> None:

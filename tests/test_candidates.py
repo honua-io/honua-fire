@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,17 +13,23 @@ import pytest
 from honua_fire.candidates import (
     CANDIDATES_NAME,
     CANDIDATES_SCHEMA,
+    STUDIES_SCHEMA,
     Candidate,
     CandidateFinding,
     CandidateSet,
+    PastStudy,
+    StudyIndex,
     append_candidates,
     check_candidates,
     load_candidates,
+    load_studies,
     propose,
     read_candidates,
+    studies_digest,
 )
 from honua_fire.cli import main as cli_main
 from honua_fire.contract import canonical_json
+from honua_fire.policy import Policy, default_policy
 from honua_fire.priorwork import PriorPart, PriorWork, SearchRecord, entry_type, register_digest
 from honua_fire.sources import load_source_cards
 from honua_fire.telemetry import read_attempts
@@ -107,7 +114,9 @@ def _three_valid() -> CandidateSet:
     return _cset((survivor, replication, dropped))
 
 
-def _write_policy(path: Path, register_dir: str | None) -> Path:
+def _write_policy(
+    path: Path, register_dir: str | None, studies_file: str | None = None
+) -> Path:
     data: dict[str, Any] = {
         "licences_allowed": ["us-public-domain", "cc0-1.0"],
         "network_hosts": [],
@@ -115,8 +124,26 @@ def _write_policy(path: Path, register_dir: str | None) -> Path:
     }
     if register_dir is not None:
         data["register_dir"] = register_dir
+    if studies_file is not None:
+        data["studies_file"] = studies_file
     path.write_text(canonical_json(data), encoding="utf-8")
     return path
+
+
+def _study(**overrides: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "id": "past-dfmc-hourly",
+        "question": "Does radiation adjustment improve hourly fuel moisture?",
+        "finished": "2026-11-01",
+        "outcome": "Inconclusive across the scored clusters.",
+        "bundle_sha256": None,
+    }
+    base.update(overrides)
+    return base
+
+
+def _study_index(studies: tuple[PastStudy, ...] = ()) -> StudyIndex:
+    return StudyIndex(schema_version=STUDIES_SCHEMA, studies=studies)
 
 
 def _make_clock(*times: datetime) -> Any:
@@ -665,3 +692,260 @@ def test_propose_grounded_findings_and_no_register(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="register_dir"):
         propose(ws, "valid.json", None, sources)
     assert len(read_candidates(ws)) == 2
+
+
+def test_policy_studies_file_default_and_refusals() -> None:
+    """R1: Policy defaults studies_file to None and refuses blank or relative paths."""
+    assert default_policy().studies_file is None
+    for bad in ("", "   ", "studies.json", "./studies.json"):
+        with pytest.raises(ValueError):
+            Policy(licences_allowed=(), network_hosts=(), spend_cap_usd=0.0, studies_file=bad)
+    ok = Policy(
+        licences_allowed=(), network_hosts=(), spend_cap_usd=0.0,
+        studies_file="/tmp/studies.json",
+    )
+    assert ok.studies_file == "/tmp/studies.json"
+
+
+def test_past_study_and_study_index_refusals() -> None:
+    """R1: PastStudy and StudyIndex enforce field grammars, dates, hex hashes, and unique ids."""
+    assert PastStudy(**_study()).bundle_sha256 is None
+    assert PastStudy(**_study(bundle_sha256="a" * 64)).bundle_sha256 == "a" * 64
+    bad_cases = (
+        {"id": "Bad_ID"},
+        {"id": "a" * 65},
+        {"question": "   "},
+        {"question": "q" * 601},
+        {"finished": "2026-02-30"},
+        {"finished": "20261101"},
+        {"outcome": "   "},
+        {"outcome": "o" * 601},
+        {"bundle_sha256": "A" * 64},
+        {"bundle_sha256": "a" * 63},
+        {"bundle_sha256": "g" * 64},
+    )
+    for overrides in bad_cases:
+        with pytest.raises(ValueError):
+            PastStudy(**_study(**overrides))
+    with pytest.raises(ValueError):
+        StudyIndex(schema_version="honua.fire.studies.v0", studies=())  # type: ignore[arg-type]
+    assert _study_index(()).studies == ()
+    s1 = PastStudy(**_study(id="dup-study"))
+    s2 = PastStudy(**_study(id="dup-study", question="Another question?"))
+    with pytest.raises(ValueError):
+        _study_index((s1, s2))
+
+
+def test_candidate_overlaps_differs_and_studies_digest_refusals() -> None:
+    """R1: Candidate and CandidateSet refuse invalid overlaps, blank differs, and bad digests."""
+    with pytest.raises(ValueError):
+        Candidate(**_cand(status="survivor", overlaps=("past-dfmc-hourly",), differs="   "))
+    assert Candidate(
+        **_cand(status="survivor", overlaps=("past-dfmc-hourly",), differs="Uses new clusters.")
+    ).overlaps == ("past-dfmc-hourly",)
+    assert Candidate(
+        **_cand(status="dropped", rank=None, referee="", note="Already run.",
+                overlaps=("past-dfmc-hourly",), differs="")
+    ).differs == ""
+    with pytest.raises(ValueError):
+        Candidate(**_cand(overlaps=("Bad_ID",), differs="Extra scope."))
+    with pytest.raises(ValueError):
+        Candidate(**_cand(overlaps=("a" * 65,), differs="Extra scope."))
+    with pytest.raises(ValueError):
+        Candidate(**_cand(overlaps=("same-id", "same-id"), differs="Extra scope."))
+    for bad in ("", "A" * 64, "a" * 63, "z" * 64):
+        with pytest.raises(ValueError):
+            _cset((Candidate(**_cand()),), studies_digest=bad)
+    assert _cset((Candidate(**_cand()),), studies_digest="b" * 64).studies_digest == "b" * 64
+
+
+def test_studies_digest_matches_hand_computed_and_load_studies_refusals(tmp_path: Path) -> None:
+    """R1: studies_digest matches manual SHA-256 of canonical JSON; load_studies checks format."""
+    idx = _study_index((PastStudy(**_study(bundle_sha256="c" * 64)),))
+    expected_json = canonical_json(
+        {
+            "schema_version": "honua.fire.studies.v1",
+            "studies": [
+                {
+                    "id": "past-dfmc-hourly",
+                    "question": "Does radiation adjustment improve hourly fuel moisture?",
+                    "finished": "2026-11-01",
+                    "outcome": "Inconclusive across the scored clusters.",
+                    "bundle_sha256": "c" * 64,
+                }
+            ],
+        }
+    )
+    expected = hashlib.sha256(expected_json.encode("utf-8")).hexdigest()
+    assert studies_digest(idx) == expected
+    with pytest.raises(ValueError):
+        studies_digest("not-an-index")  # type: ignore[arg-type]
+
+    good_file = tmp_path / "studies.json"
+    good_file.write_text(expected_json, encoding="utf-8")
+    assert load_studies(good_file) == idx
+    arr_file = tmp_path / "arr.json"
+    arr_file.write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_studies(arr_file)
+    nan_file = tmp_path / "nan.json"
+    nan_file.write_text('{"schema_version": "honua.fire.studies.v1", "x": NaN}', encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_studies(nan_file)
+    with pytest.raises(ValueError):
+        load_studies("studies.json")  # type: ignore[arg-type]
+
+
+def test_check_candidates_studies_none_matching_stale_and_overlap() -> None:
+    """R1: check_candidates skips studies when None and emits C-STUDIES first and C-OVERLAP."""
+    idx = _study_index((PastStudy(**_study(id="known-study")),))
+    digest = studies_digest(idx)
+    stale = "0" * 64
+
+    cs_unchecked = _cset(
+        (Candidate(**_cand(overlaps=("unknown-study",), differs="Different season.")),),
+        studies_digest=stale,
+    )
+    assert check_candidates(cs_unchecked, REG, ("hrrr",), None) == ()
+    assert check_candidates(cs_unchecked, REG, ("hrrr",)) == ()
+
+    cs_ok = _cset(
+        (Candidate(**_cand(overlaps=("known-study",), differs="Different season.")),),
+        studies_digest=digest,
+    )
+    assert check_candidates(cs_ok, REG, ("hrrr",), idx) == ()
+
+    cs_bad = _cset(
+        (
+            Candidate(
+                **_cand(
+                    id="cand-one",
+                    sources=("missing-src",),
+                    overlaps=("unknown-study",),
+                    differs="Adds new data.",
+                )
+            ),
+        ),
+        studies_digest=stale,
+    )
+    findings = check_candidates(cs_bad, REG, ("hrrr",), idx)
+    assert findings == (
+        CandidateFinding(
+            candidate="*",
+            code="C-STUDIES",
+            message=f"studies digest mismatch: {digest}",
+        ),
+        CandidateFinding(
+            candidate="cand-one",
+            code="C-OVERLAP",
+            message="no past study: unknown-study",
+        ),
+        CandidateFinding(
+            candidate="cand-one",
+            code="C-SOURCE",
+            message="no source card: missing-src",
+        ),
+    )
+    with pytest.raises(ValueError):
+        check_candidates(cs_ok, REG, ("hrrr",), "bad")  # type: ignore[arg-type]
+
+
+def test_read_candidates_accepts_pre_v33_line_without_study_fields(tmp_path: Path) -> None:
+    """R1: read_candidates still reads lines written before overlaps, differs, studies_digest."""
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    ws = open_workspace(ws_dir)
+    dumped = _three_valid().model_dump(mode="json")
+    dumped.pop("studies_digest", None)
+    for cand in dumped["candidates"]:
+        cand.pop("overlaps", None)
+        cand.pop("differs", None)
+    (ws.root / CANDIDATES_NAME).write_text(
+        canonical_json({"set": dumped, "findings": []}) + "\n", encoding="utf-8"
+    )
+    rows = read_candidates(ws)
+    assert len(rows) == 1
+    assert "studies_digest" not in rows[0]["set"]
+    assert "overlaps" not in rows[0]["set"]["candidates"][0]
+    assert "differs" not in rows[0]["set"]["candidates"][0]
+
+
+def test_cli_studies_and_propose_with_studies_index(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R1: CLI studies and propose handle absent, matching, stale, and missing studies_file."""
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    ws = open_workspace(ws_dir)
+    idx = _study_index((PastStudy(**_study(id="first-study")),))
+    digest = studies_digest(idx)
+    studies_path = tmp_path / "studies.json"
+    studies_path.write_text(canonical_json(idx.model_dump(mode="json")), encoding="utf-8")
+    pol_none = _write_policy(tmp_path / "pol_none.json", str(REG.resolve()))
+    pol_ok = _write_policy(tmp_path / "pol_ok.json", str(REG.resolve()), str(studies_path))
+    pol_miss = _write_policy(
+        tmp_path / "pol_miss.json", str(REG.resolve()), str(tmp_path / "missing.json")
+    )
+
+    assert cli_main(["--workspace", str(ws_dir), "--policy", str(pol_none), "studies"],
+                    clock=_make_clock(_T1, _T2)) == 0
+    assert json.loads(capsys.readouterr().out) == {"step": "studies", "digest": None, "studies": []}
+
+    assert cli_main(["--workspace", str(ws_dir), "--policy", str(pol_ok), "studies"],
+                    clock=_make_clock(_T1, _T2)) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "step": "studies",
+        "digest": digest,
+        "studies": [s.model_dump(mode="json") for s in idx.studies],
+    }
+
+    ok_cs = _cset(
+        (Candidate(**_cand(overlaps=("first-study",), differs="Uses new period.")),),
+        studies_digest=digest,
+    )
+    stale_cs = _cset(
+        (Candidate(**_cand(overlaps=("first-study",), differs="Uses new period.")),),
+        studies_digest="0" * 64,
+    )
+    (ws_dir / "ok.json").write_text(canonical_json(ok_cs.model_dump(mode="json")), "utf-8")
+    (ws_dir / "stale.json").write_text(canonical_json(stale_cs.model_dump(mode="json")), "utf-8")
+
+    assert cli_main(
+        ["--workspace", str(ws_dir), "--policy", str(pol_ok), "propose", "ok.json"],
+        clock=_make_clock(_T1, _T2),
+    ) == 0
+    assert json.loads(capsys.readouterr().out)["findings"] == []
+    assert len(read_candidates(ws)) == 1
+
+    assert cli_main(
+        ["--workspace", str(ws_dir), "--policy", str(pol_ok), "propose", "stale.json"],
+        clock=_make_clock(_T1, _T2),
+    ) == 3
+    stale_out = json.loads(capsys.readouterr().out)
+    assert stale_out["findings"] == [
+        {"candidate": "*", "code": "C-STUDIES", "message": f"studies digest mismatch: {digest}"}
+    ]
+    assert len(read_candidates(ws)) == 2
+    from honua_fire.cli import _run_propose, open_session
+    _, _, cli_stale_outcome = _run_propose(open_session(str(ws_dir), str(pol_ok)), "stale.json")
+    assert len(cli_stale_outcome.findings) == 1
+    assert cli_stale_outcome.findings[0].line == 1
+    assert cli_stale_outcome.findings[0].text == "C-STUDIES:*"
+    assert len(read_candidates(ws)) == 3
+
+    assert cli_main(
+        ["--workspace", str(ws_dir), "--policy", str(pol_miss), "propose", "ok.json"],
+        clock=_make_clock(_T1, _T2),
+    ) == 1
+    assert json.loads(capsys.readouterr().err)["error"] == "FileNotFoundError"
+    assert len(read_candidates(ws)) == 3
+
+    attempts = read_attempts(ws)
+    assert [(a.surface, a.step, a.result) for a in attempts] == [
+        ("cli", "studies", "ok"),
+        ("cli", "studies", "ok"),
+        ("cli", "propose", "ok"),
+        ("cli", "propose", "flagged"),
+        ("cli", "propose", "refused"),
+    ]
+    assert attempts[3].findings == 1

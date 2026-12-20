@@ -11,7 +11,14 @@ from pathlib import Path
 
 from honua_fire import steps
 from honua_fire.audit import anchor_statement, check_anchor, register, render_register
-from honua_fire.candidates import CANDIDATES_NAME, load_candidates, propose
+from honua_fire.candidates import (
+    CANDIDATES_NAME,
+    StudyIndex,
+    load_candidates,
+    load_studies,
+    propose,
+    studies_digest,
+)
 from honua_fire.claims import CheckStatus
 from honua_fire.contract import canonical_json, sha256_hex
 from honua_fire.demo import write_demo
@@ -103,6 +110,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_propose = subparsers.add_parser("propose", allow_abbrev=False)
     p_propose.add_argument("candidates", metavar="CANDIDATES")
     subparsers.add_parser("sources", allow_abbrev=False)
+    subparsers.add_parser("studies", allow_abbrev=False)
 
     return parser
 
@@ -227,18 +235,61 @@ def _write_target(workspace: Workspace, raw: str, data: bytes) -> None:
     out_path.write_bytes(data)
 
 
+def _load_policy_studies(session: steps.Session) -> StudyIndex | None:
+    if session.policy.studies_file is None:
+        return None
+    return load_studies(Path(session.policy.studies_file))
+
+
 def _run_propose(session: steps.Session, raw: str) -> tuple[dict[str, object], int, steps.Outcome]:
     reg = None if session.policy.register_dir is None else Path(session.policy.register_dir)
-    payload, findings = propose(session.workspace, raw, reg, load_source_cards())
+    studies = _load_policy_studies(session)
+    payload, findings = propose(session.workspace, raw, reg, load_source_cards(), studies)
     rep: tuple[Finding, ...] = ()
     if findings:
         cs = load_candidates(session.workspace.resolve(raw))
         pos = {c.id: i for i, c in enumerate(cs.candidates, 1)}
         rep = tuple(
-            Finding(line=pos[f.candidate], text=f"{f.code}:{f.candidate}") for f in findings
+            Finding(line=1 if f.candidate == "*" else pos[f.candidate],
+                    text=f"{f.code}:{f.candidate}")
+            for f in findings
         )
     out = steps.Outcome(step="propose", findings=rep)
     return payload, _exit_code(out), out
+
+
+def _run_studies(session: steps.Session) -> tuple[dict[str, object], int, steps.Outcome]:
+    idx = _load_policy_studies(session)
+    payload: dict[str, object] = {
+        "step": "studies",
+        "digest": None if idx is None else studies_digest(idx),
+        "studies": [] if idx is None else [s.model_dump(mode="json") for s in idx.studies],
+    }
+    return payload, 0, steps.Outcome(step="studies")
+
+
+def _run_command(
+    session: steps.Session, args: argparse.Namespace, started: datetime
+) -> tuple[dict[str, object], int, steps.Outcome]:
+    if args.command == "demo":
+        written = write_demo(session.workspace, args.case)
+        out = steps.Outcome(step="demo", written=tuple(written))
+        return {"step": "demo", "written": list(written)}, 0, out
+    if args.command in ("questions", "anchor", "check-anchor"):
+        return _run_audit(session.workspace, args)
+    if args.command == "propose":
+        return _run_propose(session, args.candidates)
+    if args.command == "sources":
+        cards = load_source_cards()
+        payload: dict[str, object] = {
+            "step": "sources",
+            "sources": [cards[k].model_dump(mode="json") for k in sorted(cards)],
+        }
+        return payload, 0, steps.Outcome(step="sources")
+    if args.command == "studies":
+        return _run_studies(session)
+    outcome = _dispatch(session, args, started)
+    return outcome.model_dump(mode="json"), _exit_code(outcome), outcome
 
 
 def _record(workspace: Workspace, started: datetime, finished: datetime, step: str,
@@ -305,22 +356,7 @@ def main(
         return 0
     started, step = _now(clock), args.command.replace("-", "_")
     try:
-        if args.command == "demo":
-            written = write_demo(session.workspace, args.case)
-            outcome = steps.Outcome(step="demo", written=tuple(written))
-            payload, code = {"step": "demo", "written": list(written)}, 0
-        elif args.command in ("questions", "anchor", "check-anchor"):
-            payload, code, outcome = _run_audit(session.workspace, args)
-        elif args.command == "propose":
-            payload, code, outcome = _run_propose(session, args.candidates)
-        elif args.command == "sources":
-            cards = load_source_cards()
-            payload = {"step": "sources",
-                       "sources": [cards[k].model_dump(mode="json") for k in sorted(cards)]}
-            code, outcome = 0, steps.Outcome(step="sources")
-        else:
-            outcome = _dispatch(session, args, started)
-            payload, code = outcome.model_dump(mode="json"), _exit_code(outcome)
+        payload, code, outcome = _run_command(session, args, started)
     except (ValueError, OSError) as exc:
         _record(session.workspace, started, _now(clock), step, None, exc)
         return _emit_err(exc)

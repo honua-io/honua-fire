@@ -1,4 +1,4 @@
-"""Model Context Protocol server over steps.py plus propose and sources (rule R12)."""
+"""Model Context Protocol server over steps.py plus propose, sources, and studies (rule R12)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,13 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from honua_fire import steps
-from honua_fire.candidates import load_candidates, propose
+from honua_fire.candidates import (
+    StudyIndex,
+    load_candidates,
+    load_studies,
+    propose,
+    studies_digest,
+)
 from honua_fire.cli import open_session
 from honua_fire.contract import canonical_json
 from honua_fire.report import Finding
@@ -27,10 +33,10 @@ TOOLS = (
     "bundle", "replay", "report", "check_report",
 )
 
-EXTRA_TOOLS = ("propose", "sources")
+EXTRA_TOOLS = ("propose", "sources", "studies")
 
 _INSTRUCTIONS = (
-    "Propose candidate questions first (sources, then propose) and declare only "
+    "Propose candidate questions first (sources and studies, then propose) and declare only "
     "the question the owner picks. "
     "Follow the six steps in order: "
     "declare, check-fit (check_fit), run (check_run and canary), "
@@ -49,6 +55,7 @@ _DESCRIPTIONS: dict[str, str] = {
     "check_report": "Check numbers in a prose file against the claims of one or more bundles.",
     "propose": "Check candidate questions against the register and source cards and record them.",
     "sources": "List the packaged data source cards sorted by id.",
+    "studies": "List the past studies already run in this project and their index digest.",
 }
 
 
@@ -105,17 +112,36 @@ def _run_step(
     return _run_call(session, clock, step, _wrap)
 
 
+def _load_policy_studies(session: steps.Session) -> StudyIndex | None:
+    if session.policy.studies_file is None:
+        return None
+    return load_studies(Path(session.policy.studies_file))
+
+
 def _run_propose(session: steps.Session, candidates: str) -> tuple[dict[str, Any], steps.Outcome]:
     reg = None if session.policy.register_dir is None else Path(session.policy.register_dir)
-    payload, findings = propose(session.workspace, candidates, reg, load_source_cards())
+    studies = _load_policy_studies(session)
+    payload, findings = propose(session.workspace, candidates, reg, load_source_cards(), studies)
     rep: tuple[Finding, ...] = ()
     if findings:
         cs = load_candidates(session.workspace.resolve(candidates))
         pos = {c.id: i for i, c in enumerate(cs.candidates, 1)}
         rep = tuple(
-            Finding(line=pos[f.candidate], text=f"{f.code}:{f.candidate}") for f in findings
+            Finding(line=1 if f.candidate == "*" else pos[f.candidate],
+                    text=f"{f.code}:{f.candidate}")
+            for f in findings
         )
     return payload, steps.Outcome(step="propose", findings=rep)
+
+
+def _run_studies(session: steps.Session) -> tuple[dict[str, Any], steps.Outcome]:
+    idx = _load_policy_studies(session)
+    payload: dict[str, Any] = {
+        "step": "studies",
+        "digest": None if idx is None else studies_digest(idx),
+        "studies": [] if idx is None else [s.model_dump(mode="json") for s in idx.studies],
+    }
+    return payload, steps.Outcome(step="studies")
 
 
 def _run_sources() -> tuple[dict[str, Any], steps.Outcome]:
@@ -125,6 +151,18 @@ def _run_sources() -> tuple[dict[str, Any], steps.Outcome]:
         "sources": [cards[k].model_dump(mode="json") for k in sorted(cards)],
     }
     return payload, steps.Outcome(step="sources")
+
+
+def _make_extra_tools(
+    session: steps.Session, clock: Callable[[], datetime] | None
+) -> dict[str, Callable[..., dict[str, Any]]]:
+    def _propose(candidates: str) -> dict[str, Any]:
+        return _run_call(session, clock, "propose", lambda _at: _run_propose(session, candidates))
+    def _sources() -> dict[str, Any]:
+        return _run_call(session, clock, "sources", lambda _at: _run_sources())
+    def _studies() -> dict[str, Any]:
+        return _run_call(session, clock, "studies", lambda _at: _run_studies(session))
+    return {"propose": _propose, "sources": _sources, "studies": _studies}
 
 
 def _make_tools(
@@ -190,17 +228,11 @@ def _make_tools(
             lambda _at: steps.check_report(session, text, tuple(bundles)),
         )
 
-    def _propose(candidates: str) -> dict[str, Any]:
-        return _run_call(session, clock, "propose", lambda _at: _run_propose(session, candidates))
-
-    def _sources() -> dict[str, Any]:
-        return _run_call(session, clock, "sources", lambda _at: _run_sources())
-
     return {
         "declare": _declare, "check_fit": _check_fit, "check_run": _check_run,
         "canary": _canary, "evaluate": _evaluate, "bundle": _bundle, "replay": _replay,
         "report": _report, "check_report": _check_report,
-        "propose": _propose, "sources": _sources,
+        **_make_extra_tools(session, clock),
     }
 
 
@@ -209,7 +241,7 @@ def build_server(
     *,
     clock: Callable[[], datetime] | None = None,
 ) -> MCPServer[Any]:
-    """Build an MCPServer exposing the eleven tools for one fixed session."""
+    """Build an MCPServer exposing the twelve tools for one fixed session."""
     if not isinstance(session, steps.Session):
         raise ValueError("session must be a Session")
     if clock is not None and not callable(clock):
