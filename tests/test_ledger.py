@@ -1811,3 +1811,10 @@ def test_exposure_same_study_family_size_and_other_boundaries(tmp_path: Path) ->
     record_look(ws6, c_a, ev1, at=_T0)
     look_a2 = record_look(ws6, c_a, ev2, at=_T0)
     assert exposure(read_ledger(ws6.ledger_path), c_a, look_a2).clusters_seen_before == clusters
+
+
+def test_parse_ledger_handles_deep_json_nesting() -> None:
+    """R7: parse_ledger raises LedgerError instead of RecursionError on deeply nested JSON."""
+    raw = ("[" * 100_000 + "]" * 100_000 + "\n").encode("utf-8")
+    with pytest.raises(LedgerError):
+        parse_ledger(raw)

@@ -279,6 +279,16 @@ def test_prior_part_refusals_and_strict_model() -> None:
             PriorPart(
                 part="effect", verdict="partly_known", entries=(EXAMPLE_CLAIM,), note=blank_note
             )
+    for ctrl in ("\n", "\t", "\x00", "\x1b"):
+        with pytest.raises(ValidationError):
+            PriorPart(part=f"effect{ctrl}bad", verdict="not_found")
+        with pytest.raises(ValidationError):
+            PriorPart(
+                part="effect",
+                verdict="partly_known",
+                entries=(EXAMPLE_CLAIM,),
+                note=f"gap{ctrl}here",
+            )
 
 
 def test_search_record_and_prior_work_refusals() -> None:

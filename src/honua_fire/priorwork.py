@@ -33,7 +33,15 @@ class PriorPart(_StrictModel):
         bad = len(set(es)) != len(es) or any(_ENTRY_RE.fullmatch(e) is None for e in es)
         need_e = self.verdict in ("known", "partly_known") and not es
         need_n = self.verdict == "partly_known" and not self.note.strip()
-        if not self.part.strip() or self.verdict not in VERDICTS or bad or need_e or need_n:
+        non_print = not self.part.isprintable() or not self.note.isprintable()
+        if (
+            not self.part.strip()
+            or self.verdict not in VERDICTS
+            or bad
+            or need_e
+            or need_n
+            or non_print
+        ):
             raise ValueError("invalid PriorPart")
         return self
 class SearchRecord(_StrictModel):

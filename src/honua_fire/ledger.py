@@ -216,7 +216,7 @@ def _parse_line(raw_line: str, seq: int, prev: str) -> Entry:
         if raw_line != canonical_json(doc):
             raise LedgerError(f"line {seq} is not in canonical form")
         entry = Entry.model_validate(doc)
-    except (json.JSONDecodeError, TypeError, ValidationError, ValueError) as exc:
+    except (json.JSONDecodeError, RecursionError, TypeError, ValidationError, ValueError) as exc:
         raise LedgerError(f"invalid ledger line {seq}: {exc}") from exc
     if entry.seq != seq or entry.prev != prev:
         raise LedgerError(f"chain mismatch at line {seq}")

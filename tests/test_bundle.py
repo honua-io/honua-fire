@@ -2139,3 +2139,28 @@ def test_stage6c_bundle_with_claim_schema_v2_does_not_replay(tmp_path: Path) -> 
     assert rcpt_fields.verdict is None
     assert any("claims.json" in msg for msg in rcpt_fields.problems)
     assert rcpt_fields.does_not_show == NOT_SHOWN
+
+
+def test_verify_and_replay_bundle_handle_deep_json_nesting(tmp_path: Path) -> None:
+    """R8: verify_bundle and replay_bundle report problems instead of RecursionError."""
+    fix = _build_fixture(tmp_path, subdir="deep_json")
+    base = _read_zip_members(fix.bundle_path)
+    deep = ("[" * 100_000 + "]" * 100_000).encode("utf-8")
+
+    p_manifest = _write_raw_zip(
+        tmp_path / "deep_manifest.firebundle",
+        [(k, deep if k == "manifest.json" else base[k]) for k in MEMBERS],
+    )
+    rcpt_m = verify_bundle(p_manifest)
+    assert rcpt_m.level is None
+    assert any("manifest.json" in msg for msg in rcpt_m.problems)
+
+    p_results = _write_rehashed_bundle(
+        base,
+        tmp_path / "deep_results.firebundle",
+        replacements={"results.json": deep},
+    )
+    assert verify_bundle(p_results).level == Level.L1_INTACT
+    rcpt_r = replay_bundle(p_results)
+    assert rcpt_r.level == Level.L1_INTACT
+    assert any("results.json" in msg for msg in rcpt_r.problems)

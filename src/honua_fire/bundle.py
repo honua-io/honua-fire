@@ -262,11 +262,11 @@ def _parse_canonical_json(data: bytes, member: str) -> tuple[str, Any]:
         raise _MemberError(f"{member}: not valid UTF-8: {exc}") from exc
     try:
         doc = json.loads(text, object_pairs_hook=_unique_pairs, parse_constant=_bad_const)
-    except (json.JSONDecodeError, _MemberError) as exc:
+    except (json.JSONDecodeError, RecursionError, _MemberError) as exc:
         raise _MemberError(f"{member}: invalid JSON: {exc}") from exc
     try:
         canonical = canonical_json(doc)
-    except (TypeError, ValueError) as exc:
+    except (RecursionError, TypeError, ValueError) as exc:
         raise _MemberError(f"{member}: cannot serialize as canonical JSON: {exc}") from exc
     if text != canonical:
         raise _MemberError(f"{member}: JSON is not in canonical form")
